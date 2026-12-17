@@ -1,0 +1,9 @@
+agent EmptyRouteAgent {
+    route: []
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn ping() -> bool {
+        return true
+    }
+}

@@ -7,6 +7,8 @@ pub const ERR_TYPE: &str = "E004";
 pub const ERR_ARITY: &str = "E005";
 pub const ERR_PROMPT_TARGET: &str = "E006";
 pub const ERR_REPLAY: &str = "E007";
+pub const ERR_ATTEST: &str = "E008";
+pub const ERR_ROUTE: &str = "E009";
 
 pub const ERR_LAW1_UNLISTED_TOOL: &str = "E101";
 pub const ERR_LAW1_UNKNOWN_USE: &str = "E102";
@@ -14,6 +16,7 @@ pub const ERR_LAW2_MISSING_BUDGET: &str = "E201";
 pub const ERR_LAW2_INVALID_BUDGET: &str = "E202";
 pub const ERR_LAW3_UNGATED_DESTRUCTIVE: &str = "E301";
 pub const ERR_LAW4_UNTRUSTED_SINK: &str = "E401";
+pub const ERR_LAW4_LLM_TAINT_LAUNDERING: &str = "E403";
 pub const ERR_LAW5_SECRET_PROMPT: &str = "E501";
 pub const ERR_LAW5_SECRET_LOG: &str = "E502";
 pub const ERR_LAW5_SECRET_RETURN: &str = "E503";

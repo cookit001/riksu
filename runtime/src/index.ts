@@ -14,6 +14,7 @@ export {
 
 export {
   BudgetGuard,
+  type BudgetReservation,
   type BudgetSnapshot,
   type BudgetState,
   type BudgetUsageEntry,
@@ -33,13 +34,50 @@ export {
 
 export {
   MockLlmProvider,
+  isCascadeLlmProvider,
   synthesizeFromSchema,
+  type CascadeCapableProvider,
+  type CascadeExecutionOptions,
+  type CascadeExecutionResult,
+  type CascadeTraceObserver,
   type LlmProvider,
   type LlmRequest,
   type LlmResponse,
   type MockLlmProviderOptions,
   type MockLlmResponder,
 } from "./llm.js";
+
+export {
+  AnthropicProvider,
+  CONSERVATIVE_FRONTIER_FALLBACK_PRICING,
+  GeminiProvider,
+  MODEL_PRICING_USD_PER_1M,
+  OllamaProvider,
+  OpenAiProvider,
+  ProviderHttpError,
+  ZERO_LOCAL_PRICING,
+  autoForTier,
+  calculateActualCostUsd,
+  estimateConservativeInputTokens,
+  fetchJsonWithBackoff,
+  planUpperBoundBudgetCall,
+  providers,
+  resolveModelPricing,
+  type BackoffFetchOptions,
+  type HttpProviderOptions,
+  type ModelPricing,
+  type ProviderHttpErrorOptions,
+  type UpperBoundBudgetPlan,
+} from "./providers.js";
+
+export {
+  CascadeLlmProvider,
+  createCascadeProvider,
+  type CascadeEscalationEvent,
+  type CascadeOptions,
+  type CascadeTier,
+  type CascadeTierKind,
+} from "./cascade.js";
 
 export {
   McpClient,
@@ -78,10 +116,14 @@ export {
 } from "./trace.js";
 
 export {
+  buildRetryPrompt,
+  extractJsonPayload,
   promptWithSchema,
+  validateJsonAgainstSchema,
   type PromptCallOptions,
   type PromptExecutionOptions,
   type PromptRequest,
+  type SchemaCheckResult,
 } from "./prompt.js";
 
 export {

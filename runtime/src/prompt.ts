@@ -1,12 +1,14 @@
 import type { ZodError, z } from "zod";
-import type { BudgetGuard } from "./budget.js";
-import { RiksuError, SchemaValidationError } from "./errors.js";
-import type { LlmProvider } from "./llm.js";
+import type { BudgetGuard, BudgetReservation } from "./budget.js";
+import { BudgetExceededError, RiksuError, SchemaValidationError } from "./errors.js";
+import { isCascadeLlmProvider, type LlmProvider } from "./llm.js";
+import { planUpperBoundBudgetCall } from "./providers.js";
 
 export interface PromptCallOptions {
   model?: string;
   systemPrompt?: string;
   maxRetries?: number;
+  maxOutputTokens?: number;
   label?: string;
 }
 
@@ -21,8 +23,12 @@ export interface PromptExecutionOptions<T> extends PromptRequest<T> {
   model: string;
 }
 
+export type SchemaCheckResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; errorSummary: string; zodError?: ZodError; parseError?: string };
+
 /** Extracts raw JSON from a response that may optionally be wrapped in markdown code fences. */
-function extractJsonPayload(raw: string): string {
+export function extractJsonPayload(raw: string): string {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*\r?\n?([\s\S]*?)\r?\n?```$/i);
   if (fenced && fenced[1] !== undefined) {
@@ -38,7 +44,35 @@ function formatZodError(error: ZodError): string[] {
   });
 }
 
-function buildRetryPrompt(basePrompt: string, previousErrors: readonly string[]): string {
+export function validateJsonAgainstSchema<T>(
+  rawContent: string,
+  schema: z.ZodType<T, z.ZodTypeDef, any>,
+): SchemaCheckResult<T> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(extractJsonPayload(rawContent));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      errorSummary: `JSON parse error: ${msg}`,
+      parseError: msg,
+    };
+  }
+
+  const validation = schema.safeParse(parsed);
+  if (validation.success) {
+    return { ok: true, data: validation.data };
+  }
+
+  return {
+    ok: false,
+    errorSummary: `schema validation errors: ${formatZodError(validation.error).join("; ")}`,
+    zodError: validation.error,
+  };
+}
+
+export function buildRetryPrompt(basePrompt: string, previousErrors: readonly string[]): string {
   if (previousErrors.length === 0) {
     return basePrompt;
   }
@@ -52,13 +86,30 @@ function buildRetryPrompt(basePrompt: string, previousErrors: readonly string[])
 }
 
 /**
- * Executes an LLM prompt and validates the response against a Zod schema,
- * retrying automatically up to `maxRetries` times and metering every attempt in `BudgetGuard`.
+ * Executes an LLM prompt and validates the response against a Zod schema.
+ * Delegates cleanly to `CascadeCapableProvider.executeWithValidation` when running a cascade,
+ * or executes a single-provider retry loop with pre-flight upper-bound budget reservations.
  */
 export async function promptWithSchema<T>(options: PromptExecutionOptions<T>): Promise<T> {
   const maxRetries = options.maxRetries ?? 3;
   if (!Number.isInteger(maxRetries) || maxRetries < 0) {
-    throw new RiksuError("INVALID_RETRY_COUNT", `maxRetries must be a non-negative integer, got ${maxRetries}`);
+    throw new RiksuError(
+      "INVALID_RETRY_COUNT",
+      `maxRetries must be a non-negative integer, got ${maxRetries}`,
+    );
+  }
+
+  if (isCascadeLlmProvider(options.llm)) {
+    const cascadeResult = await options.llm.executeWithValidation({
+      prompt: options.prompt,
+      schema: options.schema,
+      systemPrompt: options.systemPrompt,
+      budget: options.budget,
+      maxRetriesPerTier: options.maxRetries,
+      maxOutputTokens: options.maxOutputTokens,
+      label: options.label,
+    });
+    return cascadeResult.data;
   }
 
   const totalAttempts = maxRetries + 1;
@@ -68,42 +119,53 @@ export async function promptWithSchema<T>(options: PromptExecutionOptions<T>): P
   let lastParseError: string | undefined;
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
-    // Pre-flight check so exhausted budgets fail before dispatching another LLM call.
-    options.budget?.check(0, 1);
-
     const effectivePrompt = buildRetryPrompt(options.prompt, previousErrors);
-    const response = await options.llm.complete({
-      prompt: effectivePrompt,
+    const tierHint = options.llm.name === "ollama" || options.llm.name === "mock" ? "local" : "cloud";
+    const plan = planUpperBoundBudgetCall({
       model: options.model,
+      tier: tierHint,
+      prompt: effectivePrompt,
       systemPrompt: options.systemPrompt,
-      attempt,
-      previousErrors: previousErrors.length > 0 ? [...previousErrors] : undefined,
-      schema: options.schema,
+      budget: options.budget,
+      requestedMaxOutputTokens: options.maxOutputTokens,
+      pricingOverride: options.llm.name === "mock" ? { inputPer1M: 0, outputPer1M: 0 } : undefined,
     });
 
-    // Meter every attempt (including retries) in BudgetGuard.
-    options.budget?.recordStep(response.costUsd, options.label ?? `prompt:attempt_${attempt}`);
-    lastRawOutput = response.content;
+    const reservation: BudgetReservation | undefined = options.budget?.reserveStep(
+      plan.estimatedUpperBoundUsd,
+      options.label ?? `prompt:attempt_${attempt}`,
+    );
 
-    let parsed: unknown;
+    let response;
     try {
-      parsed = JSON.parse(extractJsonPayload(response.content));
-      lastParseError = undefined;
+      response = await options.llm.complete({
+        prompt: effectivePrompt,
+        model: options.model,
+        systemPrompt: options.systemPrompt,
+        attempt,
+        previousErrors: previousErrors.length > 0 ? [...previousErrors] : undefined,
+        schema: options.schema,
+        maxOutputTokens: plan.maxOutputTokens,
+      });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      lastParseError = msg;
-      lastZodError = undefined;
-      previousErrors.push(`Attempt ${attempt} JSON parse error: ${msg}`);
-      continue;
+      if (err instanceof BudgetExceededError) {
+        throw err;
+      }
+      reservation?.release(0, true, options.label ?? `prompt:attempt_${attempt}:error`);
+      throw err;
     }
 
-    const validation = options.schema.safeParse(parsed);
-    if (validation.success) {
+    reservation?.commit(response.costUsd, options.label ?? `prompt:attempt_${attempt}`);
+    lastRawOutput = response.content;
+
+    const validation = validateJsonAgainstSchema(response.content, options.schema);
+    if (validation.ok) {
       return validation.data;
     }
 
-    lastZodError = validation.error;
-    previousErrors.push(`Attempt ${attempt} schema validation errors: ${formatZodError(validation.error).join("; ")}`);
+    lastZodError = validation.zodError;
+    lastParseError = validation.parseError;
+    previousErrors.push(`Attempt ${attempt} ${validation.errorSummary}`);
   }
 
   throw new SchemaValidationError(

@@ -111,11 +111,65 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = sha256(data);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
+    bytes_to_hex(&digest)
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         hex.push_str(&format!("{:02x}", byte));
     }
     hex
+}
+
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = sha256(key);
+        if let Some(dst) = key_block.get_mut(..32) {
+            dst.copy_from_slice(&hashed);
+        }
+    } else if let Some(dst) = key_block.get_mut(..key.len()) {
+        dst.copy_from_slice(key);
+    }
+
+    let mut o_key_pad = [0x5cu8; BLOCK_SIZE];
+    let mut i_key_pad = [0x36u8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        let kb = key_block.get(i).copied().unwrap_or(0);
+        if let Some(slot) = o_key_pad.get_mut(i) {
+            *slot ^= kb;
+        }
+        if let Some(slot) = i_key_pad.get_mut(i) {
+            *slot ^= kb;
+        }
+    }
+
+    let mut inner_input = Vec::with_capacity(BLOCK_SIZE + msg.len());
+    inner_input.extend_from_slice(&i_key_pad);
+    inner_input.extend_from_slice(msg);
+    let inner_hash = sha256(&inner_input);
+
+    let mut outer_input = Vec::with_capacity(BLOCK_SIZE + 32);
+    outer_input.extend_from_slice(&o_key_pad);
+    outer_input.extend_from_slice(&inner_hash);
+    sha256(&outer_input)
+}
+
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    bytes_to_hex(&hmac_sha256(key, msg))
+}
+
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -136,5 +190,35 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn matches_rfc4231_hmac_sha256_vectors() {
+        // Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0bu8; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 3
+        assert_eq!(
+            hmac_sha256_hex(&[0xaau8; 20], &[0xddu8; 50]),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        // Test Case 6 (key > 64-byte block size)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaau8; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        assert!(constant_time_eq_bytes(b"abc123", b"abc123"));
+        assert!(!constant_time_eq_bytes(b"abc123", b"abc124"));
+        assert!(!constant_time_eq_bytes(b"abc123", b"abc12"));
     }
 }

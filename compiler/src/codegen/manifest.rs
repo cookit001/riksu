@@ -33,6 +33,25 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
         out.push_str("    {\n");
         out.push_str(&format!("      \"name\": {},\n", json_quote(&agent.name)));
         out.push_str(&format!("      \"model\": {},\n", json_quote(&model)));
+        out.push_str("      \"modelRoute\": [");
+        if let Some(route) = &agent.route {
+            if !route.tiers.is_empty() {
+                out.push('\n');
+                for (r_idx, tier) in route.tiers.iter().enumerate() {
+                    out.push_str(&format!(
+                        "        {{ \"tier\": {}, \"model\": {} }}",
+                        json_quote(&tier.tier),
+                        json_quote(&tier.model)
+                    ));
+                    if r_idx + 1 < route.tiers.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str("      ");
+            }
+        }
+        out.push_str("],\n");
         out.push_str("      \"budget\": {\n");
         out.push_str(&format!("        \"max_cost\": {},\n", format_float(max_cost)));
         out.push_str(&format!("        \"max_steps\": {}\n", max_steps));
@@ -181,6 +200,13 @@ fn extract_model(agent: &AgentDecl) -> String {
                 if !s.is_empty() {
                     return s;
                 }
+            }
+        }
+    }
+    if let Some(route) = &agent.route {
+        if let Some(first) = route.tiers.first() {
+            if !first.model.is_empty() {
+                return first.model.clone();
             }
         }
     }

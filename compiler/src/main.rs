@@ -3,16 +3,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
+use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
 use riksu::replay::parse_and_validate_trace;
-use riksu::{check_source, compile_source, lock_source};
+use riksu::{check_source, compile_source_checked, lock_source};
 
 fn print_usage() {
-    eprintln!("Riksu v0.1.1 Compiler");
+    eprintln!("Riksu v0.1.3 Compiler");
     eprintln!("Usage:");
     eprintln!("  riksu check <input.rk>");
-    eprintln!("  riksu build <input.rk> [--out-dir <dir>]");
+    eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]");
+    eprintln!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
     eprintln!("  riksu lock <input.rk> [--out <path>]");
     eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]");
+}
+
+fn read_signing_key_env(env_var: &str) -> Result<Vec<u8>, i32> {
+    match env::var(env_var) {
+        Ok(val) if !val.is_empty() => Ok(val.into_bytes()),
+        Ok(_) => {
+            eprintln!("error: signing key environment variable `{}` is empty", env_var);
+            Err(1)
+        }
+        Err(err) => {
+            eprintln!(
+                "error: failed to read signing key from environment variable `{}`: {}",
+                env_var, err
+            );
+            Err(1)
+        }
+    }
 }
 
 fn find_replay_cli() -> Option<PathBuf> {
@@ -88,6 +107,9 @@ fn run() -> Result<(), i32> {
             };
 
             let mut out_dir: Option<PathBuf> = None;
+            let mut attest = false;
+            let mut signing_key_env: Option<String> = None;
+            let mut lockfile_path: Option<PathBuf> = None;
             let mut idx = 3;
             while idx < args.len() {
                 match args.get(idx).map(|s| s.as_str()) {
@@ -98,6 +120,30 @@ fn run() -> Result<(), i32> {
                         }
                         None => {
                             eprintln!("error: `--out-dir` requires a directory path");
+                            return Err(1);
+                        }
+                    },
+                    Some("--attest") => {
+                        attest = true;
+                        idx += 1;
+                    }
+                    Some("--signing-key") => match args.get(idx + 1) {
+                        Some(var_name) => {
+                            signing_key_env = Some(var_name.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--signing-key` requires an environment variable name");
+                            return Err(1);
+                        }
+                    },
+                    Some("--lockfile") => match args.get(idx + 1) {
+                        Some(p) => {
+                            lockfile_path = Some(PathBuf::from(p));
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--lockfile` requires a file path");
                             return Err(1);
                         }
                     },
@@ -118,8 +164,8 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let output = match compile_source(input_path, &source) {
-                Ok(out) => out,
+            let (checked, output) = match compile_source_checked(input_path, &source) {
+                Ok(pair) => pair,
                 Err(diags) => {
                     for diag in diags {
                         eprintln!("{}\n", diag.format_with_source(&source));
@@ -166,12 +212,145 @@ fn run() -> Result<(), i32> {
                 return Err(1);
             }
 
-            println!(
-                "Built `{}` and `{}`",
-                ts_path.display(),
-                manifest_path.display()
-            );
+            if attest {
+                let key_bytes: Option<(String, Vec<u8>)> = match &signing_key_env {
+                    Some(env_name) => {
+                        let bytes = read_signing_key_env(env_name)?;
+                        Some((env_name.clone(), bytes))
+                    }
+                    None => None,
+                };
+
+                let lockfile_data: Option<(PathBuf, Vec<u8>)> = match &lockfile_path {
+                    Some(lp) => match fs::read(lp) {
+                        Ok(b) => Some((lp.clone(), b)),
+                        Err(err) => {
+                            eprintln!("error: failed to read lockfile `{}`: {}", lp.display(), err);
+                            return Err(1);
+                        }
+                    },
+                    None => None,
+                };
+
+                let attest_result = generate_attestation(&AttestInputs {
+                    checked: &checked,
+                    source_path: in_path,
+                    source_bytes: source.as_bytes(),
+                    ts_path: &ts_path,
+                    ts_bytes: output.typescript.as_bytes(),
+                    manifest_path: &manifest_path,
+                    manifest_bytes: output.manifest_json.as_bytes(),
+                    lockfile: lockfile_data
+                        .as_ref()
+                        .map(|(p, b)| (p.as_path(), b.as_slice())),
+                    attest_dir: &target_dir,
+                    signing_key: key_bytes
+                        .as_ref()
+                        .map(|(name, b)| (name.as_str(), b.as_slice())),
+                });
+
+                for warn in &attest_result.warnings {
+                    eprintln!("warning: {}", warn);
+                }
+
+                let attest_path = target_dir.join(format!("{}.attest.json", stem));
+                if let Err(err) = fs::write(&attest_path, &attest_result.json) {
+                    eprintln!(
+                        "error: failed to write `{}`: {}",
+                        attest_path.display(),
+                        err
+                    );
+                    return Err(1);
+                }
+                println!(
+                    "Built `{}`, `{}`, and `{}` (signed={})",
+                    ts_path.display(),
+                    manifest_path.display(),
+                    attest_path.display(),
+                    attest_result.signed
+                );
+            } else {
+                println!(
+                    "Built `{}` and `{}`",
+                    ts_path.display(),
+                    manifest_path.display()
+                );
+            }
             Ok(())
+        }
+        "verify" => {
+            let attest_path_str = match args.get(2) {
+                Some(p) => p,
+                None => {
+                    eprintln!("error: missing <file.attest.json> argument");
+                    print_usage();
+                    return Err(1);
+                }
+            };
+
+            let mut signing_key_env: Option<String> = None;
+            let mut allow_absolute_paths = false;
+            let mut idx = 3;
+            while idx < args.len() {
+                match args.get(idx).map(|s| s.as_str()) {
+                    Some("--signing-key") => match args.get(idx + 1) {
+                        Some(var_name) => {
+                            signing_key_env = Some(var_name.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--signing-key` requires an environment variable name");
+                            return Err(1);
+                        }
+                    },
+                    Some("--allow-absolute-paths") => {
+                        allow_absolute_paths = true;
+                        idx += 1;
+                    }
+                    Some(other) => {
+                        eprintln!("error: unknown flag `{}`", other);
+                        print_usage();
+                        return Err(1);
+                    }
+                    None => break,
+                }
+            }
+
+            let key_bytes: Option<(String, Vec<u8>)> = match &signing_key_env {
+                Some(env_name) => {
+                    let bytes = read_signing_key_env(env_name)?;
+                    Some((env_name.clone(), bytes))
+                }
+                None => None,
+            };
+
+            let attest_path = Path::new(attest_path_str);
+            let raw_attest = fs::read_to_string(attest_path).unwrap_or_default();
+            match verify_attestation(
+                attest_path,
+                key_bytes
+                    .as_ref()
+                    .map(|(name, b)| (name.as_str(), b.as_slice())),
+                allow_absolute_paths,
+            ) {
+                Ok(report) => {
+                    println!(
+                        "VERIFIED: {} (artifacts={}, agents={}, mode={}, payloadSha256={})",
+                        attest_path.display(),
+                        report.verified_artifacts,
+                        report.agent_count,
+                        report.signature_mode,
+                        report.payload_sha256
+                    );
+                    Ok(())
+                }
+                Err(diags) => {
+                    for diag in diags {
+                        eprintln!("{}\n", diag.format_with_source(&raw_attest));
+                    }
+                    Err(1)
+                }
+            }
         }
         "lock" => {
             let input_path = match args.get(2) {

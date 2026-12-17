@@ -1,0 +1,12 @@
+agent BadTierAgent {
+    route: [
+        local("llama3.2"),
+        quantum("gpt-99")
+    ]
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn ping() -> bool {
+        return true
+    }
+}

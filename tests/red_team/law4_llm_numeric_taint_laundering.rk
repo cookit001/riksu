@@ -1,0 +1,21 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @destructive fn refund_charge(id: string, amount_cents: int) -> bool
+}
+
+schema RefundPlan {
+    approved: bool
+    amount_cents: int
+}
+
+agent NumericTaintLaunderer(model: "fast") {
+    uses [stripe.refund_charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn launder_number(invoice_id: string, msg: Untrusted<string>) -> bool {
+        let decision: RefundPlan = prompt """
+            Determine refund cents from message: {msg}
+        """
+        require_human("Approve refund?")
+        return stripe.refund_charge(invoice_id, decision.amount_cents)
+    }
+}

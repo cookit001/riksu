@@ -1,0 +1,648 @@
+import type { BudgetGuard } from "./budget.js";
+import { RiksuError } from "./errors.js";
+import {
+  MockLlmProvider,
+  type LlmProvider,
+  type LlmRequest,
+  type LlmResponse,
+  type MockLlmProviderOptions,
+} from "./llm.js";
+import {
+  CascadeLlmProvider,
+  type CascadeOptions,
+  type CascadeTier,
+  type CascadeTierKind,
+} from "./cascade.js";
+
+export interface ModelPricing {
+  inputPer1M: number;
+  outputPer1M: number;
+}
+
+export const DEFAULT_MAX_OUTPUT_TOKENS = 1024;
+export const MIN_JSON_OUTPUT_TOKENS = 32;
+export const CONSERVATIVE_FRONTIER_FALLBACK_PRICING: ModelPricing = {
+  inputPer1M: 3.0,
+  outputPer1M: 15.0,
+};
+export const ZERO_LOCAL_PRICING: ModelPricing = {
+  inputPer1M: 0,
+  outputPer1M: 0,
+};
+
+export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
+  "gemini-2.5-flash": { inputPer1M: 0.15, outputPer1M: 0.6 },
+  "gemini-2.5-pro": { inputPer1M: 1.25, outputPer1M: 10.0 },
+  "gemini-2.0-flash": { inputPer1M: 0.1, outputPer1M: 0.4 },
+  "gpt-4o-mini": { inputPer1M: 0.15, outputPer1M: 0.6 },
+  "gpt-4o": { inputPer1M: 2.5, outputPer1M: 10.0 },
+  "gpt-4.1-mini": { inputPer1M: 0.4, outputPer1M: 1.6 },
+  "gpt-4.1": { inputPer1M: 2.0, outputPer1M: 8.0 },
+  "o3-mini": { inputPer1M: 1.1, outputPer1M: 4.4 },
+  "claude-3-5-haiku": { inputPer1M: 0.8, outputPer1M: 4.0 },
+  "claude-3-5-sonnet": { inputPer1M: 3.0, outputPer1M: 15.0 },
+  "claude-sonnet-4-5": { inputPer1M: 3.0, outputPer1M: 15.0 },
+  "claude-opus-4": { inputPer1M: 15.0, outputPer1M: 75.0 },
+};
+
+export interface ProviderHttpErrorOptions {
+  status?: number;
+  retryable: boolean;
+  provider: string;
+  model: string;
+  cause?: unknown;
+}
+
+export class ProviderHttpError extends RiksuError {
+  readonly status?: number;
+  readonly retryable: boolean;
+  readonly provider: string;
+  readonly model: string;
+
+  constructor(message: string, options: ProviderHttpErrorOptions) {
+    super("PROVIDER_HTTP_ERROR", message, options.cause);
+    this.status = options.status;
+    this.retryable = options.retryable;
+    this.provider = options.provider;
+    this.model = options.model;
+  }
+}
+
+/**
+ * Resolves model pricing in USD per 1M tokens.
+ * Only explicit `local`/Ollama providers default to `$0`; unknown models fall back
+ * to conservative frontier pricing (`$3.00/$15.00` per 1M) so pre-flight budget checks never under-estimate.
+ */
+export function resolveModelPricing(
+  model: string,
+  tier?: CascadeTierKind | string,
+  override?: ModelPricing,
+): ModelPricing {
+  if (override) {
+    return override;
+  }
+  if (tier === "local") {
+    return ZERO_LOCAL_PRICING;
+  }
+  const normalized = model.trim().toLowerCase();
+  const exact = MODEL_PRICING_USD_PER_1M[normalized];
+  if (exact) {
+    return exact;
+  }
+  for (const [prefix, pricing] of Object.entries(MODEL_PRICING_USD_PER_1M)) {
+    if (normalized.startsWith(prefix)) {
+      return pricing;
+    }
+  }
+  return CONSERVATIVE_FRONTIER_FALLBACK_PRICING;
+}
+
+/**
+ * Conservative upper-bound token estimate using UTF-8 byte length (`ceil(bytes / 2)`),
+ * safely bounding dense punctuation, code, and multi-byte non-ASCII payloads.
+ */
+export function estimateConservativeInputTokens(text: string): number {
+  if (!text) {
+    return 0;
+  }
+  return Math.ceil(Buffer.byteLength(text, "utf8") / 2);
+}
+
+export function calculateActualCostUsd(
+  pricing: ModelPricing,
+  promptTokens: number,
+  completionTokens: number,
+): number {
+  const cost =
+    (Math.max(0, promptTokens) * pricing.inputPer1M +
+      Math.max(0, completionTokens) * pricing.outputPer1M) /
+    1_000_000;
+  return Math.round(cost * 1e10) / 1e10;
+}
+
+export interface UpperBoundBudgetPlan {
+  estimatedUpperBoundUsd: number;
+  maxOutputTokens: number;
+  pricing: ModelPricing;
+}
+
+export function planUpperBoundBudgetCall(options: {
+  model: string;
+  tier?: CascadeTierKind | string;
+  prompt: string;
+  systemPrompt?: string;
+  budget?: BudgetGuard;
+  requestedMaxOutputTokens?: number;
+  pricingOverride?: ModelPricing;
+}): UpperBoundBudgetPlan {
+  const pricing = resolveModelPricing(options.model, options.tier, options.pricingOverride);
+  const combinedInput = options.systemPrompt
+    ? `${options.systemPrompt}\n${options.prompt}`
+    : options.prompt;
+  const inputTokens = estimateConservativeInputTokens(combinedInput);
+  const inputCostUsd = (inputTokens * pricing.inputPer1M) / 1_000_000;
+  const requestedOut = options.requestedMaxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+
+  let effectiveMaxOutputTokens = requestedOut;
+  if (options.budget && pricing.outputPer1M > 0) {
+    const remainingCost = options.budget.snapshot().remainingCost;
+    const availForOutput = remainingCost - inputCostUsd;
+    const affordableOutTokens =
+      availForOutput > 0
+        ? Math.floor((availForOutput * 1_000_000) / pricing.outputPer1M)
+        : 0;
+    if (affordableOutTokens < MIN_JSON_OUTPUT_TOKENS) {
+      effectiveMaxOutputTokens = MIN_JSON_OUTPUT_TOKENS;
+    } else {
+      effectiveMaxOutputTokens = Math.min(requestedOut, affordableOutTokens);
+    }
+  }
+
+  const estimatedUpperBoundUsd =
+    Math.round(
+      (inputCostUsd + (effectiveMaxOutputTokens * pricing.outputPer1M) / 1_000_000) * 1e10,
+    ) / 1e10;
+
+  return {
+    estimatedUpperBoundUsd,
+    maxOutputTokens: effectiveMaxOutputTokens,
+    pricing,
+  };
+}
+
+export interface BackoffFetchOptions {
+  provider: string;
+  model: string;
+  timeoutMs?: number;
+  httpRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status === 408 || (status >= 500 && status <= 599);
+}
+
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) {
+    return null;
+  }
+  const seconds = Number(headerVal);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1000);
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Executes a `fetch` JSON request with `AbortSignal.timeout` and bounded exponential backoff + jitter
+ * on HTTP 429 / 5xx and transient network/timeout errors.
+ * Set `httpRetries: 0` when running inside `CascadeLlmProvider` to prevent retry multiplication.
+ */
+export async function fetchJsonWithBackoff(
+  url: string,
+  init: RequestInit,
+  options: BackoffFetchOptions,
+): Promise<Record<string, unknown>> {
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const httpRetries = options.httpRetries ?? 2;
+  const baseDelayMs = options.baseDelayMs ?? 150;
+  const maxDelayMs = options.maxDelayMs ?? 3000;
+
+  let lastError: ProviderHttpError | undefined;
+
+  for (let attempt = 0; attempt <= httpRetries; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      const bodyText = await response.text();
+      if (!response.ok) {
+        const retryable = isRetryableStatus(response.status);
+        const err = new ProviderHttpError(
+          `${options.provider} (${options.model}) returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`,
+          {
+            status: response.status,
+            retryable,
+            provider: options.provider,
+            model: options.model,
+          },
+        );
+        if (!retryable || attempt >= httpRetries) {
+          throw err;
+        }
+        lastError = err;
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+        const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+        const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(expDelay * 0.25)));
+        await sleep(retryAfterMs !== null ? Math.min(maxDelayMs, retryAfterMs) : expDelay + jitter);
+        continue;
+      }
+
+      try {
+        return JSON.parse(bodyText) as Record<string, unknown>;
+      } catch (parseErr) {
+        throw new ProviderHttpError(
+          `${options.provider} (${options.model}) returned non-JSON response body`,
+          {
+            status: response.status,
+            retryable: false,
+            provider: options.provider,
+            model: options.model,
+            cause: parseErr,
+          },
+        );
+      }
+    } catch (err) {
+      if (err instanceof ProviderHttpError) {
+        if (!err.retryable || attempt >= httpRetries) {
+          throw err;
+        }
+        lastError = err;
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        const wrapped = new ProviderHttpError(
+          `${options.provider} (${options.model}) request failed: ${msg}`,
+          {
+            retryable: true,
+            provider: options.provider,
+            model: options.model,
+            cause: err,
+          },
+        );
+        if (attempt >= httpRetries) {
+          throw wrapped;
+        }
+        lastError = wrapped;
+      }
+
+      const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      const jitter = Math.floor(Math.random() * Math.max(10, Math.floor(expDelay * 0.25)));
+      await sleep(expDelay + jitter);
+    }
+  }
+
+  throw (
+    lastError ??
+    new ProviderHttpError(`${options.provider} (${options.model}) exhausted retries`, {
+      retryable: true,
+      provider: options.provider,
+      model: options.model,
+    })
+  );
+}
+
+export interface HttpProviderOptions {
+  model?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  timeoutMs?: number;
+  httpRetries?: number;
+  pricing?: ModelPricing;
+}
+
+export class OllamaProvider implements LlmProvider {
+  readonly name = "ollama";
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly timeoutMs: number;
+  readonly httpRetries: number;
+  readonly pricing: ModelPricing;
+
+  constructor(options: HttpProviderOptions = {}) {
+    this.model = options.model ?? "llama3.2";
+    this.baseUrl = (options.baseUrl ?? process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434").replace(/\/+$/, "");
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.httpRetries = options.httpRetries ?? 2;
+    this.pricing = options.pricing ?? ZERO_LOCAL_PRICING;
+  }
+
+  async complete(request: LlmRequest): Promise<LlmResponse> {
+    const model = request.model || this.model;
+    const messages: Array<{ role: string; content: string }> = [];
+    if (request.systemPrompt) {
+      messages.push({ role: "system", content: request.systemPrompt });
+    }
+    messages.push({ role: "user", content: request.prompt });
+
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      stream: false,
+      format: "json",
+    };
+    if (request.maxOutputTokens !== undefined) {
+      payload.options = { num_predict: request.maxOutputTokens };
+    }
+
+    const json = await fetchJsonWithBackoff(
+      `${this.baseUrl}/api/chat`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      {
+        provider: this.name,
+        model,
+        timeoutMs: this.timeoutMs,
+        httpRetries: this.httpRetries,
+      },
+    );
+
+    const msgObj = json.message as { content?: unknown } | undefined;
+    const content =
+      typeof msgObj?.content === "string"
+        ? msgObj.content
+        : typeof json.response === "string"
+          ? json.response
+          : "";
+    const promptTokens = typeof json.prompt_eval_count === "number" ? json.prompt_eval_count : 0;
+    const completionTokens = typeof json.eval_count === "number" ? json.eval_count : 0;
+
+    return {
+      content,
+      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      model,
+      usage: { promptTokens, completionTokens },
+    };
+  }
+}
+
+export class OpenAiProvider implements LlmProvider {
+  readonly name = "openai";
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly timeoutMs: number;
+  readonly httpRetries: number;
+  readonly pricing: ModelPricing;
+
+  constructor(options: HttpProviderOptions = {}) {
+    this.model = options.model ?? "gpt-4o-mini";
+    this.baseUrl = (options.baseUrl ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+    this.apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.httpRetries = options.httpRetries ?? 2;
+    this.pricing = resolveModelPricing(this.model, "cloud", options.pricing);
+  }
+
+  async complete(request: LlmRequest): Promise<LlmResponse> {
+    const model = request.model || this.model;
+    const messages: Array<{ role: string; content: string }> = [];
+    if (request.systemPrompt) {
+      messages.push({ role: "system", content: request.systemPrompt });
+    }
+    messages.push({ role: "user", content: request.prompt });
+
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.apiKey) {
+      headers.authorization = `Bearer ${this.apiKey}`;
+    }
+
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      response_format: { type: "json_object" },
+    };
+    if (request.maxOutputTokens !== undefined) {
+      payload.max_tokens = request.maxOutputTokens;
+    }
+
+    const json = await fetchJsonWithBackoff(
+      `${this.baseUrl}/chat/completions`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      {
+        provider: this.name,
+        model,
+        timeoutMs: this.timeoutMs,
+        httpRetries: this.httpRetries,
+      },
+    );
+
+    const choices = Array.isArray(json.choices) ? json.choices : [];
+    const first = choices[0] as { message?: { content?: unknown } } | undefined;
+    const content = typeof first?.message?.content === "string" ? first.message.content : "";
+    const usageObj = json.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
+    const promptTokens =
+      typeof usageObj?.prompt_tokens === "number"
+        ? usageObj.prompt_tokens
+        : estimateConservativeInputTokens(request.prompt);
+    const completionTokens =
+      typeof usageObj?.completion_tokens === "number"
+        ? usageObj.completion_tokens
+        : estimateConservativeInputTokens(content);
+
+    return {
+      content,
+      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      model,
+      usage: { promptTokens, completionTokens },
+    };
+  }
+}
+
+export class GeminiProvider implements LlmProvider {
+  readonly name = "gemini";
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly timeoutMs: number;
+  readonly httpRetries: number;
+  readonly pricing: ModelPricing;
+
+  constructor(options: HttpProviderOptions = {}) {
+    this.model = options.model ?? "gemini-2.5-flash";
+    this.baseUrl = (
+      options.baseUrl ??
+      process.env.GEMINI_BASE_URL ??
+      "https://generativelanguage.googleapis.com/v1beta"
+    ).replace(/\/+$/, "");
+    this.apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.httpRetries = options.httpRetries ?? 2;
+    this.pricing = resolveModelPricing(this.model, "cloud", options.pricing);
+  }
+
+  async complete(request: LlmRequest): Promise<LlmResponse> {
+    const model = request.model || this.model;
+    const url = this.apiKey
+      ? `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`
+      : `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+
+    const generationConfig: Record<string, unknown> = {
+      responseMimeType: "application/json",
+    };
+    if (request.maxOutputTokens !== undefined) {
+      generationConfig.maxOutputTokens = request.maxOutputTokens;
+    }
+
+    const payload: Record<string, unknown> = {
+      contents: [{ role: "user", parts: [{ text: request.prompt }] }],
+      generationConfig,
+    };
+    if (request.systemPrompt) {
+      payload.systemInstruction = { parts: [{ text: request.systemPrompt }] };
+    }
+
+    const json = await fetchJsonWithBackoff(
+      url,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+      {
+        provider: this.name,
+        model,
+        timeoutMs: this.timeoutMs,
+        httpRetries: this.httpRetries,
+      },
+    );
+
+    const candidates = Array.isArray(json.candidates) ? json.candidates : [];
+    const firstCand = candidates[0] as { content?: { parts?: Array<{ text?: unknown }> } } | undefined;
+    const parts = firstCand?.content?.parts ?? [];
+    const content = typeof parts[0]?.text === "string" ? parts[0].text : "";
+    const meta = json.usageMetadata as
+      | { promptTokenCount?: unknown; candidatesTokenCount?: unknown }
+      | undefined;
+    const promptTokens =
+      typeof meta?.promptTokenCount === "number"
+        ? meta.promptTokenCount
+        : estimateConservativeInputTokens(request.prompt);
+    const completionTokens =
+      typeof meta?.candidatesTokenCount === "number"
+        ? meta.candidatesTokenCount
+        : estimateConservativeInputTokens(content);
+
+    return {
+      content,
+      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      model,
+      usage: { promptTokens, completionTokens },
+    };
+  }
+}
+
+export class AnthropicProvider implements LlmProvider {
+  readonly name = "anthropic";
+  readonly model: string;
+  readonly baseUrl: string;
+  readonly apiKey?: string;
+  readonly timeoutMs: number;
+  readonly httpRetries: number;
+  readonly pricing: ModelPricing;
+
+  constructor(options: HttpProviderOptions = {}) {
+    this.model = options.model ?? "claude-sonnet-4-5";
+    this.baseUrl = (options.baseUrl ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com/v1").replace(
+      /\/+$/,
+      "",
+    );
+    this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.httpRetries = options.httpRetries ?? 2;
+    this.pricing = resolveModelPricing(this.model, "frontier", options.pricing);
+  }
+
+  async complete(request: LlmRequest): Promise<LlmResponse> {
+    const model = request.model || this.model;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "anthropic-version": "2023-06-01",
+    };
+    if (this.apiKey) {
+      headers["x-api-key"] = this.apiKey;
+    }
+
+    const payload: Record<string, unknown> = {
+      model,
+      max_tokens: request.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+      messages: [{ role: "user", content: request.prompt }],
+    };
+    if (request.systemPrompt) {
+      payload.system = request.systemPrompt;
+    }
+
+    const json = await fetchJsonWithBackoff(
+      `${this.baseUrl}/messages`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+      },
+      {
+        provider: this.name,
+        model,
+        timeoutMs: this.timeoutMs,
+        httpRetries: this.httpRetries,
+      },
+    );
+
+    const contentBlocks = Array.isArray(json.content) ? json.content : [];
+    const firstBlock = contentBlocks[0] as { text?: unknown } | undefined;
+    const content = typeof firstBlock?.text === "string" ? firstBlock.text : "";
+    const usageObj = json.usage as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
+    const promptTokens =
+      typeof usageObj?.input_tokens === "number"
+        ? usageObj.input_tokens
+        : estimateConservativeInputTokens(request.prompt);
+    const completionTokens =
+      typeof usageObj?.output_tokens === "number"
+        ? usageObj.output_tokens
+        : estimateConservativeInputTokens(content);
+
+    return {
+      content,
+      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      model,
+      usage: { promptTokens, completionTokens },
+    };
+  }
+}
+
+export function autoForTier(
+  tier: CascadeTierKind,
+  model: string,
+  options: Omit<HttpProviderOptions, "model"> = {},
+): LlmProvider {
+  const lower = model.trim().toLowerCase();
+  if (tier === "local") {
+    return new OllamaProvider({ ...options, model, pricing: options.pricing ?? ZERO_LOCAL_PRICING });
+  }
+  if (lower.startsWith("claude")) {
+    return new AnthropicProvider({ ...options, model });
+  }
+  if (lower.startsWith("gemini")) {
+    return new GeminiProvider({ ...options, model });
+  }
+  return new OpenAiProvider({ ...options, model });
+}
+
+export const providers = {
+  ollama: (options?: HttpProviderOptions) => new OllamaProvider(options),
+  openai: (options?: HttpProviderOptions) => new OpenAiProvider(options),
+  gemini: (options?: HttpProviderOptions) => new GeminiProvider(options),
+  anthropic: (options?: HttpProviderOptions) => new AnthropicProvider(options),
+  mock: (options?: MockLlmProviderOptions) => new MockLlmProvider(options),
+  autoForTier,
+  cascade: (tiers: CascadeTier[], options?: CascadeOptions) => new CascadeLlmProvider(tiers, options),
+};

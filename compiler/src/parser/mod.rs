@@ -4,8 +4,8 @@ use crate::diagnostics::{Diagnostic, Span, ERR_PARSER};
 use crate::lexer::{self, RawTemplateSegment, Token, TokenKind};
 use ast::{
     AgentDecl, BinaryOp, Block, BudgetSpec, Expr, FnDecl, Item, NamedArg, Param, Program,
-    RiskTier, SchemaDecl, SchemaField, Stmt, TemplatePart, ToolDecl, ToolFnDecl, ToolRef, TypeExpr,
-    UnaryOp,
+    RiskTier, RouteSpec, RouteTier, SchemaDecl, SchemaField, Stmt, TemplatePart, ToolDecl,
+    ToolFnDecl, ToolRef, TypeExpr, UnaryOp,
 };
 
 pub fn parse(file: &str, tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
@@ -279,12 +279,25 @@ impl<'a> Parser<'a> {
 
         self.expect(&TokenKind::LBrace, "`{` to open agent block")?;
 
+        let mut route: Option<RouteSpec> = None;
         let mut uses: Option<Vec<ToolRef>> = None;
         let mut budget: Option<BudgetSpec> = None;
         let mut methods: Vec<FnDecl> = Vec::new();
 
         while !self.at_eof() && !self.check(&TokenKind::RBrace) {
             match self.peek_kind() {
+                Some(TokenKind::Ident(kw)) if kw == "route" => {
+                    if route.is_some() {
+                        return Err(Diagnostic::error(
+                            ERR_PARSER,
+                            "duplicate `route` clause in agent block",
+                            self.file,
+                            self.current_span(),
+                        ));
+                    }
+                    route = Some(self.parse_route_clause()?);
+                    self.match_kind(&TokenKind::Semi);
+                }
                 Some(TokenKind::Uses) => {
                     if uses.is_some() {
                         return Err(Diagnostic::error(
@@ -315,7 +328,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     return Err(Diagnostic::error(
                         ERR_PARSER,
-                        "expected `uses`, `budget`, or `fn` inside agent block",
+                        "expected `route`, `uses`, `budget`, or `fn` inside agent block",
                         self.file,
                         self.current_span(),
                     ));
@@ -327,9 +340,36 @@ impl<'a> Parser<'a> {
         Ok(AgentDecl {
             name,
             config,
+            route,
             uses,
             budget,
             methods,
+            span: start_span.merge(end_span),
+        })
+    }
+
+    fn parse_route_clause(&mut self) -> Result<RouteSpec, Diagnostic> {
+        let (_, start_span) = self.expect_ident("`route`")?;
+        self.expect(&TokenKind::Colon, "`:` after `route`")?;
+        self.expect(&TokenKind::LBracket, "`[` after `route:`")?;
+        let mut tiers = Vec::new();
+        while !self.at_eof() && !self.check(&TokenKind::RBracket) {
+            let (tier, tier_span) = self.expect_ident("for route tier (`local`, `cloud`, or `frontier`)")?;
+            self.expect(&TokenKind::LParen, "`(` after route tier")?;
+            let model = self.expect_plain_string("route model name")?;
+            let end_paren = self.expect(&TokenKind::RParen, "`)` after route model name")?;
+            tiers.push(RouteTier {
+                tier,
+                model,
+                span: tier_span.merge(end_paren),
+            });
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end_span = self.expect(&TokenKind::RBracket, "`]` to close `route` list")?;
+        Ok(RouteSpec {
+            tiers,
             span: start_span.merge(end_span),
         })
     }

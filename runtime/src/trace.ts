@@ -1,9 +1,19 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { BudgetSnapshot } from "./budget.js";
-import { RiksuError } from "./errors.js";
-import type { LlmProvider, LlmRequest, LlmResponse } from "./llm.js";
+import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
+import { RiksuError, SchemaValidationError } from "./errors.js";
+import {
+  isCascadeLlmProvider,
+  type CascadeCapableProvider,
+  type CascadeExecutionOptions,
+  type CascadeExecutionResult,
+  type CascadeTraceObserver,
+  type LlmProvider,
+  type LlmRequest,
+  type LlmResponse,
+} from "./llm.js";
 import type { McpBeforeCallHook, McpToolHandler, RiskTier } from "./mcp.js";
+import { promptWithSchema, validateJsonAgainstSchema } from "./prompt.js";
 import { RiksuRuntime, type RiksuRuntimeOptions } from "./runtime.js";
 import { isSecret } from "./security.js";
 
@@ -12,6 +22,8 @@ export interface LlmTraceEvent {
   kind: "llm";
   timestamp: string;
   model: string;
+  tier?: string;
+  escalatedFrom?: string[];
   prompt: string;
   systemPrompt?: string;
   response: string;
@@ -119,6 +131,8 @@ export class TraceRecorder {
       kind: "llm",
       timestamp: new Date().toISOString(),
       model: entry.model,
+      tier: entry.tier,
+      escalatedFrom: entry.escalatedFrom ? [...entry.escalatedFrom] : undefined,
       prompt: entry.prompt,
       systemPrompt: entry.systemPrompt,
       response: entry.response,
@@ -234,8 +248,19 @@ export class ReplayRunner {
     const dryRunMockResult = this.dryRunMockResult;
     const liveLlm = this.liveLlm ?? overrides.llm;
 
-    const replayLlm: LlmProvider = {
+    const traceModel = this.trace.model;
+    const replayLlm: CascadeCapableProvider = {
       name: liveLlm ? `replay(${liveLlm.name})` : "replay-cache",
+      bindBudget: (budget: BudgetGuard) => {
+        if (liveLlm && isCascadeLlmProvider(liveLlm)) {
+          liveLlm.bindBudget?.(budget);
+        }
+      },
+      setTraceObserver: (observer: CascadeTraceObserver | undefined) => {
+        if (liveLlm && isCascadeLlmProvider(liveLlm)) {
+          liveLlm.setTraceObserver?.(observer);
+        }
+      },
       complete: async (request: LlmRequest): Promise<LlmResponse> => {
         const step = cursor;
         const cached = traceEvents.find((ev) => ev.step === step);
@@ -245,6 +270,9 @@ export class ReplayRunner {
           return {
             content: cached.response,
             costUsd: 0,
+            tier: cached.tier,
+            model: cached.model,
+            escalatedFrom: cached.escalatedFrom,
           };
         }
 
@@ -256,6 +284,95 @@ export class ReplayRunner {
           return {
             content: cached.response,
             costUsd: dryRun ? 0 : cached.costUsd,
+            tier: cached.tier,
+            model: cached.model,
+            escalatedFrom: cached.escalatedFrom,
+          };
+        }
+
+        throw new RiksuError(
+          "REPLAY_LLM_MISSING",
+          `No live LLM provider configured for replay step ${step}`,
+        );
+      },
+      executeWithValidation: async <T>(
+        opts: CascadeExecutionOptions<T>,
+      ): Promise<CascadeExecutionResult<T>> => {
+        const step = cursor;
+        const cached = traceEvents.find((ev) => ev.step === step);
+        cursor += 1;
+
+        if (step < fromStep && cached && cached.kind === "llm") {
+          opts.budget?.recordStep(0, opts.label ?? `replay:cached_step_${step}`);
+          const check = validateJsonAgainstSchema(cached.response, opts.schema);
+          if (!check.ok) {
+            throw new SchemaValidationError(
+              `Cached trace step ${step} failed schema validation: ${check.errorSummary}`,
+              {
+                attempts: 1,
+                lastRawOutput: cached.response,
+                zodError: check.zodError,
+                parseError: check.parseError,
+              },
+            );
+          }
+          return {
+            data: check.data,
+            rawContent: cached.response,
+            tier: cached.tier ?? "cached",
+            model: cached.model,
+            costUsd: 0,
+            escalatedFrom: cached.escalatedFrom ?? [],
+          };
+        }
+
+        if (liveLlm) {
+          if (isCascadeLlmProvider(liveLlm)) {
+            return liveLlm.executeWithValidation(opts);
+          }
+          const data = await promptWithSchema<T>({
+            prompt: opts.prompt,
+            schema: opts.schema,
+            systemPrompt: opts.systemPrompt,
+            maxRetries: opts.maxRetriesPerTier,
+            maxOutputTokens: opts.maxOutputTokens,
+            label: opts.label,
+            llm: liveLlm,
+            budget: opts.budget,
+            model: traceModel,
+          });
+          return {
+            data,
+            rawContent: JSON.stringify(data),
+            tier: "live",
+            model: traceModel,
+            costUsd: 0,
+            escalatedFrom: [],
+          };
+        }
+
+        if (cached && cached.kind === "llm") {
+          const cost = dryRun ? 0 : cached.costUsd;
+          opts.budget?.recordStep(cost, opts.label ?? `replay:step_${step}`);
+          const check = validateJsonAgainstSchema(cached.response, opts.schema);
+          if (!check.ok) {
+            throw new SchemaValidationError(
+              `Cached trace step ${step} failed schema validation: ${check.errorSummary}`,
+              {
+                attempts: 1,
+                lastRawOutput: cached.response,
+                zodError: check.zodError,
+                parseError: check.parseError,
+              },
+            );
+          }
+          return {
+            data: check.data,
+            rawContent: cached.response,
+            tier: cached.tier ?? "cached",
+            model: cached.model,
+            costUsd: cost,
+            escalatedFrom: cached.escalatedFrom ?? [],
           };
         }
 

@@ -1,0 +1,20 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+schema TriageResult {
+    approved: bool
+    reason: string
+}
+
+agent TaintLaunderer(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn launder_string(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let decision: TriageResult = prompt """
+            Summarize customer issue: {msg}
+        """
+        return crm.update_note(ticket_id, decision.reason)
+    }
+}

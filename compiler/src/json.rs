@@ -1,0 +1,419 @@
+use std::collections::BTreeMap;
+
+use crate::codegen::typescript::json_quote;
+use crate::diagnostics::{Diagnostic, Span};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<(JsonVal, Span)>),
+    Object(BTreeMap<String, (JsonVal, Span)>),
+}
+
+impl JsonVal {
+    pub fn obj(entries: Vec<(impl Into<String>, JsonVal)>) -> Self {
+        let mut map = BTreeMap::new();
+        let sp = Span::point(1, 1);
+        for (k, v) in entries {
+            map.insert(k.into(), (v, sp));
+        }
+        JsonVal::Object(map)
+    }
+
+    pub fn arr(items: Vec<JsonVal>) -> Self {
+        let sp = Span::point(1, 1);
+        JsonVal::Array(items.into_iter().map(|v| (v, sp)).collect())
+    }
+}
+
+pub fn canonical_json(val: &JsonVal) -> String {
+    match val {
+        JsonVal::Null => "null".to_string(),
+        JsonVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonVal::Number(n) => format_json_number(*n),
+        JsonVal::String(s) => json_quote(s),
+        JsonVal::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, (item, _)) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        JsonVal::Object(map) => {
+            let mut out = String::from("{");
+            for (idx, (k, (v, _))) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&json_quote(k));
+                out.push(':');
+                out.push_str(&canonical_json(v));
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+pub fn pretty_json(val: &JsonVal) -> String {
+    let mut out = String::new();
+    write_pretty(val, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+fn write_pretty(val: &JsonVal, indent: usize, out: &mut String) {
+    match val {
+        JsonVal::Null => out.push_str("null"),
+        JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonVal::Number(n) => out.push_str(&format_json_number(*n)),
+        JsonVal::String(s) => out.push_str(&json_quote(s)),
+        JsonVal::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            let child_pad = "  ".repeat(indent + 1);
+            for (idx, (item, _)) in items.iter().enumerate() {
+                out.push_str(&child_pad);
+                write_pretty(item, indent + 1, out);
+                if idx + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&"  ".repeat(indent));
+            out.push(']');
+        }
+        JsonVal::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let child_pad = "  ".repeat(indent + 1);
+            let len = map.len();
+            for (idx, (k, (v, _))) in map.iter().enumerate() {
+                out.push_str(&child_pad);
+                out.push_str(&json_quote(k));
+                out.push_str(": ");
+                write_pretty(v, indent + 1, out);
+                if idx + 1 < len {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&"  ".repeat(indent));
+            out.push('}');
+        }
+    }
+}
+
+fn format_json_number(n: f64) -> String {
+    if !n.is_finite() {
+        return "null".to_string();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
+        return format!("{}", *(&n) as i64);
+    }
+    format!("{}", n)
+}
+
+pub fn parse_json(file: &str, src: &str, err_code: &str) -> Result<(JsonVal, Span), Diagnostic> {
+    let mut parser = JsonParser::new(file, src, err_code);
+    let (val, span) = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.peek().is_some() {
+        return Err(Diagnostic::error(
+            err_code,
+            "unexpected trailing characters after JSON root",
+            file,
+            Span::point(parser.line, parser.col),
+        ));
+    }
+    Ok((val, span))
+}
+
+struct JsonParser<'a> {
+    file: &'a str,
+    err_code: &'a str,
+    chars: Vec<char>,
+    pos: usize,
+    line: usize,
+    col: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(file: &'a str, src: &str, err_code: &'a str) -> Self {
+        let clean = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+        Self {
+            file,
+            err_code,
+            chars: clean.chars().collect(),
+            pos: 0,
+            line: 1,
+            col: 1,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<char> {
+        let ch = self.chars.get(self.pos).copied()?;
+        self.pos += 1;
+        if ch == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>, span: Span) -> Diagnostic {
+        Diagnostic::error(self.err_code, msg, self.file, span)
+    }
+
+    fn parse_value(&mut self) -> Result<(JsonVal, Span), Diagnostic> {
+        self.skip_ws();
+        let line = self.line;
+        let col = self.col;
+        let ch = match self.peek() {
+            Some(c) => c,
+            None => {
+                return Err(self.err("unexpected end of JSON", Span::point(line, col)));
+            }
+        };
+
+        match ch {
+            '{' => self.parse_object(),
+            '[' => self.parse_array(),
+            '"' => {
+                let s = self.parse_string()?;
+                Ok((JsonVal::String(s), Span::point(line, col)))
+            }
+            't' => {
+                self.expect_literal("true", Span::point(line, col))?;
+                Ok((JsonVal::Bool(true), Span::point(line, col)))
+            }
+            'f' => {
+                self.expect_literal("false", Span::point(line, col))?;
+                Ok((JsonVal::Bool(false), Span::point(line, col)))
+            }
+            'n' => {
+                self.expect_literal("null", Span::point(line, col))?;
+                Ok((JsonVal::Null, Span::point(line, col)))
+            }
+            '-' | '0'..='9' => self.parse_number(),
+            other => Err(self.err(
+                format!("unexpected character `{}` in JSON", other),
+                Span::point(line, col),
+            )),
+        }
+    }
+
+    fn expect_literal(&mut self, expected: &str, span: Span) -> Result<(), Diagnostic> {
+        for exp_ch in expected.chars() {
+            if self.advance() != Some(exp_ch) {
+                return Err(self.err(format!("expected `{}` in JSON", expected), span));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_string(&mut self) -> Result<String, Diagnostic> {
+        let start_line = self.line;
+        let start_col = self.col;
+        if self.advance() != Some('"') {
+            return Err(self.err("expected string literal", Span::point(start_line, start_col)));
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.advance() {
+            if ch == '"' {
+                return Ok(out);
+            }
+            if ch == '\\' {
+                let esc = match self.advance() {
+                    Some(c) => c,
+                    None => {
+                        return Err(self.err(
+                            "unterminated escape in JSON string",
+                            Span::point(start_line, start_col),
+                        ));
+                    }
+                };
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            match self.advance() {
+                                Some(h) => hex.push(h),
+                                None => {
+                                    return Err(self.err(
+                                        "incomplete unicode escape in JSON string",
+                                        Span::point(start_line, start_col),
+                                    ));
+                                }
+                            }
+                        }
+                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
+                            self.err(
+                                "invalid unicode escape in JSON string",
+                                Span::point(start_line, start_col),
+                            )
+                        })?;
+                        let ch_u = char::from_u32(code).ok_or_else(|| {
+                            self.err(
+                                "invalid unicode scalar in JSON string",
+                                Span::point(start_line, start_col),
+                            )
+                        })?;
+                        out.push(ch_u);
+                    }
+                    other => {
+                        return Err(self.err(
+                            format!("invalid JSON escape `\\{}`", other),
+                            Span::point(start_line, start_col),
+                        ));
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Err(self.err(
+            "unterminated JSON string literal",
+            Span::point(start_line, start_col),
+        ))
+    }
+
+    fn parse_number(&mut self) -> Result<(JsonVal, Span), Diagnostic> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let mut raw = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E') {
+                raw.push(c);
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let span = Span::point(start_line, start_col);
+        let num = raw
+            .parse::<f64>()
+            .map_err(|_| self.err(format!("invalid JSON number `{}`", raw), span))?;
+        Ok((JsonVal::Number(num), span))
+    }
+
+    fn parse_array(&mut self) -> Result<(JsonVal, Span), Diagnostic> {
+        let start_line = self.line;
+        let start_col = self.col;
+        self.advance(); // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.advance();
+            return Ok((JsonVal::Array(items), Span::point(start_line, start_col)));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.advance();
+                }
+                Some(']') => {
+                    self.advance();
+                    return Ok((JsonVal::Array(items), Span::point(start_line, start_col)));
+                }
+                _ => {
+                    return Err(self.err(
+                        "expected `,` or `]` in JSON array",
+                        Span::point(self.line, self.col),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<(JsonVal, Span), Diagnostic> {
+        let start_line = self.line;
+        let start_col = self.col;
+        self.advance(); // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.advance();
+            return Ok((JsonVal::Object(map), Span::point(start_line, start_col)));
+        }
+        loop {
+            self.skip_ws();
+            let key_line = self.line;
+            let key_col = self.col;
+            if self.peek() != Some('"') {
+                return Err(self.err(
+                    "expected string key in JSON object",
+                    Span::point(key_line, key_col),
+                ));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.advance() != Some(':') {
+                return Err(self.err(
+                    "expected `:` after JSON object key",
+                    Span::point(self.line, self.col),
+                ));
+            }
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.advance();
+                }
+                Some('}') => {
+                    self.advance();
+                    return Ok((JsonVal::Object(map), Span::point(start_line, start_col)));
+                }
+                _ => {
+                    return Err(self.err(
+                        "expected `,` or `}` in JSON object",
+                        Span::point(self.line, self.col),
+                    ));
+                }
+            }
+        }
+    }
+}

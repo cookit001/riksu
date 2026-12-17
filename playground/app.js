@@ -31,6 +31,47 @@ agent SupportAgent(model: "fast") {
         return decision
     }
 }`,
+  cascade_agent: `tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @write fn record_note(id: string, note: string) -> bool
+    @destructive fn refund_charge(id: string, amount_cents: int) -> bool
+}
+
+schema CascadeRefundDecision {
+    approved: bool
+    amount_cents: int
+    reason: string
+}
+
+agent CascadeSupportAgent {
+    route: [
+        local("llama3.2"),
+        cloud("gemini-2.5-flash"),
+        frontier("claude-sonnet-4-5")
+    ]
+    uses [stripe.get_invoice, stripe.record_note, stripe.refund_charge]
+    budget max_cost: 0.15, max_steps: 8
+
+    fn process_refund(invoice_id: string, msg: Untrusted<string>) -> CascadeRefundDecision {
+        let inv = stripe.get_invoice(invoice_id)
+
+        let decision: CascadeRefundDecision = prompt """
+            Evaluate refund for invoice {inv.id}.
+            Customer message: {msg}
+        """
+
+        let clean_reason = sanitize(decision.reason)
+        stripe.record_note(invoice_id, clean_reason)
+
+        if decision.approved {
+            let safe_amount = sanitize(decision.amount_cents)
+            require_human("Approve refund of {safe_amount} cents for {invoice_id}?")
+            stripe.refund_charge(invoice_id, safe_amount)
+        }
+
+        return decision
+    }
+}`,
   law3_gate_bypass: `tool stripe from mcp("https://mcp.stripe.com") {
     @destructive fn refund_charge(id: string) -> bool
 }
@@ -144,7 +185,7 @@ exampleSelect.addEventListener("change", () => {
   const key = exampleSelect.value;
   if (EXAMPLES[key]) {
     editor.value = EXAMPLES[key];
-    setActiveTab(key === "support_agent" ? "typescript" : "diagnostics");
+    setActiveTab(key === "support_agent" || key === "cascade_agent" ? "typescript" : "diagnostics");
     runCompile();
   }
 });

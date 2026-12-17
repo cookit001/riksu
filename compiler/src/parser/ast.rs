@@ -61,9 +61,23 @@ pub struct SchemaField {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct RouteTier {
+    pub tier: String,
+    pub model: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteSpec {
+    pub tiers: Vec<RouteTier>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct AgentDecl {
     pub name: String,
     pub config: Vec<NamedArg>,
+    pub route: Option<RouteSpec>,
     pub uses: Option<Vec<ToolRef>>,
     pub budget: Option<BudgetSpec>,
     pub methods: Vec<FnDecl>,

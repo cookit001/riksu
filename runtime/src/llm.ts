@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
 
 export interface LlmRequest {
   prompt: string;
@@ -7,11 +8,15 @@ export interface LlmRequest {
   attempt: number;
   previousErrors?: string[];
   schema?: z.ZodTypeAny;
+  maxOutputTokens?: number;
 }
 
 export interface LlmResponse {
   content: string;
   costUsd: number;
+  tier?: string;
+  model?: string;
+  escalatedFrom?: string[];
   usage?: {
     promptTokens: number;
     completionTokens: number;
@@ -21,6 +26,51 @@ export interface LlmResponse {
 export interface LlmProvider {
   readonly name: string;
   complete(request: LlmRequest): Promise<LlmResponse>;
+}
+
+export interface CascadeExecutionOptions<T> {
+  prompt: string;
+  schema: z.ZodType<T, z.ZodTypeDef, any>;
+  systemPrompt?: string;
+  budget?: BudgetGuard;
+  maxRetriesPerTier?: number;
+  maxOutputTokens?: number;
+  label?: string;
+}
+
+export interface CascadeExecutionResult<T> {
+  data: T;
+  rawContent: string;
+  tier: string;
+  model: string;
+  costUsd: number;
+  escalatedFrom: string[];
+}
+
+export type CascadeTraceObserver = (event: {
+  model: string;
+  tier: string;
+  escalatedFrom: string[];
+  prompt: string;
+  systemPrompt?: string;
+  response: string;
+  costUsd: number;
+  budgetAfter?: BudgetSnapshot;
+}) => void;
+
+export interface CascadeCapableProvider extends LlmProvider {
+  executeWithValidation<T>(options: CascadeExecutionOptions<T>): Promise<CascadeExecutionResult<T>>;
+  bindBudget?(budget: BudgetGuard): void;
+  setTraceObserver?(observer: CascadeTraceObserver | undefined): void;
+}
+
+/** Structural type guard so wrapped/proxied cascade providers work reliably without relying solely on `instanceof`. */
+export function isCascadeLlmProvider(llm: LlmProvider): llm is CascadeCapableProvider {
+  return (
+    typeof llm === "object" &&
+    llm !== null &&
+    typeof (llm as Partial<CascadeCapableProvider>).executeWithValidation === "function"
+  );
 }
 
 export type MockLlmResponder =

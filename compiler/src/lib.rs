@@ -1,6 +1,8 @@
+pub mod attest;
 pub mod checker;
 pub mod codegen;
 pub mod diagnostics;
+pub mod json;
 pub mod lexer;
 pub mod lockfile;
 pub mod parser;
@@ -15,6 +17,15 @@ pub fn check_source(file: &str, source: &str) -> Result<CheckedProgram, Vec<Diag
     let tokens = lexer::lex(file, source)?;
     let program = parser::parse(file, tokens)?;
     checker::check(file, program)
+}
+
+pub fn compile_source_checked(
+    file: &str,
+    source: &str,
+) -> Result<(CheckedProgram, CompileOutput), Vec<Diagnostic>> {
+    let checked = check_source(file, source)?;
+    let output = codegen::generate(&checked);
+    Ok((checked, output))
 }
 
 pub fn compile_source(file: &str, source: &str) -> Result<CompileOutput, Vec<Diagnostic>> {

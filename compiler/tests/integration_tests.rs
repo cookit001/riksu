@@ -1,12 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
 use riksu::replay::parse_and_validate_trace;
-use riksu::{compile_source, lock_source};
+use riksu::{compile_source, compile_source_checked, lock_source};
 use riksu::diagnostics::{
-    ERR_LAW1_UNLISTED_TOOL, ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET,
-    ERR_LAW3_UNGATED_DESTRUCTIVE, ERR_LAW4_UNTRUSTED_SINK, ERR_LAW5_SECRET_LOG,
-    ERR_LAW5_SECRET_PROMPT, ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL,
+    ERR_ATTEST, ERR_LAW1_UNLISTED_TOOL, ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET,
+    ERR_LAW3_UNGATED_DESTRUCTIVE, ERR_LAW4_LLM_TAINT_LAUNDERING, ERR_LAW4_UNTRUSTED_SINK,
+    ERR_LAW5_SECRET_LOG, ERR_LAW5_SECRET_PROMPT, ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL,
+    ERR_ROUTE,
 };
 
 fn repo_root() -> PathBuf {
@@ -151,6 +153,16 @@ fn red_team_all_five_laws_are_enforced() {
             "tests/red_team/law5_secret_to_external_tool.rk",
             ERR_LAW5_SECRET_TOOL,
         ),
+        (
+            "tests/red_team/law4_llm_taint_laundering.rk",
+            ERR_LAW4_LLM_TAINT_LAUNDERING,
+        ),
+        (
+            "tests/red_team/law4_llm_numeric_taint_laundering.rk",
+            ERR_LAW4_LLM_TAINT_LAUNDERING,
+        ),
+        ("tests/red_team/route_empty_cascade.rk", ERR_ROUTE),
+        ("tests/red_team/route_invalid_tier.rk", ERR_ROUTE),
     ];
 
     for (path, expected_code) in cases {
@@ -262,4 +274,132 @@ fn replay_validator_accepts_valid_trace_and_plans_dry_run() {
     let plan = summary.format_plan(3, true);
     assert!(plan.contains("[CACHED $0.00]"));
     assert!(plan.contains("[DRY-RUN MOCKED @destructive]"));
+}
+
+#[test]
+fn valid_cascade_agent_compiles_with_model_route() {
+    let out = compile_fixture("tests/valid/cascade_agent.rk")
+        .expect("cascade_agent.rk should compile cleanly");
+    assert!(out
+        .typescript
+        .contains("import { providers } from \"@riksu/runtime\";"));
+    assert!(out.typescript.contains("providers.cascade(["));
+    assert!(out
+        .typescript
+        .contains("{ tier: \"local\", model: \"llama3.2\" }"));
+    assert!(out
+        .typescript
+        .contains("{ tier: \"cloud\", model: \"gemini-2.5-flash\" }"));
+    assert!(out
+        .typescript
+        .contains("{ tier: \"frontier\", model: \"claude-sonnet-4-5\" }"));
+    assert!(out.typescript.contains("sanitize(decision.reason)"));
+    assert!(out.typescript.contains("sanitize(decision.amount_cents)"));
+    assert!(out.manifest_json.contains("\"modelRoute\": ["));
+    assert!(out.manifest_json.contains("\"tier\": \"frontier\""));
+}
+
+#[test]
+fn attestation_generate_and_verify_detects_all_tampering() {
+    let temp_dir = std::env::temp_dir().join(format!("riksu_attest_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let src_path = temp_dir.join("support_agent.rk");
+    let orig_src = fs::read_to_string(repo_root().join("tests/valid/support_agent.rk"))
+        .expect("read support_agent.rk");
+    fs::write(&src_path, &orig_src).expect("write temp .rk");
+
+    let (checked, output) =
+        compile_source_checked("support_agent.rk", &orig_src).expect("compile support_agent");
+    let lock_json = lock_source("support_agent.rk", &orig_src).expect("lock support_agent");
+
+    let ts_path = temp_dir.join("support_agent.ts");
+    let manifest_path = temp_dir.join("agent.json");
+    let lock_path = temp_dir.join("riksu.lock");
+    let attest_path = temp_dir.join("support_agent.attest.json");
+
+    fs::write(&ts_path, &output.typescript).expect("write ts");
+    fs::write(&manifest_path, &output.manifest_json).expect("write manifest");
+    fs::write(&lock_path, &lock_json).expect("write lock");
+
+    let key = b"super-secret-ci-key";
+    let attest = generate_attestation(&AttestInputs {
+        checked: &checked,
+        source_path: &src_path,
+        source_bytes: orig_src.as_bytes(),
+        ts_path: &ts_path,
+        ts_bytes: output.typescript.as_bytes(),
+        manifest_path: &manifest_path,
+        manifest_bytes: output.manifest_json.as_bytes(),
+        lockfile: Some((&lock_path, lock_json.as_bytes())),
+        attest_dir: &temp_dir,
+        signing_key: Some(("RIKSU_TEST_KEY", key)),
+    });
+    assert!(attest.signed);
+    assert!(attest.warnings.is_empty());
+    assert!(attest
+        .json
+        .contains("\"signatureMode\": \"hmac-sha256-symmetric\""));
+    assert!(attest.json.contains("\"algorithm\": \"HMAC-SHA256\""));
+    assert!(attest.json.contains("\"law3_destructive_gates\""));
+    assert!(attest.json.contains("\"sourcePath\": \"support_agent.rk\""));
+    assert!(!attest.json.contains("\\\\"));
+    fs::write(&attest_path, &attest.json).expect("write attest.json");
+
+    // 1. Clean verification succeeds
+    let report = verify_attestation(&attest_path, Some(("RIKSU_TEST_KEY", key)), false)
+        .expect("clean attestation should verify");
+    assert!(report.signed);
+    assert_eq!(report.verified_artifacts, 4);
+    assert_eq!(report.agent_count, 1);
+
+    // 2. Wrong signing key fails with E008
+    let wrong_key = verify_attestation(&attest_path, Some(("RIKSU_TEST_KEY", b"wrong-key")), false);
+    assert!(wrong_key.is_err());
+    assert_eq!(wrong_key.err().unwrap()[0].code, ERR_ATTEST);
+
+    // 3. Missing signing key fails with E008
+    let no_key = verify_attestation(&attest_path, None, false);
+    assert!(no_key.is_err());
+    assert_eq!(no_key.err().unwrap()[0].code, ERR_ATTEST);
+
+    // 4. Tampered compiled TS fails with E008
+    fs::write(&ts_path, "// tampered\n").expect("tamper ts");
+    let tampered_ts = verify_attestation(&attest_path, Some(("RIKSU_TEST_KEY", key)), false);
+    assert_eq!(tampered_ts.err().unwrap()[0].code, ERR_ATTEST);
+    fs::write(&ts_path, &output.typescript).expect("restore ts");
+
+    // 5. Tampered proof payload inside attest.json fails with E008
+    let tampered_attest = attest.json.replace("\"maxSteps\": 6", "\"maxSteps\": 999");
+    fs::write(&attest_path, &tampered_attest).expect("tamper attest proof");
+    let tampered_proof = verify_attestation(&attest_path, Some(("RIKSU_TEST_KEY", key)), false);
+    assert_eq!(tampered_proof.err().unwrap()[0].code, ERR_ATTEST);
+
+    // 6. Signature downgrade (`signed: false`) rejected when signing key requested
+    let unsigned_attest = generate_attestation(&AttestInputs {
+        checked: &checked,
+        source_path: &src_path,
+        source_bytes: orig_src.as_bytes(),
+        ts_path: &ts_path,
+        ts_bytes: output.typescript.as_bytes(),
+        manifest_path: &manifest_path,
+        manifest_bytes: output.manifest_json.as_bytes(),
+        lockfile: Some((&lock_path, lock_json.as_bytes())),
+        attest_dir: &temp_dir,
+        signing_key: None,
+    });
+    fs::write(&attest_path, &unsigned_attest.json).expect("write unsigned attest");
+    let downgrade = verify_attestation(&attest_path, Some(("RIKSU_TEST_KEY", key)), false);
+    assert_eq!(downgrade.err().unwrap()[0].code, ERR_ATTEST);
+
+    // 7. Absolute path in attestation rejected by default
+    let abs_attest = unsigned_attest
+        .json
+        .replace("\"sourcePath\": \"support_agent.rk\"", "\"sourcePath\": \"/abs/support_agent.rk\"");
+    fs::write(&attest_path, &abs_attest).expect("write abs path attest");
+    let abs_err = verify_attestation(&attest_path, None, false);
+    assert_eq!(abs_err.err().unwrap()[0].code, ERR_ATTEST);
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

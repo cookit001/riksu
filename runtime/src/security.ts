@@ -26,11 +26,13 @@ function defaultStringSanitize(raw: string): string {
 }
 
 /**
- * Sanitizes an `Untrusted<T>` value and removes the `Untrusted` brand.
+ * Sanitizes an `Untrusted<T>` value (or a tainted LLM-prompt field) and removes the `Untrusted` brand.
  * When no custom `transform` is supplied, string values strip unsafe control chars and tags.
  */
-export function sanitize<T>(value: Untrusted<T>, transform?: (raw: T) => T): T {
-  const raw = value as unknown as T;
+export function sanitize<T>(value: Untrusted<T>, transform?: (raw: T) => T): T;
+export function sanitize<T>(value: T, transform?: (raw: T) => T): T;
+export function sanitize<T>(value: Untrusted<T> | T, transform?: (raw: T) => T): T {
+  const raw = value as T;
   if (transform) {
     return transform(raw);
   }

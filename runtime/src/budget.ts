@@ -31,14 +31,23 @@ function roundUsd(value: number): number {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
+export interface BudgetReservation {
+  readonly estimatedCostUsd: number;
+  commit(actualCostUsd: number, label?: string): BudgetSnapshot;
+  release(actualCostUsd?: number, consumeStep?: boolean, label?: string): BudgetSnapshot;
+}
+
 /**
- * Enforces hard `max_cost` (USD) and `max_steps` limits on an agent instance.
+ * Enforces hard `max_cost` (USD) and `max_steps` limits on an agent instance,
+ * with synchronous pre-flight reservation to prevent async TOCTOU / cascade overspend.
  */
 export class BudgetGuard {
   readonly maxCost: number;
   readonly maxSteps: number;
   private spentCost = 0;
   private usedSteps = 0;
+  private reservedCost = 0;
+  private reservedSteps = 0;
   private history: BudgetUsageEntry[] = [];
 
   constructor(maxCost: number, maxSteps: number) {
@@ -64,15 +73,77 @@ export class BudgetGuard {
       throw new RiksuError("INVALID_BUDGET_USAGE", `additionalSteps must be a non-negative integer, got ${additionalSteps}`);
     }
 
-    const projectedSteps = this.usedSteps + additionalSteps;
+    const projectedSteps = this.usedSteps + this.reservedSteps + additionalSteps;
     if (projectedSteps > this.maxSteps) {
       throw new BudgetExceededError("steps", projectedSteps, this.maxSteps);
     }
 
-    const projectedCost = this.spentCost + additionalCost;
+    const projectedCost = this.spentCost + this.reservedCost + additionalCost;
     if (projectedCost > this.maxCost + COST_EPSILON) {
       throw new BudgetExceededError("cost", roundUsd(projectedCost), this.maxCost);
     }
+  }
+
+  /**
+   * Synchronously reserves 1 step and an estimated upper-bound cost before an async
+   * LLM/MCP request fires, then reconciles actual cost on completion via `commit` / `release`.
+   */
+  reserveStep(estimatedCostUsd = 0, label = "step"): BudgetReservation {
+    const est = roundUsd(estimatedCostUsd);
+    this.check(est, 1);
+    this.reservedSteps += 1;
+    this.reservedCost = roundUsd(this.reservedCost + est);
+
+    let settled = false;
+    return {
+      estimatedCostUsd: est,
+      commit: (actualCostUsd: number, finalLabel?: string): BudgetSnapshot => {
+        if (settled) {
+          return this.snapshot();
+        }
+        settled = true;
+        this.reservedSteps = Math.max(0, this.reservedSteps - 1);
+        this.reservedCost = Math.max(0, roundUsd(this.reservedCost - est));
+        const actual = roundUsd(Math.max(0, actualCostUsd));
+        this.usedSteps += 1;
+        this.spentCost = roundUsd(this.spentCost + actual);
+        this.history.push({
+          step: this.usedSteps,
+          costUsd: actual,
+          label: finalLabel ?? label,
+          timestamp: new Date().toISOString(),
+        });
+        if (this.spentCost > this.maxCost + COST_EPSILON) {
+          throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
+        }
+        return this.snapshot();
+      },
+      release: (actualCostUsd = 0, consumeStep = false, finalLabel?: string): BudgetSnapshot => {
+        if (settled) {
+          return this.snapshot();
+        }
+        settled = true;
+        this.reservedSteps = Math.max(0, this.reservedSteps - 1);
+        this.reservedCost = Math.max(0, roundUsd(this.reservedCost - est));
+        const actual = roundUsd(Math.max(0, actualCostUsd));
+        if (consumeStep || actual > 0) {
+          if (consumeStep) {
+            this.usedSteps += 1;
+          }
+          this.spentCost = roundUsd(this.spentCost + actual);
+          this.history.push({
+            step: this.usedSteps,
+            costUsd: actual,
+            label: finalLabel ?? `${label}:failed`,
+            timestamp: new Date().toISOString(),
+          });
+          if (this.spentCost > this.maxCost + COST_EPSILON) {
+            throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
+          }
+        }
+        return this.snapshot();
+      },
+    };
   }
 
   /** Atomically checks budget limits and records one step plus optional USD cost. */
@@ -102,11 +173,11 @@ export class BudgetGuard {
     return this.snapshot();
   }
 
-  /** Returns remaining USD cost and steps. */
+  /** Returns remaining USD cost and steps (accounting for active reservations). */
   remaining(): { cost: number; steps: number } {
     return {
-      cost: roundUsd(Math.max(0, this.maxCost - this.spentCost)),
-      steps: Math.max(0, this.maxSteps - this.usedSteps),
+      cost: roundUsd(Math.max(0, this.maxCost - this.spentCost - this.reservedCost)),
+      steps: Math.max(0, this.maxSteps - this.usedSteps - this.reservedSteps),
     };
   }
 
@@ -128,10 +199,12 @@ export class BudgetGuard {
     return this.history.map((entry) => ({ ...entry }));
   }
 
-  /** Resets spent cost, step counters, and usage history to zero. */
+  /** Resets spent cost, step counters, active reservations, and usage history to zero. */
   reset(): void {
     this.spentCost = 0;
     this.usedSteps = 0;
+    this.reservedCost = 0;
+    this.reservedSteps = 0;
     this.history = [];
   }
 

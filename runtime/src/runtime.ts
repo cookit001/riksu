@@ -9,7 +9,12 @@ import {
   type PauseForApprovalOptions,
 } from "./approval.js";
 import { BudgetGuard } from "./budget.js";
-import { MockLlmProvider, type LlmProvider } from "./llm.js";
+import {
+  MockLlmProvider,
+  isCascadeLlmProvider,
+  type CascadeCapableProvider,
+  type LlmProvider,
+} from "./llm.js";
 import {
   McpClient,
   createMcpClient,
@@ -72,23 +77,44 @@ export class RiksuRuntime {
     this.lockfile = options.lockfile;
     this.traceRecorder = options.traceRecorder;
     this.mcpBeforeCall = options.mcpBeforeCall;
-    this.llm = this.traceRecorder
-      ? {
-          name: baseLlm.name,
-          complete: async (request) => {
-            const response = await baseLlm.complete(request);
-            this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
-              model: request.model,
-              prompt: request.prompt,
-              systemPrompt: request.systemPrompt,
-              response: response.content,
-              costUsd: response.costUsd,
-              budgetAfter: this.budget.snapshot(),
-            });
-            return response;
-          },
-        }
-      : baseLlm;
+    if (isCascadeLlmProvider(baseLlm)) {
+      baseLlm.bindBudget?.(this.budget);
+      if (this.traceRecorder) {
+        baseLlm.setTraceObserver?.((event) => {
+          this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
+            model: event.model,
+            tier: event.tier,
+            escalatedFrom: event.escalatedFrom,
+            prompt: event.prompt,
+            systemPrompt: event.systemPrompt,
+            response: event.response,
+            costUsd: event.costUsd,
+            budgetAfter: event.budgetAfter ?? this.budget.snapshot(),
+          });
+        });
+      }
+      this.llm = baseLlm as CascadeCapableProvider;
+    } else if (this.traceRecorder) {
+      this.llm = {
+        name: baseLlm.name,
+        complete: async (request) => {
+          const response = await baseLlm.complete(request);
+          this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
+            model: response.model ?? request.model,
+            tier: response.tier,
+            escalatedFrom: response.escalatedFrom,
+            prompt: request.prompt,
+            systemPrompt: request.systemPrompt,
+            response: response.content,
+            costUsd: response.costUsd,
+            budgetAfter: this.budget.snapshot(),
+          });
+          return response;
+        },
+      };
+    } else {
+      this.llm = baseLlm;
+    }
     this.approvals = new ApprovalManager({
       agentName: this.agentName,
       store: options.checkpointStore,

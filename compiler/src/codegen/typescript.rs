@@ -10,7 +10,16 @@ pub fn emit_typescript(checked: &CheckedProgram) -> String {
     out.push_str(
         "import { BudgetGuard, RiksuRuntime, wrapUntrusted, sanitize, z } from \"@riksu/runtime\";\n",
     );
-    out.push_str("import type { McpClient, Untrusted } from \"@riksu/runtime\";\n\n");
+    out.push_str("import type { McpClient, Untrusted } from \"@riksu/runtime\";\n");
+    let any_route = checked
+        .program
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::Agent(a) if a.route.is_some()));
+    if any_route {
+        out.push_str("import { providers } from \"@riksu/runtime\";\n");
+    }
+    out.push('\n');
 
     if !checked.opaque_types.is_empty() {
         for ty_name in &checked.opaque_types {
@@ -106,11 +115,36 @@ fn emit_agent(out: &mut String, checked: &CheckedProgram, agent: &AgentDecl) {
         format_float(max_cost),
         max_steps
     ));
-    out.push_str(&format!(
-        "    this.runtime = runtime ?? new RiksuRuntime({{ agentName: {}, model: {}, budget: this.budget }});\n",
-        json_quote(&agent.name),
-        json_quote(&model)
-    ));
+    if let Some(route) = &agent.route {
+        let tier_items: Vec<String> = route
+            .tiers
+            .iter()
+            .map(|t| {
+                format!(
+                    "{{ tier: {}, model: {} }}",
+                    json_quote(&t.tier),
+                    json_quote(&t.model)
+                )
+            })
+            .collect();
+        let fallback_model = route
+            .tiers
+            .first()
+            .map(|t| t.model.as_str())
+            .unwrap_or("default");
+        out.push_str(&format!(
+            "    this.runtime = runtime ?? new RiksuRuntime({{ agentName: {}, model: {}, budget: this.budget, llm: providers.cascade([{}]) }});\n",
+            json_quote(&agent.name),
+            json_quote(fallback_model),
+            tier_items.join(", ")
+        ));
+    } else {
+        out.push_str(&format!(
+            "    this.runtime = runtime ?? new RiksuRuntime({{ agentName: {}, model: {}, budget: this.budget }});\n",
+            json_quote(&agent.name),
+            json_quote(&model)
+        ));
+    }
     for (tool_name, fn_names) in &used_tools {
         let upper = to_upper_snake(tool_name);
         let quoted_fns: Vec<String> = fn_names.iter().map(|f| json_quote(f)).collect();
