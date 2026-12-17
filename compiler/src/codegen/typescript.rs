@@ -216,6 +216,7 @@ struct PendingDestructiveCall<'a> {
     tool_ref: String,
     param_names: Vec<String>,
     args: &'a [Expr],
+    shadowed: BTreeSet<String>,
 }
 
 enum ScanControl {
@@ -226,12 +227,13 @@ enum ScanControl {
 fn collect_destructive_calls_in_expr<'a>(
     checked: &CheckedProgram,
     expr: &'a Expr,
+    shadowed: &BTreeSet<String>,
     out: &mut Vec<PendingDestructiveCall<'a>>,
 ) {
     match expr {
         Expr::Call { callee, args, .. } => {
             for arg in args {
-                collect_destructive_calls_in_expr(checked, arg, out);
+                collect_destructive_calls_in_expr(checked, arg, shadowed, out);
             }
             if let Expr::FieldAccess {
                 object,
@@ -251,6 +253,7 @@ fn collect_destructive_calls_in_expr<'a>(
                                         .map(|p| p.name.clone())
                                         .collect(),
                                     args,
+                                    shadowed: shadowed.clone(),
                                 });
                                 return;
                             }
@@ -258,19 +261,19 @@ fn collect_destructive_calls_in_expr<'a>(
                     }
                 }
             }
-            collect_destructive_calls_in_expr(checked, callee, out);
+            collect_destructive_calls_in_expr(checked, callee, shadowed, out);
         }
         Expr::FieldAccess { object, .. } | Expr::Unary { expr: object, .. } => {
-            collect_destructive_calls_in_expr(checked, object, out);
+            collect_destructive_calls_in_expr(checked, object, shadowed, out);
         }
         Expr::Binary { left, right, .. } => {
-            collect_destructive_calls_in_expr(checked, left, out);
-            collect_destructive_calls_in_expr(checked, right, out);
+            collect_destructive_calls_in_expr(checked, left, shadowed, out);
+            collect_destructive_calls_in_expr(checked, right, shadowed, out);
         }
         Expr::StringTemplate { parts, .. } | Expr::Prompt { parts, .. } => {
             for part in parts {
                 if let TemplatePart::Expr(inner) = part {
-                    collect_destructive_calls_in_expr(checked, inner, out);
+                    collect_destructive_calls_in_expr(checked, inner, shadowed, out);
                 }
             }
         }
@@ -281,6 +284,7 @@ fn collect_destructive_calls_in_expr<'a>(
 fn collect_destructive_calls_in_stmts<'a>(
     checked: &CheckedProgram,
     stmts: &'a [Stmt],
+    shadowed: &mut BTreeSet<String>,
     out: &mut Vec<PendingDestructiveCall<'a>>,
 ) -> ScanControl {
     for stmt in stmts {
@@ -288,15 +292,16 @@ fn collect_destructive_calls_in_stmts<'a>(
             Stmt::RequireHuman { .. } => return ScanControl::Stop,
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
-                    collect_destructive_calls_in_expr(checked, expr, out);
+                    collect_destructive_calls_in_expr(checked, expr, shadowed, out);
                 }
                 return ScanControl::Stop;
             }
-            Stmt::Let { value, .. } => {
-                collect_destructive_calls_in_expr(checked, value, out);
+            Stmt::Let { name, value, .. } => {
+                collect_destructive_calls_in_expr(checked, value, shadowed, out);
+                shadowed.insert(name.clone());
             }
             Stmt::ExprStmt { expr, .. } => {
-                collect_destructive_calls_in_expr(checked, expr, out);
+                collect_destructive_calls_in_expr(checked, expr, shadowed, out);
             }
             Stmt::If {
                 condition,
@@ -304,12 +309,23 @@ fn collect_destructive_calls_in_stmts<'a>(
                 else_branch,
                 ..
             } => {
-                collect_destructive_calls_in_expr(checked, condition, out);
-                let then_ctrl =
-                    collect_destructive_calls_in_stmts(checked, &then_branch.stmts, out);
+                collect_destructive_calls_in_expr(checked, condition, shadowed, out);
+                let mut then_shadowed = shadowed.clone();
+                let then_ctrl = collect_destructive_calls_in_stmts(
+                    checked,
+                    &then_branch.stmts,
+                    &mut then_shadowed,
+                    out,
+                );
                 let else_ctrl = match else_branch {
                     Some(else_blk) => {
-                        collect_destructive_calls_in_stmts(checked, &else_blk.stmts, out)
+                        let mut else_shadowed = shadowed.clone();
+                        collect_destructive_calls_in_stmts(
+                            checked,
+                            &else_blk.stmts,
+                            &mut else_shadowed,
+                            out,
+                        )
                     }
                     None => ScanControl::Continue,
                 };
@@ -329,8 +345,9 @@ fn collect_pending_destructive_calls<'a>(
 ) -> Vec<PendingDestructiveCall<'a>> {
     let mut out = Vec::new();
     for slice in slices {
+        let mut slice_shadowed = BTreeSet::new();
         if matches!(
-            collect_destructive_calls_in_stmts(checked, slice, &mut out),
+            collect_destructive_calls_in_stmts(checked, slice, &mut slice_shadowed, &mut out),
             ScanControl::Stop
         ) {
             break;
@@ -339,7 +356,11 @@ fn collect_pending_destructive_calls<'a>(
     out
 }
 
-fn emit_gate_safe_arg(arg_expr: &Expr, scope: &BTreeSet<String>) -> String {
+fn emit_gate_safe_arg(
+    arg_expr: &Expr,
+    scope: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
+) -> String {
     match arg_expr {
         Expr::Int(v, _) => v.to_string(),
         Expr::Float(v, _) => format_float(*v),
@@ -358,7 +379,7 @@ fn emit_gate_safe_arg(arg_expr: &Expr, scope: &BTreeSet<String>) -> String {
                 json_quote(&plain)
             }
         }
-        Expr::Ident(name, _) if scope.contains(name) => name.clone(),
+        Expr::Ident(name, _) if scope.contains(name) && !shadowed.contains(name) => name.clone(),
         _ => json_quote("[computed after gate]"),
     }
 }
@@ -377,7 +398,7 @@ fn format_pending_tools_meta(
                     .get(idx)
                     .map(|s| s.as_str())
                     .unwrap_or("arg");
-                let safe_val = emit_gate_safe_arg(arg_expr, scope);
+                let safe_val = emit_gate_safe_arg(arg_expr, scope, &call.shadowed);
                 if param_name == safe_val {
                     kv_args.push(param_name.to_string());
                 } else {
@@ -628,12 +649,31 @@ fn emit_prompt_template(
     parts: &[TemplatePart],
     untrusted_flags: Option<&[bool]>,
 ) -> String {
-    // Reconstruct text with unique sentinels for interpolations so we can dedent cleanly.
-    let mut joined = String::new();
-    let mut expr_strings: Vec<String> = Vec::new();
+    enum LineSegment {
+        Literal(String),
+        Interp(String),
+    }
+
+    let mut lines: Vec<Vec<LineSegment>> = vec![Vec::new()];
     for (idx, part) in parts.iter().enumerate() {
         match part {
-            TemplatePart::Literal(text, _) => joined.push_str(text),
+            TemplatePart::Literal(text, _) => {
+                let mut chunks = text.split('\n');
+                if let Some(first) = chunks.next() {
+                    if !first.is_empty() {
+                        if let Some(curr) = lines.last_mut() {
+                            curr.push(LineSegment::Literal(first.to_string()));
+                        }
+                    }
+                }
+                for rest in chunks {
+                    let mut new_line = Vec::new();
+                    if !rest.is_empty() {
+                        new_line.push(LineSegment::Literal(rest.to_string()));
+                    }
+                    lines.push(new_line);
+                }
+            }
             TemplatePart::Expr(expr) => {
                 let is_untrusted = untrusted_flags
                     .and_then(|flags| flags.get(idx).copied())
@@ -644,21 +684,98 @@ fn emit_prompt_template(
                 } else {
                     format!("${{{}}}", rendered)
                 };
-                let marker = format!("__RIKSU_INTERP_{}__", expr_strings.len());
-                expr_strings.push(wrapped);
-                joined.push_str(&marker);
+                if let Some(curr) = lines.last_mut() {
+                    curr.push(LineSegment::Interp(wrapped));
+                }
             }
         }
     }
 
-    let dedented = dedent_multiline(&joined);
-    let mut escaped = escape_template_literal(&dedented);
-    for (idx, replacement) in expr_strings.iter().enumerate() {
-        let marker = format!("__RIKSU_INTERP_{}__", idx);
-        escaped = escaped.replace(&marker, replacement);
-    }
+    let is_blank_line = |segs: &[LineSegment]| -> bool {
+        segs.iter().all(|seg| match seg {
+            LineSegment::Literal(s) => s.trim().is_empty(),
+            LineSegment::Interp(_) => false,
+        })
+    };
 
-    format!("`{}`", escaped)
+    let start = lines
+        .iter()
+        .position(|l| !is_blank_line(l))
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !is_blank_line(l))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let trimmed = if start < end {
+        lines.get(start..end).unwrap_or(&[])
+    } else {
+        &[]
+    };
+
+    let min_indent = trimmed
+        .iter()
+        .filter(|l| !is_blank_line(l))
+        .map(|segs| {
+            let mut indent = 0usize;
+            for seg in segs {
+                match seg {
+                    LineSegment::Literal(s) => {
+                        for ch in s.chars() {
+                            if ch == ' ' || ch == '\t' {
+                                indent += 1;
+                            } else {
+                                return indent;
+                            }
+                        }
+                    }
+                    LineSegment::Interp(_) => return indent,
+                }
+            }
+            indent
+        })
+        .min()
+        .unwrap_or(0);
+
+    let mut out = String::from("`");
+    for (line_idx, segs) in trimmed.iter().enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        if is_blank_line(segs) {
+            continue;
+        }
+        let mut to_strip = min_indent;
+        for seg in segs {
+            match seg {
+                LineSegment::Literal(s) => {
+                    let sliced: String = if to_strip > 0 {
+                        let mut skipped = 0usize;
+                        s.chars()
+                            .skip_while(|_| {
+                                if skipped < to_strip {
+                                    skipped += 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .collect()
+                    } else {
+                        s.clone()
+                    };
+                    to_strip = to_strip.saturating_sub(s.chars().count());
+                    out.push_str(&escape_template_literal(&sliced));
+                }
+                LineSegment::Interp(interp) => {
+                    to_strip = 0;
+                    out.push_str(interp);
+                }
+            }
+        }
+    }
+    out.push('`');
+    out
 }
 
 fn emit_string_template(
@@ -698,40 +815,6 @@ fn emit_string_template(
     }
     out.push('`');
     out
-}
-
-fn dedent_multiline(raw: &str) -> String {
-    let lines: Vec<&str> = raw.split('\n').collect();
-    let trimmed_lines: Vec<&str> = lines
-        .iter()
-        .copied()
-        .skip_while(|l| l.trim().is_empty())
-        .collect();
-    let end = trimmed_lines
-        .iter()
-        .rposition(|l| !l.trim().is_empty())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let slice = trimmed_lines.get(..end).unwrap_or(&[]);
-
-    let min_indent = slice
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
-        .min()
-        .unwrap_or(0);
-
-    let dedented: Vec<String> = slice
-        .iter()
-        .map(|l| {
-            if l.trim().is_empty() {
-                String::new()
-            } else {
-                l.chars().skip(min_indent).collect()
-            }
-        })
-        .collect();
-    dedented.join("\n")
 }
 
 fn escape_template_literal(s: &str) -> String {

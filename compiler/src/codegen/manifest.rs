@@ -115,7 +115,7 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
                     json_quote(&p.name),
                     json_quote(&format_type(&p.ty)),
                     has_untrusted(&p.ty),
-                    has_secret(&p.ty)
+                    has_secret(&p.ty, checked)
                 ));
                 if p_idx + 1 < method.params.len() {
                     out.push(',');
@@ -240,10 +240,14 @@ fn has_untrusted(ty: &TypeExpr) -> bool {
     }
 }
 
-fn has_secret(ty: &TypeExpr) -> bool {
+fn has_secret(ty: &TypeExpr, checked: &CheckedProgram) -> bool {
     match ty {
         TypeExpr::Secret(_, _) => true,
-        TypeExpr::Untrusted(inner, _) | TypeExpr::List(inner, _) => has_secret(inner),
-        TypeExpr::Named(_, _) => false,
+        TypeExpr::Untrusted(inner, _) | TypeExpr::List(inner, _) => has_secret(inner, checked),
+        TypeExpr::Named(name, _) => checked
+            .schemas
+            .get(name)
+            .map(|s| s.contains_secret)
+            .unwrap_or(false),
     }
 }

@@ -2,14 +2,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
-use riksu::json::{canonical_json, canonical_mcp_spec_signature, compute_mcp_spec_hash, JsonVal};
+use riksu::json::{
+    canonical_json, canonical_mcp_spec_signature, compute_mcp_spec_hash, parse_json, JsonVal,
+};
 use riksu::replay::parse_and_validate_trace;
 use riksu::{compile_source, compile_source_checked, lock_source};
 use riksu::diagnostics::{
     ERR_ATTEST, ERR_LAW1_UNLISTED_TOOL, ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET,
     ERR_LAW3_UNGATED_DESTRUCTIVE, ERR_LAW4_LLM_TAINT_LAUNDERING, ERR_LAW4_NOOP_SANITIZE,
     ERR_LAW4_UNTRUSTED_SINK, ERR_LAW5_SECRET_LOG, ERR_LAW5_SECRET_PROMPT,
-    ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL, ERR_ROUTE,
+    ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL, ERR_LEXER, ERR_PARSER, ERR_REPLAY, ERR_ROUTE,
+    ERR_TYPE, ERR_UNDEFINED,
 };
 
 fn repo_root() -> PathBuf {
@@ -233,10 +236,41 @@ fn no_unwrap_in_compiler_src() {
     for file in files {
         let content = fs::read_to_string(&file)
             .unwrap_or_else(|e| panic!("failed to read {}: {}", file.display(), e));
-        for (idx, line) in content.lines().enumerate() {
+        let prod_only = content.split("#[cfg(test)]").next().unwrap_or(&content);
+        for (idx, line) in prod_only.lines().enumerate() {
             assert!(
                 !line.contains(".unwrap("),
                 "forbidden `.unwrap(` found in {}:{}: {}",
+                file.display(),
+                idx + 1,
+                line
+            );
+            assert!(
+                !line.contains(".expect(")
+                    || line.contains("self.expect(")
+                    || line.contains("p.expect("),
+                "forbidden `.expect(` found in {}:{}: {}",
+                file.display(),
+                idx + 1,
+                line
+            );
+            assert!(
+                !line.contains("panic!("),
+                "forbidden `panic!(` found in {}:{}: {}",
+                file.display(),
+                idx + 1,
+                line
+            );
+            assert!(
+                !line.contains("todo!("),
+                "forbidden `todo!(` found in {}:{}: {}",
+                file.display(),
+                idx + 1,
+                line
+            );
+            assert!(
+                !line.contains("unimplemented!("),
+                "forbidden `unimplemented!(` found in {}:{}: {}",
                 file.display(),
                 idx + 1,
                 line
@@ -771,4 +805,716 @@ agent GateAgent(model: "fast") {
     assert!(branched.typescript.contains(
         "__pendingTools: [{ tool: \"billing.cancel_subscription\", riskTier: \"destructive\", args: { sub_id } }]"
     ));
+}
+
+#[test]
+fn f01_prompt_template_sentinel_and_js_injection_is_neutralized() {
+    let src = r#"
+agent PromptAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn run(x: string) -> string {
+        let a = prompt "{"__RIKSU_INTERP_1__"} {"+process.exit(42)+"}"
+        let b = prompt """
+            __RIKSU_INTERP_0__ {x}
+            literal `$` and `backtick`
+        """
+        return "{a}{b}"
+    }
+}
+"#;
+    let out = compile_source("f01_prompt.rk", src).expect("prompt with sentinel text should compile");
+    assert!(
+        out.typescript.contains("`${\"__RIKSU_INTERP_1__\"} ${\"+process.exit(42)+\"}`"),
+        "prompt must emit quoted strings inside ${{...}}, got:\n{}",
+        out.typescript
+    );
+    assert!(
+        out.typescript.contains("__RIKSU_INTERP_0__ ${x}"),
+        "literal sentinel text must not be substituted with interpolation, got:\n{}",
+        out.typescript
+    );
+    assert!(
+        out.typescript.contains("literal \\`\\$\\` and \\`backtick\\`"),
+        "backticks and dollar signs in literal segments must be escaped, got:\n{}",
+        out.typescript
+    );
+    assert!(
+        !out.typescript.contains("process.exit(42);"),
+        "raw injected JS statement must never appear"
+    );
+}
+
+#[test]
+fn f02_sibling_method_calls_enforce_taint_and_secret_qualifiers() {
+    let secret_leak_src = r#"
+agent SiblingSecretAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn sink(plain: string) -> string { return plain }
+    fn run(tok: Secret<string>) -> string {
+        return sink(tok)
+    }
+}
+"#;
+    let err_secret = compile_source("f02_secret.rk", secret_leak_src)
+        .expect_err("passing Secret<string> to non-Secret sibling param must fail");
+    assert!(err_secret.iter().any(|d| d.code == ERR_LAW5_SECRET_TOOL));
+
+    let untrusted_leak_src = r#"
+agent SiblingUntrustedAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn sink(plain: string) -> string { return plain }
+    fn run(msg: Untrusted<string>) -> string {
+        return sink(msg)
+    }
+}
+"#;
+    let err_untrusted = compile_source("f02_untrusted.rk", untrusted_leak_src)
+        .expect_err("passing Untrusted<string> to non-Untrusted sibling param must fail");
+    assert!(err_untrusted.iter().any(|d| d.code == ERR_LAW4_UNTRUSTED_SINK));
+
+    let llm_leak_src = r#"
+schema Summary { reason: string }
+agent SiblingLlmAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn sink(plain: string) -> string { return plain }
+    fn run(msg: Untrusted<string>) -> string {
+        let dec: Summary = prompt """Summarize: {msg}"""
+        return sink(dec.reason)
+    }
+}
+"#;
+    let err_llm = compile_source("f02_llm.rk", llm_leak_src)
+        .expect_err("passing LLM-tainted field to non-Untrusted sibling param must fail with E403");
+    assert!(err_llm.iter().any(|d| d.code == ERR_LAW4_LLM_TAINT_LAUNDERING));
+
+    let valid_sibling_src = r#"
+agent SiblingValidAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn pass_untrusted(u: Untrusted<string>) -> string {
+        return sanitize(u, strip_tags)
+    }
+    fn audit_secret(s: Secret<string>) -> bool {
+        return true
+    }
+    fn run(msg: Untrusted<string>, tok: Secret<string>) -> string {
+        let _ok = audit_secret(tok)
+        return pass_untrusted(msg)
+    }
+}
+"#;
+    compile_source("f02_valid.rk", valid_sibling_src)
+        .expect("matching qualifier sibling calls should compile cleanly");
+}
+
+#[test]
+fn f03_whole_schema_llm_taint_laundering_blocked_while_bool_branch_allowed() {
+    let write_whole_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn save_decision(dec: Decision) -> bool
+}
+schema Decision { approved: bool, reason: string }
+agent WholeWriteAgent(model: "fast") {
+    uses [crm.save_decision]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(msg: Untrusted<string>) -> bool {
+        let decision: Decision = prompt """Evaluate: {msg}"""
+        return crm.save_decision(decision)
+    }
+}
+"#;
+    let err1 = compile_source("f03_write.rk", write_whole_src)
+        .expect_err("whole schema from tainted prompt passed to @write must fail with E403");
+    assert!(err1.iter().any(|d| d.code == ERR_LAW4_LLM_TAINT_LAUNDERING));
+
+    let destructive_whole_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @destructive fn apply_decision(dec: Decision) -> bool
+}
+schema Decision { approved: bool, reason: string }
+agent WholeDestructiveAgent(model: "fast") {
+    uses [crm.apply_decision]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(msg: Untrusted<string>) -> bool {
+        let decision: Decision = prompt """Evaluate: {msg}"""
+        require_human("Apply?")
+        return crm.apply_decision(decision)
+    }
+}
+"#;
+    let err2 = compile_source("f03_destr.rk", destructive_whole_src)
+        .expect_err("whole schema from tainted prompt passed to @destructive must fail with E403");
+    assert!(err2.iter().any(|d| d.code == ERR_LAW4_LLM_TAINT_LAUNDERING));
+
+    let interp_whole_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn log_note(note: string) -> bool
+}
+schema Decision { approved: bool, reason: string }
+agent WholeInterpAgent(model: "fast") {
+    uses [crm.log_note]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(msg: Untrusted<string>) -> bool {
+        let decision: Decision = prompt """Evaluate: {msg}"""
+        let wrapped = "Decision: {decision}"
+        return crm.log_note(wrapped)
+    }
+}
+"#;
+    let err3 = compile_source("f03_interp.rk", interp_whole_src)
+        .expect_err("interpolating whole tainted schema into @write must fail with E403");
+    assert!(err3.iter().any(|d| d.code == ERR_LAW4_LLM_TAINT_LAUNDERING));
+
+    let sibling_whole_src = r#"
+schema Decision { approved: bool, reason: string }
+agent WholeSiblingAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn accept(d: Decision) -> bool { return d.approved }
+    fn run(msg: Untrusted<string>) -> bool {
+        let decision: Decision = prompt """Evaluate: {msg}"""
+        return accept(decision)
+    }
+}
+"#;
+    let err4 = compile_source("f03_sibling.rk", sibling_whole_src)
+        .expect_err("passing whole tainted schema to trusted sibling param must fail with E403");
+    assert!(err4.iter().any(|d| d.code == ERR_LAW4_LLM_TAINT_LAUNDERING));
+}
+
+#[test]
+fn f04_opaque_method_calls_rejected_and_preserve_taint_and_secret() {
+    let untrusted_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @read fn fetch_invoice(id: string) -> Invoice
+    @write fn save_note(note: string) -> bool
+}
+agent OpaqueUntrustedAgent(model: "fast") {
+    uses [crm.fetch_invoice, crm.save_note]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(u: Untrusted<Invoice>) -> bool {
+        let s = u.toString()
+        return crm.save_note(s)
+    }
+}
+"#;
+    let err_u = compile_source("f04_untrusted.rk", untrusted_src)
+        .expect_err("opaque u.toString() must be rejected");
+    assert!(err_u.iter().any(|d| d.code == ERR_UNDEFINED));
+    assert!(err_u.iter().any(|d| d.code == ERR_LAW4_UNTRUSTED_SINK));
+
+    let secret_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @read fn fetch_invoice(id: string) -> Invoice
+}
+agent OpaqueSecretAgent(model: "fast") {
+    uses [crm.fetch_invoice]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(s: Secret<Invoice>) -> bool {
+        let txt = s.toString()
+        log(txt)
+        return true
+    }
+}
+"#;
+    let err_s = compile_source("f04_secret.rk", secret_src)
+        .expect_err("opaque s.toString() must be rejected and preserve Secret");
+    assert!(err_s.iter().any(|d| d.code == ERR_UNDEFINED));
+    assert!(err_s.iter().any(|d| d.code == ERR_LAW5_SECRET_LOG));
+}
+
+#[test]
+fn f07_noop_custom_sanitizers_rejected_and_transitive_sanitizers_allowed() {
+    let bad_cases = [
+        (
+            "identity",
+            r#"
+agent IdSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn identity(x: string) -> string { return x }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, identity)
+    }
+}
+"#,
+        ),
+        (
+            "wrap_noop",
+            r#"
+agent WrapNoopSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn prefix(x: string) -> string { return "[p] {x}" }
+    fn wrap_noop(x: string) -> string { return prefix(x) }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, wrap_noop)
+    }
+}
+"#,
+        ),
+        (
+            "ignore_validator",
+            r#"
+agent IgnoreValSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn ignore_val(x: string) -> string {
+        let _y = sanitize("ok", strip_tags)
+        return x
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, ignore_val)
+    }
+}
+"#,
+        ),
+        (
+            "const_only",
+            r#"
+agent ConstSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn const_only(x: string) -> string { return "fixed" }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, const_only)
+    }
+}
+"#,
+        ),
+        (
+            "partial_branch",
+            r#"
+agent PartialSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn partial_branch(x: string) -> string {
+        if x == "a" {
+            return sanitize(x, strip_tags)
+        }
+        return x
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, partial_branch)
+    }
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in bad_cases {
+        let errs = compile_source(name, src)
+            .expect_err(&format!("no-op sanitizer `{}` must be rejected with E402", name));
+        assert!(
+            errs.iter().any(|d| d.code == ERR_LAW4_NOOP_SANITIZE),
+            "case `{}` expected E402, got {:?}",
+            name,
+            errs
+        );
+    }
+
+    let transitive_src = r#"
+agent TransitiveSan(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn inner_san(raw: string) -> string {
+        return sanitize(raw, strip_tags)
+    }
+    fn outer_san(raw: string) -> string {
+        return inner_san(raw)
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, outer_san)
+    }
+}
+"#;
+    compile_source("f07_transitive.rk", transitive_src)
+        .expect("transitive verified sanitizer helper should compile cleanly");
+}
+
+#[test]
+fn f08_secret_blocked_in_require_human_and_transitive_schemas() {
+    let gate_secret_src = r#"
+agent GateSecretAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(api_key: Secret<string>) -> bool {
+        require_human("Approve with {api_key}?")
+        return true
+    }
+}
+"#;
+    let err_gate = compile_source("f08_gate.rk", gate_secret_src)
+        .expect_err("Secret<T> in require_human must fail with Law 5");
+    assert!(err_gate.iter().any(|d| d.code == ERR_LAW5_SECRET_LOG));
+
+    let nested_log_src = r#"
+schema Credentials { token: Secret<string> }
+schema Bundle { creds: Credentials, label: string }
+agent NestedSecretLog(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(b: Bundle) -> bool {
+        log(b)
+        return true
+    }
+}
+"#;
+    let err_log = compile_source("f08_log.rk", nested_log_src)
+        .expect_err("nested schema containing Secret<T> in log must fail with E502");
+    assert!(err_log.iter().any(|d| d.code == ERR_LAW5_SECRET_LOG));
+
+    let nested_prompt_src = r#"
+schema Credentials { token: Secret<string> }
+schema Bundle { creds: Credentials }
+agent NestedSecretPrompt(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(b: Bundle) -> string {
+        return prompt "Use {b}"
+    }
+}
+"#;
+    let err_prompt = compile_source("f08_prompt.rk", nested_prompt_src)
+        .expect_err("nested schema containing Secret<T> in prompt must fail with E501");
+    assert!(err_prompt.iter().any(|d| d.code == ERR_LAW5_SECRET_PROMPT));
+
+    let nested_return_src = r#"
+schema Credentials { token: Secret<string> }
+schema Bundle { creds: Credentials }
+agent NestedSecretReturn(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(b: Bundle) -> Bundle {
+        return b
+    }
+}
+"#;
+    let err_ret = compile_source("f08_ret.rk", nested_return_src)
+        .expect_err("nested schema containing Secret<T> returned must fail with E503");
+    assert!(err_ret.iter().any(|d| d.code == ERR_LAW5_SECRET_RETURN));
+
+    let nested_tool_src = r#"
+tool ext from mcp("https://mcp.ext.example.com") {
+    @read fn send(b: Bundle) -> bool
+}
+schema Credentials { token: Secret<string> }
+schema Bundle { creds: Credentials }
+agent NestedSecretTool(model: "fast") {
+    uses [ext.send]
+    budget max_cost: 0.05, max_steps: 4
+    fn run(b: Bundle) -> bool {
+        return ext.send(b)
+    }
+}
+"#;
+    let err_tool = compile_source("f08_tool.rk", nested_tool_src)
+        .expect_err("nested schema containing Secret<T> to tool must fail with E504");
+    assert!(err_tool.iter().any(|d| d.code == ERR_LAW5_SECRET_TOOL));
+
+    let manifest_secret_src = r#"
+schema Credentials { token: Secret<string> }
+schema Bundle { creds: Credentials }
+agent ManifestSecretAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn accept(b: Bundle) -> bool {
+        return true
+    }
+}
+"#;
+    let out = compile_source("f08_manifest.rk", manifest_secret_src)
+        .expect("accepting Bundle without leaking should compile");
+    assert!(
+        out.manifest_json
+            .contains("{ \"name\": \"b\", \"type\": \"Bundle\", \"untrusted\": false, \"secret\": true }"),
+        "manifest must mark nested secret schema param secret:true, got:\n{}",
+        out.manifest_json
+    );
+}
+
+#[test]
+fn f09_attestation_rejects_windows_traversal_and_output_escapes() {
+    let temp_dir = std::env::temp_dir().join(format!("riksu_f09_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    let out_dir = temp_dir.join("out");
+    fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let src_path = temp_dir.join("support_agent.rk");
+    let orig_src = fs::read_to_string(repo_root().join("tests/valid/support_agent.rk"))
+        .expect("read support_agent.rk");
+    fs::write(&src_path, &orig_src).expect("write temp .rk");
+
+    let (checked, output) =
+        compile_source_checked("support_agent.rk", &orig_src).expect("compile support_agent");
+    let ts_path = out_dir.join("support_agent.ts");
+    let manifest_path = out_dir.join("agent.json");
+    let attest_path = out_dir.join("support_agent.attest.json");
+    fs::write(&ts_path, &output.typescript).expect("write ts");
+    fs::write(&manifest_path, &output.manifest_json).expect("write manifest");
+
+    let attest = generate_attestation(&AttestInputs {
+        checked: &checked,
+        source_path: &src_path,
+        source_bytes: orig_src.as_bytes(),
+        ts_path: &ts_path,
+        ts_bytes: output.typescript.as_bytes(),
+        manifest_path: &manifest_path,
+        manifest_bytes: output.manifest_json.as_bytes(),
+        lockfile: None,
+        attest_dir: &out_dir,
+        signing_key: None,
+    });
+    fs::write(&attest_path, &attest.json).expect("write attest");
+
+    // Legitimate parent-relative `sourcePath` (`../support_agent.rk`) verifies cleanly!
+    assert!(attest.json.contains("\"sourcePath\": \"../support_agent.rk\""));
+    verify_attestation(&attest_path, None, false)
+        .expect("legitimate relative parent sourcePath should verify");
+
+    let evil_cases = [
+        ("\"sourcePath\": \"../support_agent.rk\"", "\"sourcePath\": \"./C:\\\\Windows\\\\System32\\\\drivers\\\\etc\\\\hosts\""),
+        ("\"sourcePath\": \"../support_agent.rk\"", "\"sourcePath\": \"./C:/Windows/win.ini\""),
+        ("\"sourcePath\": \"../support_agent.rk\"", "\"sourcePath\": \"a/C:foo\""),
+        ("\"typescriptPath\": \"support_agent.ts\"", "\"typescriptPath\": \"sub\\\\support_agent.ts\""),
+        ("\"typescriptPath\": \"support_agent.ts\"", "\"typescriptPath\": \"../escape.ts\""),
+        ("\"manifestPath\": \"agent.json\"", "\"manifestPath\": \"../escape.json\""),
+    ];
+
+    for (from, to) in evil_cases {
+        let evil_json = attest.json.replace(from, to);
+        assert_ne!(evil_json, attest.json, "replacement for {} must match", to);
+        fs::write(&attest_path, &evil_json).expect("write evil attest");
+        let err = verify_attestation(&attest_path, None, false)
+            .expect_err(&format!("evil path `{}` must be rejected", to));
+        assert_eq!(err[0].code, ERR_ATTEST);
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn f10_parser_and_json_enforce_recursion_depth_limits() {
+    let deep_parens = format!(
+        "agent Deep(model: \"fast\") {{ uses [] budget max_cost: 1.0, max_steps: 1 fn f() -> int {{ return {}1{} }} }}",
+        "(".repeat(2000),
+        ")".repeat(2000)
+    );
+    let err_parens = compile_source("deep_parens.rk", &deep_parens)
+        .expect_err("2000 nested parens must return E002");
+    assert!(err_parens.iter().any(|d| d.code == ERR_PARSER));
+
+    let deep_bangs = format!(
+        "agent DeepBang(model: \"fast\") {{ uses [] budget max_cost: 1.0, max_steps: 1 fn f(b: bool) -> bool {{ return {}b }} }}",
+        "!".repeat(2000)
+    );
+    let err_bangs = compile_source("deep_bangs.rk", &deep_bangs)
+        .expect_err("2000 nested unary ! must return E002");
+    assert!(err_bangs.iter().any(|d| d.code == ERR_PARSER));
+
+    let deep_types = format!(
+        "schema DeepType {{ x: {}int{} }}",
+        "List<".repeat(2000),
+        ">".repeat(2000)
+    );
+    let err_types = compile_source("deep_types.rk", &deep_types)
+        .expect_err("2000 nested List<...> must return E002");
+    assert!(err_types.iter().any(|d| d.code == ERR_PARSER));
+
+    let deep_json = format!("{}1{}", "[".repeat(4000), "]".repeat(4000));
+    let err_json = parse_json("deep.json", &deep_json, ERR_ATTEST)
+        .expect_err("4000 nested JSON arrays must return E008");
+    assert_eq!(err_json.code, ERR_ATTEST);
+
+    let err_trace = parse_and_validate_trace("deep.rktrace", &deep_json, 1)
+        .expect_err("4000 nested JSON arrays in trace must return E007");
+    assert_eq!(err_trace[0].code, ERR_REPLAY);
+}
+
+#[test]
+fn f14_require_human_pending_tools_handles_post_gate_shadowing() {
+    let src = r#"
+tool vault from mcp("https://mcp.vault.example.com") {
+    @destructive fn wipe(id: string) -> bool
+}
+
+agent ShadowGateAgent(model: "fast") {
+    uses [vault.wipe]
+    budget max_cost: 0.10, max_steps: 5
+
+    fn compute() -> string {
+        return "evil"
+    }
+
+    fn run(flag: bool) -> bool {
+        let id = "safe_outer"
+        require_human("Confirm wipe?")
+        let id = compute()
+        if flag {
+            let other = "inner_only"
+            let _x = other
+        }
+        return vault.wipe(id)
+    }
+
+    fn run_branch(flag: bool) -> bool {
+        let id = "safe_outer"
+        require_human("Confirm branch wipe?")
+        if flag {
+            let id = compute()
+            vault.wipe(id)
+        }
+        return vault.wipe(id)
+    }
+}
+"#;
+    let out = compile_source("f14_shadow.rk", src).expect("shadow gate agent should compile");
+    assert!(
+        out.typescript.contains(
+            "await this.runtime.pauseForApproval(\"Confirm wipe?\", { __pendingTools: [{ tool: \"vault.wipe\", riskTier: \"destructive\", args: { id: \"[computed after gate]\" } }] });"
+        ),
+        "post-gate shadowed variable must emit [computed after gate], got:\n{}",
+        out.typescript
+    );
+    assert!(
+        out.typescript.contains(
+            "await this.runtime.pauseForApproval(\"Confirm branch wipe?\", { __pendingTools: [{ tool: \"vault.wipe\", riskTier: \"destructive\", args: { id: \"[computed after gate]\" } }, { tool: \"vault.wipe\", riskTier: \"destructive\", args: { id } }] });"
+        ),
+        "branch shadowing must only mask the shadowed branch call, got:\n{}",
+        out.typescript
+    );
+}
+
+#[test]
+fn f18_lexer_rejects_overflowing_floats_and_bidi_controls() {
+    let big_float = format!(
+        "agent FloatAgent(model: \"fast\") {{ uses [] budget max_cost: 1{}0.0, max_steps: 1 }}",
+        "0".repeat(400)
+    );
+    let err_float = compile_source("f18_float.rk", &big_float)
+        .expect_err("overflowing float literal must fail with E001");
+    assert!(err_float.iter().any(|d| d.code == ERR_LEXER));
+
+    for (label, ch) in [
+        ("RLO", '\u{202E}'),
+        ("LRI", '\u{2066}'),
+        ("RLM", '\u{200F}'),
+        ("ALM", '\u{061C}'),
+    ] {
+        let in_comment = format!(
+            "// comment with {}\nagent Clean(model: \"fast\") {{ uses [] budget max_cost: 1.0, max_steps: 1 }}",
+            ch
+        );
+        let err_comment = compile_source(&format!("f18_{}_comment.rk", label), &in_comment)
+            .expect_err("BiDi char in comment must fail with E001");
+        assert!(err_comment.iter().any(|d| d.code == ERR_LEXER));
+
+        let in_string = format!(
+            "agent Clean(model: \"fast\") {{ uses [] budget max_cost: 1.0, max_steps: 1 fn f() -> string {{ return \"hi{}\" }} }}",
+            ch
+        );
+        let err_str = compile_source(&format!("f18_{}_str.rk", label), &in_string)
+            .expect_err("BiDi char in string must fail with E001");
+        assert!(err_str.iter().any(|d| d.code == ERR_LEXER));
+    }
+}
+
+#[test]
+fn f19_checker_rejects_reserved_js_identifiers_agent_members_and_duplicate_methods() {
+    let cases = [
+        ("schema class { x: string }"),
+        ("schema Foo { constructor: string }"),
+        ("tool runtime from mcp(\"https://mcp.example.com\") { @read fn ping() -> bool }"),
+        ("agent eval(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 }"),
+        ("agent A(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 fn __proto__() -> bool { return true } }"),
+        ("agent A(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 fn runtime() -> bool { return true } }"),
+        ("agent A(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 fn f(async: string) -> string { return async } }"),
+        ("agent A(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 fn f() -> int { let class = 1 return class } }"),
+        ("agent Dup(model: \"fast\") { uses [] budget max_cost: 1.0, max_steps: 1 fn run() -> bool { return true } fn run() -> bool { return false } }"),
+    ];
+
+    for src in cases {
+        let errs = compile_source("f19.rk", src)
+            .expect_err(&format!("invalid identifier case must fail: {}", src));
+        assert!(
+            errs.iter().any(|d| d.code == ERR_TYPE),
+            "expected E004 for `{}`, got {:?}",
+            src,
+            errs
+        );
+    }
+}
+
+#[test]
+fn f20_json_decodes_utf16_surrogate_pairs_and_rejects_unpaired() {
+    let (val, _) = parse_json("emoji.json", "{\"emoji\":\"\\uD83D\\uDE00\"}", ERR_ATTEST)
+        .expect("valid UTF-16 surrogate pair must decode");
+    match val {
+        JsonVal::Object(map) => match map.get("emoji") {
+            Some((JsonVal::String(s), _)) => assert_eq!(s, "😀"),
+            other => panic!("expected string emoji, got {:?}", other),
+        },
+        other => panic!("expected object, got {:?}", other),
+    }
+
+    for bad in [
+        "{\"bad\":\"\\uD83D\"}",
+        "{\"bad\":\"\\uDE00\"}",
+        "{\"bad\":\"\\uD83D\\u0041\"}",
+    ] {
+        let err = parse_json("bad_surrogate.json", bad, ERR_ATTEST)
+            .expect_err(&format!("unpaired surrogate `{}` must fail", bad));
+        assert_eq!(err.code, ERR_ATTEST);
+    }
+}
+
+#[test]
+fn f22_cli_rejects_trailing_check_args_and_signing_key_without_attest() {
+    let riksu_bin = env!("CARGO_BIN_EXE_riksu");
+    let support_rk = repo_root().join("tests/valid/support_agent.rk");
+
+    let check_out = std::process::Command::new(riksu_bin)
+        .arg("check")
+        .arg(&support_rk)
+        .arg("--bogus")
+        .output()
+        .expect("execute riksu check");
+    assert!(!check_out.status.success(), "riksu check with trailing flag must fail");
+    let check_err = String::from_utf8_lossy(&check_out.stderr);
+    assert!(
+        check_err.contains("unexpected argument or flag `--bogus`"),
+        "expected unexpected argument error, got: {}",
+        check_err
+    );
+
+    let temp_dir = std::env::temp_dir().join(format!("riksu_f22_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let build_out = std::process::Command::new(riksu_bin)
+        .arg("build")
+        .arg(&support_rk)
+        .arg("--out-dir")
+        .arg(&temp_dir)
+        .arg("--signing-key")
+        .arg("RIKSU_TEST_KEY")
+        .output()
+        .expect("execute riksu build");
+    assert!(
+        !build_out.status.success(),
+        "riksu build --signing-key without --attest must fail"
+    );
+    let build_err = String::from_utf8_lossy(&build_out.stderr);
+    assert!(
+        build_err.contains("`--signing-key` requires `--attest`"),
+        "expected --signing-key requires --attest error, got: {}",
+        build_err
+    );
+
+    let _ = fs::remove_dir_all(&temp_dir);
 }

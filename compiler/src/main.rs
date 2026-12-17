@@ -246,6 +246,11 @@ fn run() -> Result<(), i32> {
                     return Err(1);
                 }
             };
+            if let Some(extra) = args.get(3) {
+                eprintln!("error: unexpected argument or flag `{}` for `riksu check`", extra);
+                print_usage();
+                return Err(1);
+            }
             let source = match fs::read_to_string(input_path) {
                 Ok(s) => s,
                 Err(err) => {
@@ -324,6 +329,12 @@ fn run() -> Result<(), i32> {
                     }
                     None => break,
                 }
+            }
+
+            if signing_key_env.is_some() && !attest {
+                eprintln!("error: `--signing-key` requires `--attest`");
+                print_usage();
+                return Err(1);
             }
 
             let source = match fs::read_to_string(input_path) {

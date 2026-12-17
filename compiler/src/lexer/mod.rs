@@ -425,6 +425,14 @@ impl<'a> Scanner<'a> {
                     span,
                 )
             })?;
+            if !val.is_finite() {
+                return Err(Diagnostic::error(
+                    ERR_LEXER,
+                    format!("float literal `{}` overflows finite f64 range", raw),
+                    self.file,
+                    span,
+                ));
+            }
             Ok(Token {
                 kind: TokenKind::FloatLit(val),
                 span,
@@ -611,6 +619,13 @@ impl<'a> Scanner<'a> {
     }
 }
 
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
 pub fn lex(file: &str, source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     lex_with_offset(file, source, 1, 1)
 }
@@ -621,6 +636,30 @@ pub fn lex_with_offset(
     start_line: usize,
     start_col: usize,
 ) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let mut bidi_errors = Vec::new();
+    let mut line = start_line.max(1);
+    let mut col = start_col.max(1);
+    for ch in clean.chars() {
+        if is_bidi_control(ch) {
+            bidi_errors.push(Diagnostic::error(
+                ERR_LEXER,
+                format!("forbidden Unicode bidirectional control character U+{:04X}", ch as u32),
+                file,
+                Span::point(line, col),
+            ));
+        }
+        if ch == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    if !bidi_errors.is_empty() {
+        return Err(bidi_errors);
+    }
+
     let mut scanner = Scanner::new(file, source, start_line, start_col);
     let mut tokens = Vec::new();
     let mut errors = Vec::new();

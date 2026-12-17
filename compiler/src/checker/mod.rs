@@ -56,6 +56,7 @@ pub struct ToolInfo {
 pub struct SchemaInfo {
     pub decl: SchemaDecl,
     pub fields: HashMap<String, SecurityType>,
+    pub contains_secret: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +157,12 @@ struct FlowState {
     always_returns: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PurityFlow {
+    validated: bool,
+    always_returns: bool,
+}
+
 struct AgentProofBuilder {
     agent_name: String,
     law1_capabilities: Vec<CapabilityWitness>,
@@ -244,16 +251,24 @@ impl<'a> Checker<'a> {
                 }
             }
             TypeExpr::Named(name, _) => {
-                let base = match name.as_str() {
-                    "string" => BaseType::String,
-                    "bool" => BaseType::Bool,
-                    "int" => BaseType::Int,
-                    "float" => BaseType::Float,
-                    "void" => BaseType::Void,
-                    _ if self.schemas.contains_key(name) => BaseType::Schema(name.clone()),
-                    _ => BaseType::Opaque(name.clone()),
+                let (base, is_secret) = match name.as_str() {
+                    "string" => (BaseType::String, false),
+                    "bool" => (BaseType::Bool, false),
+                    "int" => (BaseType::Int, false),
+                    "float" => (BaseType::Float, false),
+                    "void" => (BaseType::Void, false),
+                    _ => match self.schemas.get(name) {
+                        Some(info) => (BaseType::Schema(name.clone()), info.contains_secret),
+                        None => (BaseType::Opaque(name.clone()), false),
+                    },
                 };
-                SecurityType::trusted(base)
+                SecurityType {
+                    base,
+                    is_untrusted: false,
+                    is_secret,
+                    has_tainted_prompt_fields: false,
+                    from_llm_prompt: false,
+                }
             }
         }
     }
@@ -281,30 +296,111 @@ impl<'a> Checker<'a> {
                 }
             }
             TypeExpr::Named(name, span) => {
-                let base = match name.as_str() {
-                    "string" => BaseType::String,
-                    "bool" => BaseType::Bool,
-                    "int" => BaseType::Int,
-                    "float" => BaseType::Float,
-                    "void" => BaseType::Void,
-                    _ if self.schemas.contains_key(name) => BaseType::Schema(name.clone()),
-                    _ => {
-                        if record_opaque {
-                            self.opaque_types.insert(name.clone());
-                            BaseType::Opaque(name.clone())
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                ERR_TYPE,
-                                format!("unknown type `{}`", name),
-                                self.file,
-                                *span,
-                            ));
-                            BaseType::Any
+                let (base, is_secret) = match name.as_str() {
+                    "string" => (BaseType::String, false),
+                    "bool" => (BaseType::Bool, false),
+                    "int" => (BaseType::Int, false),
+                    "float" => (BaseType::Float, false),
+                    "void" => (BaseType::Void, false),
+                    _ => match self.schemas.get(name) {
+                        Some(info) => (BaseType::Schema(name.clone()), info.contains_secret),
+                        None => {
+                            if record_opaque {
+                                self.opaque_types.insert(name.clone());
+                                (BaseType::Opaque(name.clone()), false)
+                            } else {
+                                self.diagnostics.push(Diagnostic::error(
+                                    ERR_TYPE,
+                                    format!("unknown type `{}`", name),
+                                    self.file,
+                                    *span,
+                                ));
+                                (BaseType::Any, false)
+                            }
                         }
-                    }
+                    },
                 };
-                SecurityType::trusted(base)
+                SecurityType {
+                    base,
+                    is_untrusted: false,
+                    is_secret,
+                    has_tainted_prompt_fields: false,
+                    from_llm_prompt: false,
+                }
             }
+        }
+    }
+
+    fn is_reserved_js_ident(name: &str) -> bool {
+        matches!(
+            name,
+            "class"
+                | "export"
+                | "constructor"
+                | "eval"
+                | "arguments"
+                | "__proto__"
+                | "prototype"
+                | "default"
+                | "delete"
+                | "function"
+                | "import"
+                | "new"
+                | "super"
+                | "this"
+                | "typeof"
+                | "var"
+                | "void"
+                | "with"
+                | "yield"
+                | "await"
+                | "async"
+        )
+    }
+
+    fn is_reserved_agent_member(name: &str) -> bool {
+        matches!(name, "budget" | "runtime")
+    }
+
+    fn check_ident_name(
+        &mut self,
+        name: &str,
+        kind: &str,
+        span: Span,
+        check_agent_member: bool,
+    ) {
+        if Self::is_reserved_js_ident(name) {
+            self.diagnostics.push(Diagnostic::error(
+                ERR_TYPE,
+                format!(
+                    "reserved JavaScript/TypeScript identifier `{}` cannot be used as {}",
+                    name, kind
+                ),
+                self.file,
+                span,
+            ));
+        } else if check_agent_member && Self::is_reserved_agent_member(name) {
+            self.diagnostics.push(Diagnostic::error(
+                ERR_TYPE,
+                format!(
+                    "reserved agent member name `{}` cannot be used as {}",
+                    name, kind
+                ),
+                self.file,
+                span,
+            ));
+        }
+    }
+
+    fn base_contains_secret(&self, base: &BaseType) -> bool {
+        match base {
+            BaseType::Schema(name) => self
+                .schemas
+                .get(name)
+                .map(|info| info.contains_secret)
+                .unwrap_or(false),
+            BaseType::List(inner) => self.base_contains_secret(inner),
+            _ => false,
         }
     }
 
@@ -312,6 +408,7 @@ impl<'a> Checker<'a> {
         // Pass 1: Register schemas first so tool signatures can reference them.
         for item in &program.items {
             if let Item::Schema(schema) = item {
+                self.check_ident_name(&schema.name, "a schema name", schema.span, false);
                 if self.schemas.contains_key(&schema.name) {
                     self.diagnostics.push(Diagnostic::error(
                         ERR_TYPE,
@@ -326,6 +423,7 @@ impl<'a> Checker<'a> {
                     SchemaInfo {
                         decl: schema.clone(),
                         fields: HashMap::new(),
+                        contains_secret: false,
                     },
                 );
             }
@@ -340,6 +438,7 @@ impl<'a> Checker<'a> {
         for schema in schema_decls {
             let mut field_map = HashMap::new();
             for f in &schema.fields {
+                self.check_ident_name(&f.name, "a schema field name", f.span, false);
                 let resolved = self.resolve_type(&f.ty, false);
                 field_map.insert(f.name.clone(), resolved);
             }
@@ -348,9 +447,63 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Transitively compute SchemaInfo.contains_secret across nested schemas and lists.
+        let schema_names: Vec<String> = self.schemas.keys().cloned().collect();
+        loop {
+            let mut changed = false;
+            for name in &schema_names {
+                let already_secret = self
+                    .schemas
+                    .get(name)
+                    .map(|info| info.contains_secret)
+                    .unwrap_or(false);
+                if already_secret {
+                    continue;
+                }
+                let has_secret_field = self
+                    .schemas
+                    .get(name)
+                    .map(|info| {
+                        info.fields
+                            .values()
+                            .any(|fty| fty.is_secret || self.base_contains_secret(&fty.base))
+                    })
+                    .unwrap_or(false);
+                if has_secret_field {
+                    if let Some(info) = self.schemas.get_mut(name) {
+                        info.contains_secret = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let secret_schema_names: HashSet<String> = self
+            .schemas
+            .iter()
+            .filter_map(|(name, info)| if info.contains_secret { Some(name.clone()) } else { None })
+            .collect();
+        for info in self.schemas.values_mut() {
+            for fty in info.fields.values_mut() {
+                fn base_has_secret(base: &BaseType, secret_schemas: &HashSet<String>) -> bool {
+                    match base {
+                        BaseType::Schema(s) => secret_schemas.contains(s),
+                        BaseType::List(inner) => base_has_secret(inner, secret_schemas),
+                        _ => false,
+                    }
+                }
+                if base_has_secret(&fty.base, &secret_schema_names) {
+                    fty.is_secret = true;
+                }
+            }
+        }
+
         // Register tools and their functions.
         for item in &program.items {
             if let Item::Tool(tool) = item {
+                self.check_ident_name(&tool.name, "a tool name", tool.span, true);
                 if self.tools.contains_key(&tool.name) {
                     self.diagnostics.push(Diagnostic::error(
                         ERR_TYPE,
@@ -362,7 +515,9 @@ impl<'a> Checker<'a> {
                 }
                 let mut fn_map = HashMap::new();
                 for f in &tool.functions {
+                    self.check_ident_name(&f.name, "a tool function name", f.span, false);
                     for p in &f.params {
+                        self.check_ident_name(&p.name, "a tool parameter name", p.span, false);
                         let _ = self.resolve_type(&p.ty, true);
                     }
                     if let Some(ret) = &f.return_type {
@@ -439,6 +594,7 @@ impl<'a> Checker<'a> {
     }
 
     fn check_agent(&mut self, agent: &AgentDecl) {
+        self.check_ident_name(&agent.name, "an agent name", agent.span, false);
         // Model / Cascade route validation
         let has_model = Self::extract_model_arg(agent)
             .map(|m| !m.trim().is_empty())
@@ -617,11 +773,20 @@ impl<'a> Checker<'a> {
             secret_params: Vec::new(),
         };
 
-        let agent_methods: HashMap<String, FnDecl> = agent
-            .methods
-            .iter()
-            .map(|m| (m.name.clone(), m.clone()))
-            .collect();
+        let mut agent_methods: HashMap<String, FnDecl> = HashMap::new();
+        for m in &agent.methods {
+            self.check_ident_name(&m.name, "an agent method name", m.span, true);
+            if agent_methods.contains_key(&m.name) {
+                self.diagnostics.push(Diagnostic::error(
+                    ERR_TYPE,
+                    format!("duplicate method `{}` in agent `{}`", m.name, agent.name),
+                    self.file,
+                    m.span,
+                ));
+            } else {
+                agent_methods.insert(m.name.clone(), m.clone());
+            }
+        }
 
         for method in &agent.methods {
             self.check_method(method, &allowed_tools, &agent_methods, &mut proof_builder);
@@ -639,6 +804,7 @@ impl<'a> Checker<'a> {
     ) {
         let mut scopes: Vec<HashMap<String, SecurityType>> = vec![HashMap::new()];
         for param in &method.params {
+            self.check_ident_name(&param.name, "a parameter name", param.span, false);
             let ty = self.resolve_type(&param.ty, true);
             if ty.is_untrusted {
                 proof_builder.untrusted_params.push(TaintParamWitness {
@@ -733,8 +899,9 @@ impl<'a> Checker<'a> {
                 name,
                 ty,
                 value,
-                span: _,
+                span,
             } => {
+                self.check_ident_name(name, "a variable name", *span, false);
                 let annotated = ty.as_ref().map(|t| self.resolve_type(t, true));
                 let schema_hint = annotated.as_ref().and_then(|st| match &st.base {
                     BaseType::Schema(s) => Some(s.as_str()),
@@ -773,7 +940,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::RequireHuman { message, span } => {
                 // Evaluate message expression BEFORE gating so nested @destructive calls cannot self-gate.
-                let _ = self.check_expr(
+                let msg_ty = self.check_expr(
                     method_name,
                     message,
                     scopes,
@@ -783,6 +950,17 @@ impl<'a> Checker<'a> {
                     None,
                     proof_builder,
                 );
+                if msg_ty.is_secret {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            ERR_LAW5_SECRET_LOG,
+                            "Law 5 (Secret Containment Law): `Secret<T>` value cannot be passed to `require_human(...)`",
+                            self.file,
+                            message.span(),
+                        )
+                        .with_hint("remove or redact the secret value from the human approval message"),
+                    );
+                }
                 flow.human_gated = true;
                 flow.last_gate = Some((span.start_line, span.start_col));
             }
@@ -948,9 +1126,10 @@ impl<'a> Checker<'a> {
                             None,
                             proof_builder,
                         );
-                        is_untrusted |= inner_ty.is_untrusted;
+                        is_untrusted |= inner_ty.is_untrusted || inner_ty.has_tainted_prompt_fields;
                         is_secret |= inner_ty.is_secret;
-                        from_llm_prompt |= inner_ty.from_llm_prompt;
+                        from_llm_prompt |=
+                            inner_ty.from_llm_prompt || inner_ty.has_tainted_prompt_fields;
                     }
                 }
                 SecurityType {
@@ -989,10 +1168,12 @@ impl<'a> Checker<'a> {
                                     .with_hint("remove the secret expression from the prompt template"),
                                 );
                             }
-                            if inner_ty.is_untrusted {
+                            let inner_untrusted =
+                                inner_ty.is_untrusted || inner_ty.has_tainted_prompt_fields;
+                            if inner_untrusted {
                                 proof_builder.wrapped_prompt_interpolations += 1;
                             }
-                            untrusted_parts.push(inner_ty.is_untrusted);
+                            untrusted_parts.push(inner_untrusted);
                         }
                     }
                 }
@@ -1008,13 +1189,20 @@ impl<'a> Checker<'a> {
                 );
 
                 match target_schema {
-                    Some(name) => SecurityType {
-                        base: BaseType::Schema(name),
-                        is_untrusted: false,
-                        is_secret: false,
-                        has_tainted_prompt_fields: any_untrusted,
-                        from_llm_prompt: false,
-                    },
+                    Some(name) => {
+                        let schema_secret = self
+                            .schemas
+                            .get(&name)
+                            .map(|info| info.contains_secret)
+                            .unwrap_or(false);
+                        SecurityType {
+                            base: BaseType::Schema(name),
+                            is_untrusted: false,
+                            is_secret: schema_secret,
+                            has_tainted_prompt_fields: any_untrusted,
+                            from_llm_prompt: false,
+                        }
+                    }
                     None => SecurityType {
                         base: BaseType::String,
                         is_untrusted: any_untrusted,
@@ -1099,10 +1287,10 @@ impl<'a> Checker<'a> {
                     }
                     BaseType::Opaque(_) | BaseType::Any => SecurityType {
                         base: BaseType::Any,
-                        is_untrusted: obj_ty.is_untrusted,
+                        is_untrusted: obj_ty.is_untrusted || obj_ty.has_tainted_prompt_fields,
                         is_secret: obj_ty.is_secret,
                         has_tainted_prompt_fields: false,
-                        from_llm_prompt: obj_ty.from_llm_prompt,
+                        from_llm_prompt: obj_ty.from_llm_prompt || obj_ty.has_tainted_prompt_fields,
                     },
                     other => {
                         self.diagnostics.push(Diagnostic::error(
@@ -1202,10 +1390,16 @@ impl<'a> Checker<'a> {
                 };
                 SecurityType {
                     base,
-                    is_untrusted: l_ty.is_untrusted || r_ty.is_untrusted,
+                    is_untrusted: l_ty.is_untrusted
+                        || r_ty.is_untrusted
+                        || l_ty.has_tainted_prompt_fields
+                        || r_ty.has_tainted_prompt_fields,
                     is_secret: l_ty.is_secret || r_ty.is_secret,
                     has_tainted_prompt_fields: false,
-                    from_llm_prompt: l_ty.from_llm_prompt || r_ty.from_llm_prompt,
+                    from_llm_prompt: l_ty.from_llm_prompt
+                        || r_ty.from_llm_prompt
+                        || l_ty.has_tainted_prompt_fields
+                        || r_ty.has_tainted_prompt_fields,
                 }
             }
         }
@@ -1432,17 +1626,20 @@ impl<'a> Checker<'a> {
 
                     let mut visiting = HashSet::new();
                     let mut pure_cache = HashSet::new();
+                    let mut sanitizer_cache = HashSet::new();
                     if let Err(reason) = self.check_helper_purity(
                         validator_name,
+                        true,
                         agent_methods,
                         &mut visiting,
                         &mut pure_cache,
+                        &mut sanitizer_cache,
                     ) {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 ERR_LAW4_NOOP_SANITIZE,
                                 format!(
-                                    "Law 4 (Taint Boundary Law): helper `{}` is not pure and cannot be used as a `sanitize` validator: {}",
+                                    "Law 4 (Taint Boundary Law): helper `{}` is not a valid pure sanitizer: {}",
                                     validator_name, reason
                                 ),
                                 self.file,
@@ -1550,6 +1747,63 @@ impl<'a> Checker<'a> {
                         call_span,
                     ));
                 }
+                for ((arg_expr, arg_ty), param) in args
+                    .iter()
+                    .zip(arg_types.iter())
+                    .zip(sibling.params.iter())
+                {
+                    let param_ty = self.resolve_type_readonly(&param.ty);
+                    if arg_ty.is_secret && !param_ty.is_secret {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                ERR_LAW5_SECRET_TOOL,
+                                format!(
+                                    "Law 5 (Secret Containment Law): `Secret<T>` value cannot be passed to non-`Secret` parameter `{}` of `{}`",
+                                    param.name, fn_name
+                                ),
+                                self.file,
+                                arg_expr.span(),
+                            )
+                            .with_hint(format!(
+                                "declare parameter `{}` as `Secret<...>` or remove the secret argument",
+                                param.name
+                            )),
+                        );
+                    }
+                    if (arg_ty.is_untrusted
+                        || arg_ty.from_llm_prompt
+                        || arg_ty.has_tainted_prompt_fields)
+                        && !param_ty.is_untrusted
+                    {
+                        if arg_ty.from_llm_prompt || arg_ty.has_tainted_prompt_fields {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    ERR_LAW4_LLM_TAINT_LAUNDERING,
+                                    format!(
+                                        "Law 4 (LLM Taint Laundering): LLM-derived value cannot be passed to non-`Untrusted` parameter `{}` of `{}` without `sanitize(...)`",
+                                        param.name, fn_name
+                                    ),
+                                    self.file,
+                                    arg_expr.span(),
+                                )
+                                .with_hint("pass the value through `sanitize(...)` or mark the parameter as `Untrusted<...>`"),
+                            );
+                        } else {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    ERR_LAW4_UNTRUSTED_SINK,
+                                    format!(
+                                        "Law 4 (Taint Boundary Law): `Untrusted<T>` value cannot be passed to non-`Untrusted` parameter `{}` of `{}` without `sanitize(...)`",
+                                        param.name, fn_name
+                                    ),
+                                    self.file,
+                                    arg_expr.span(),
+                                )
+                                .with_hint("pass the value through `sanitize(...)` or mark the parameter as `Untrusted<...>`"),
+                            );
+                        }
+                    }
+                }
                 let mut ret = sibling
                     .return_type
                     .as_ref()
@@ -1561,8 +1815,16 @@ impl<'a> Checker<'a> {
                 if arg_types.iter().any(|t| t.is_secret) {
                     ret.is_secret = true;
                 }
-                if arg_types.iter().any(|t| t.from_llm_prompt) {
+                if arg_types
+                    .iter()
+                    .any(|t| t.from_llm_prompt || t.has_tainted_prompt_fields)
+                {
                     ret.from_llm_prompt = true;
+                    if matches!(ret.base, BaseType::Schema(_)) {
+                        ret.has_tainted_prompt_fields = true;
+                    } else {
+                        ret.is_untrusted = true;
+                    }
                 }
                 return ret;
             }
@@ -1694,10 +1956,10 @@ impl<'a> Checker<'a> {
                                 }
 
                                 // Law 4: Untrusted<T> and tainted LLM prompt outputs cannot touch @write/@destructive without sanitize(...)
-                                if arg_ty.is_untrusted
+                                if (arg_ty.is_untrusted || arg_ty.has_tainted_prompt_fields)
                                     && matches!(tool_fn.tier, RiskTier::Write | RiskTier::Destructive)
                                 {
-                                    if arg_ty.from_llm_prompt {
+                                    if arg_ty.from_llm_prompt || arg_ty.has_tainted_prompt_fields {
                                         self.diagnostics.push(
                                             Diagnostic::error(
                                                 ERR_LAW4_LLM_TAINT_LAUNDERING,
@@ -1742,8 +2004,8 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Fallback: evaluate callee & args for any non-tool call
-        let _ = self.check_expr(
+        // Reject unknown method/function calls and propagate qualifiers from callee and args.
+        let callee_ty = self.check_expr(
             method_name,
             callee,
             scopes,
@@ -1753,8 +2015,9 @@ impl<'a> Checker<'a> {
             None,
             proof_builder,
         );
+        let mut arg_tys = Vec::with_capacity(args.len());
         for a in args {
-            let _ = self.check_expr(
+            arg_tys.push(self.check_expr(
                 method_name,
                 a,
                 scopes,
@@ -1763,9 +2026,55 @@ impl<'a> Checker<'a> {
                 agent_methods,
                 None,
                 proof_builder,
-            );
+            ));
         }
-        SecurityType::trusted(BaseType::Any)
+
+        match callee {
+            Expr::FieldAccess { field, .. } => {
+                self.diagnostics.push(Diagnostic::error(
+                    ERR_UNDEFINED,
+                    format!(
+                        "unknown method call `.{}` (only declared tool functions, agent methods, `sanitize`, and `log` may be called)",
+                        field
+                    ),
+                    self.file,
+                    call_span,
+                ));
+            }
+            Expr::Ident(name, _) => {
+                if Self::lookup_var(scopes, name).is_some() {
+                    self.diagnostics.push(Diagnostic::error(
+                        ERR_UNDEFINED,
+                        format!("cannot call local variable `{}` as a function", name),
+                        self.file,
+                        call_span,
+                    ));
+                }
+            }
+            _ => {
+                self.diagnostics.push(Diagnostic::error(
+                    ERR_UNDEFINED,
+                    "non-callable expression in function call",
+                    self.file,
+                    call_span,
+                ));
+            }
+        }
+
+        let mut out = SecurityType {
+            base: BaseType::Any,
+            is_untrusted: callee_ty.is_untrusted || callee_ty.has_tainted_prompt_fields,
+            is_secret: callee_ty.is_secret,
+            has_tainted_prompt_fields: callee_ty.has_tainted_prompt_fields,
+            from_llm_prompt: callee_ty.from_llm_prompt || callee_ty.has_tainted_prompt_fields,
+        };
+        for aty in arg_tys {
+            out.is_untrusted |= aty.is_untrusted || aty.has_tainted_prompt_fields;
+            out.is_secret |= aty.is_secret;
+            out.has_tainted_prompt_fields |= aty.has_tainted_prompt_fields;
+            out.from_llm_prompt |= aty.from_llm_prompt || aty.has_tainted_prompt_fields;
+        }
+        out
     }
 
     fn is_builtin_validator_name(name: &str) -> bool {
@@ -1810,11 +2119,17 @@ impl<'a> Checker<'a> {
     fn check_helper_purity(
         &self,
         helper_name: &str,
+        require_sanitization: bool,
         agent_methods: &HashMap<String, FnDecl>,
         visiting: &mut HashSet<String>,
         pure_cache: &mut HashSet<String>,
+        sanitizer_cache: &mut HashSet<String>,
     ) -> Result<(), String> {
-        if pure_cache.contains(helper_name) {
+        if require_sanitization {
+            if sanitizer_cache.contains(helper_name) {
+                return Ok(());
+            }
+        } else if pure_cache.contains(helper_name) {
             return Ok(());
         }
         if !visiting.insert(helper_name.to_string()) {
@@ -1829,14 +2144,25 @@ impl<'a> Checker<'a> {
                 format!("unknown helper `{}`", helper_name)
             })?;
 
+            if require_sanitization && helper.params.len() != 1 {
+                return Err(format!(
+                    "sanitizer helper `{}` must accept exactly 1 parameter, found {}",
+                    helper_name,
+                    helper.params.len()
+                ));
+            }
+
             let mut scopes: Vec<HashMap<String, SecurityType>> = vec![HashMap::new()];
             for param in &helper.params {
-                let pty = self.resolve_type_readonly(&param.ty);
+                let mut pty = self.resolve_type_readonly(&param.ty);
                 if pty.is_secret {
                     return Err(format!(
                         "`{}` accepts a `Secret<T>` parameter",
                         helper_name
                     ));
+                }
+                if require_sanitization {
+                    pty.is_untrusted = true;
                 }
                 if let Some(root) = scopes.first_mut() {
                     root.insert(param.name.clone(), pty);
@@ -1853,34 +2179,64 @@ impl<'a> Checker<'a> {
                 }
             }
 
+            let mut flow = PurityFlow {
+                validated: false,
+                always_returns: false,
+            };
             self.check_purity_block(
                 &helper.body,
                 &mut scopes,
+                &mut flow,
+                require_sanitization,
                 agent_methods,
                 visiting,
                 pure_cache,
-            )
+                sanitizer_cache,
+            )?;
+            if require_sanitization && !flow.always_returns {
+                return Err(format!(
+                    "sanitizer helper `{}` must return a validated value on every control-flow path",
+                    helper_name
+                ));
+            }
+            Ok(())
         })();
 
         visiting.remove(helper_name);
         if res.is_ok() {
             pure_cache.insert(helper_name.to_string());
+            if require_sanitization {
+                sanitizer_cache.insert(helper_name.to_string());
+            }
         }
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_purity_block(
         &self,
         block: &Block,
         scopes: &mut Vec<HashMap<String, SecurityType>>,
+        flow: &mut PurityFlow,
+        require_sanitization: bool,
         agent_methods: &HashMap<String, FnDecl>,
         visiting: &mut HashSet<String>,
         pure_cache: &mut HashSet<String>,
+        sanitizer_cache: &mut HashSet<String>,
     ) -> Result<(), String> {
         scopes.push(HashMap::new());
         let mut res = Ok(());
         for stmt in &block.stmts {
-            if let Err(e) = self.check_purity_stmt(stmt, scopes, agent_methods, visiting, pure_cache) {
+            if let Err(e) = self.check_purity_stmt(
+                stmt,
+                scopes,
+                flow,
+                require_sanitization,
+                agent_methods,
+                visiting,
+                pure_cache,
+                sanitizer_cache,
+            ) {
                 res = Err(e);
                 break;
             }
@@ -1889,13 +2245,17 @@ impl<'a> Checker<'a> {
         res
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_purity_stmt(
         &self,
         stmt: &Stmt,
         scopes: &mut Vec<HashMap<String, SecurityType>>,
+        flow: &mut PurityFlow,
+        require_sanitization: bool,
         agent_methods: &HashMap<String, FnDecl>,
         visiting: &mut HashSet<String>,
         pure_cache: &mut HashSet<String>,
+        sanitizer_cache: &mut HashSet<String>,
     ) -> Result<(), String> {
         match stmt {
             Stmt::Let { name, ty, value, .. } => {
@@ -1905,7 +2265,15 @@ impl<'a> Checker<'a> {
                         return Err("`Secret<T>` bindings are not allowed inside a sanitizer helper".to_string());
                     }
                 }
-                let val_ty = self.check_purity_expr(value, scopes, agent_methods, visiting, pure_cache)?;
+                let val_ty = self.check_purity_expr(
+                    value,
+                    scopes,
+                    flow,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
                 if val_ty.is_secret {
                     return Err("`Secret<T>` values are not allowed inside a sanitizer helper".to_string());
                 }
@@ -1931,10 +2299,51 @@ impl<'a> Checker<'a> {
                 else_branch,
                 ..
             } => {
-                let _ = self.check_purity_expr(condition, scopes, agent_methods, visiting, pure_cache)?;
-                self.check_purity_block(then_branch, scopes, agent_methods, visiting, pure_cache)?;
+                let _ = self.check_purity_expr(
+                    condition,
+                    scopes,
+                    flow,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
+                let mut then_flow = *flow;
+                self.check_purity_block(
+                    then_branch,
+                    scopes,
+                    &mut then_flow,
+                    require_sanitization,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
+                let mut else_flow = PurityFlow {
+                    validated: flow.validated,
+                    always_returns: false,
+                };
                 if let Some(else_blk) = else_branch {
-                    self.check_purity_block(else_blk, scopes, agent_methods, visiting, pure_cache)?;
+                    self.check_purity_block(
+                        else_blk,
+                        scopes,
+                        &mut else_flow,
+                        require_sanitization,
+                        agent_methods,
+                        visiting,
+                        pure_cache,
+                        sanitizer_cache,
+                    )?;
+                }
+                if then_flow.always_returns && else_flow.always_returns {
+                    flow.always_returns = true;
+                    flow.validated = then_flow.validated && else_flow.validated;
+                } else if then_flow.always_returns {
+                    flow.validated = else_flow.validated;
+                } else if else_flow.always_returns {
+                    flow.validated = then_flow.validated;
+                } else {
+                    flow.validated = then_flow.validated && else_flow.validated;
                 }
                 Ok(())
             }
@@ -1942,28 +2351,63 @@ impl<'a> Checker<'a> {
                 Err("`require_human` is not allowed inside a sanitizer helper".to_string())
             }
             Stmt::Return { value, .. } => {
-                if let Some(expr) = value {
-                    let ret_ty = self.check_purity_expr(expr, scopes, agent_methods, visiting, pure_cache)?;
-                    if ret_ty.is_secret {
-                        return Err("returning `Secret<T>` is not allowed inside a sanitizer helper".to_string());
+                match value {
+                    Some(expr) => {
+                        let ret_ty = self.check_purity_expr(
+                            expr,
+                            scopes,
+                            flow,
+                            agent_methods,
+                            visiting,
+                            pure_cache,
+                            sanitizer_cache,
+                        )?;
+                        if ret_ty.is_secret {
+                            return Err("returning `Secret<T>` is not allowed inside a sanitizer helper".to_string());
+                        }
+                        if require_sanitization {
+                            if ret_ty.is_untrusted {
+                                return Err("returns unsanitized input without passing it through a built-in validator or verified sanitizer helper".to_string());
+                            }
+                            if !flow.validated {
+                                return Err("must invoke at least one built-in validator or verified sanitizer helper on its input parameter along every return path".to_string());
+                            }
+                        }
+                    }
+                    None => {
+                        if require_sanitization {
+                            return Err("sanitizer helper must return a validated value".to_string());
+                        }
                     }
                 }
+                flow.always_returns = true;
                 Ok(())
             }
             Stmt::ExprStmt { expr, .. } => {
-                let _ = self.check_purity_expr(expr, scopes, agent_methods, visiting, pure_cache)?;
+                let _ = self.check_purity_expr(
+                    expr,
+                    scopes,
+                    flow,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
                 Ok(())
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_purity_expr(
         &self,
         expr: &Expr,
         scopes: &[HashMap<String, SecurityType>],
+        flow: &mut PurityFlow,
         agent_methods: &HashMap<String, FnDecl>,
         visiting: &mut HashSet<String>,
         pure_cache: &mut HashSet<String>,
+        sanitizer_cache: &mut HashSet<String>,
     ) -> Result<SecurityType, String> {
         match expr {
             Expr::Int(_, _) => Ok(SecurityType::trusted(BaseType::Int)),
@@ -1985,9 +2429,11 @@ impl<'a> Checker<'a> {
                         let inner_ty = self.check_purity_expr(
                             inner,
                             scopes,
+                            flow,
                             agent_methods,
                             visiting,
                             pure_cache,
+                            sanitizer_cache,
                         )?;
                         if inner_ty.is_secret {
                             return Err("interpolating `Secret<T>` in string template is not allowed inside a sanitizer helper".to_string());
@@ -2010,9 +2456,11 @@ impl<'a> Checker<'a> {
                 let obj_ty = self.check_purity_expr(
                     object,
                     scopes,
+                    flow,
                     agent_methods,
                     visiting,
                     pure_cache,
+                    sanitizer_cache,
                 )?;
                 if obj_ty.is_secret {
                     return Err("reading fields on `Secret<T>` is not allowed inside a sanitizer helper".to_string());
@@ -2026,7 +2474,9 @@ impl<'a> Checker<'a> {
                                     schema_name, field
                                 ));
                             }
-                            return Ok(field_ty.clone());
+                            let mut resolved = field_ty.clone();
+                            resolved.is_untrusted |= obj_ty.is_untrusted;
+                            return Ok(resolved);
                         }
                     }
                 }
@@ -2038,12 +2488,34 @@ impl<'a> Checker<'a> {
                     from_llm_prompt: false,
                 })
             }
-            Expr::Unary { expr: inner, .. } => {
-                self.check_purity_expr(inner, scopes, agent_methods, visiting, pure_cache)
-            }
+            Expr::Unary { expr: inner, .. } => self.check_purity_expr(
+                inner,
+                scopes,
+                flow,
+                agent_methods,
+                visiting,
+                pure_cache,
+                sanitizer_cache,
+            ),
             Expr::Binary { left, op, right, .. } => {
-                let l_ty = self.check_purity_expr(left, scopes, agent_methods, visiting, pure_cache)?;
-                let r_ty = self.check_purity_expr(right, scopes, agent_methods, visiting, pure_cache)?;
+                let l_ty = self.check_purity_expr(
+                    left,
+                    scopes,
+                    flow,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
+                let r_ty = self.check_purity_expr(
+                    right,
+                    scopes,
+                    flow,
+                    agent_methods,
+                    visiting,
+                    pure_cache,
+                    sanitizer_cache,
+                )?;
                 if l_ty.is_secret || r_ty.is_secret {
                     return Err("`Secret<T>` operands are not allowed inside a sanitizer helper".to_string());
                 }
@@ -2105,9 +2577,11 @@ impl<'a> Checker<'a> {
                         let first_ty = self.check_purity_expr(
                             first_arg,
                             scopes,
+                            flow,
                             agent_methods,
                             visiting,
                             pure_cache,
+                            sanitizer_cache,
                         )?;
                         if first_ty.is_secret {
                             return Err("`Secret<T>` cannot be sanitized inside a sanitizer helper".to_string());
@@ -2121,6 +2595,9 @@ impl<'a> Checker<'a> {
                         if Self::is_builtin_validator_name(vname) {
                             let out_base = Self::resolve_builtin_validator(vname, &first_ty.base)
                                 .map_err(|req| format!("built-in validator `{}` {}", vname, req))?;
+                            if first_ty.is_untrusted {
+                                flow.validated = true;
+                            }
                             return Ok(SecurityType::trusted(out_base));
                         }
                         if let Some(nested_helper) = agent_methods.get(vname) {
@@ -2142,7 +2619,17 @@ impl<'a> Checker<'a> {
                             if matches!(rty.base, BaseType::Void) || rty.is_untrusted || rty.is_secret {
                                 return Err(format!("sanitizer helper `{}` must return a non-void trusted value", vname));
                             }
-                            self.check_helper_purity(vname, agent_methods, visiting, pure_cache)?;
+                            self.check_helper_purity(
+                                vname,
+                                true,
+                                agent_methods,
+                                visiting,
+                                pure_cache,
+                                sanitizer_cache,
+                            )?;
+                            if first_ty.is_untrusted {
+                                flow.validated = true;
+                            }
                             return Ok(SecurityType::trusted(rty.base));
                         }
                         return Err(format!("unknown validator `{}` inside sanitizer helper", vname));
@@ -2153,19 +2640,22 @@ impl<'a> Checker<'a> {
                     }
 
                     if let Some(target_helper) = agent_methods.get(called_name) {
+                        let mut any_untrusted = false;
                         for a in args {
                             let aty = self.check_purity_expr(
                                 a,
                                 scopes,
+                                flow,
                                 agent_methods,
                                 visiting,
                                 pure_cache,
+                                sanitizer_cache,
                             )?;
                             if aty.is_secret {
                                 return Err("passing `Secret<T>` to a helper is not allowed inside a sanitizer helper".to_string());
                             }
+                            any_untrusted |= aty.is_untrusted;
                         }
-                        self.check_helper_purity(called_name, agent_methods, visiting, pure_cache)?;
                         let rty = target_helper
                             .return_type
                             .as_ref()
@@ -2174,7 +2664,37 @@ impl<'a> Checker<'a> {
                         if rty.is_secret {
                             return Err(format!("helper `{}` returns `Secret<T>`", called_name));
                         }
-                        return Ok(rty);
+                        if any_untrusted && target_helper.params.len() == 1 && args.len() == 1 {
+                            if self
+                                .check_helper_purity(
+                                    called_name,
+                                    true,
+                                    agent_methods,
+                                    visiting,
+                                    pure_cache,
+                                    sanitizer_cache,
+                                )
+                                .is_ok()
+                            {
+                                flow.validated = true;
+                                return Ok(SecurityType::trusted(rty.base));
+                            }
+                        }
+                        self.check_helper_purity(
+                            called_name,
+                            false,
+                            agent_methods,
+                            visiting,
+                            pure_cache,
+                            sanitizer_cache,
+                        )?;
+                        return Ok(SecurityType {
+                            base: rty.base,
+                            is_untrusted: rty.is_untrusted || any_untrusted,
+                            is_secret: false,
+                            has_tainted_prompt_fields: false,
+                            from_llm_prompt: false,
+                        });
                     }
 
                     Err(format!("non-pure function call `{}` is not allowed inside a sanitizer helper", called_name))

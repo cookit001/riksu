@@ -8,6 +8,8 @@ use ast::{
     ToolFnDecl, ToolRef, TypeExpr, UnaryOp,
 };
 
+const MAX_RECURSION_DEPTH: usize = 128;
+
 pub fn parse(file: &str, tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
     let mut parser = Parser::new(file, tokens);
     parser.parse_program()
@@ -17,15 +19,34 @@ struct Parser<'a> {
     file: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(file: &'a str, tokens: Vec<Token>) -> Self {
+        Self::new_with_depth(file, tokens, 0)
+    }
+
+    fn new_with_depth(file: &'a str, tokens: Vec<Token>, depth: usize) -> Self {
         Self {
             file,
             tokens,
             pos: 0,
+            depth,
         }
+    }
+
+    fn enter_recursion(&mut self, span: Span) -> Result<(), Diagnostic> {
+        if self.depth >= MAX_RECURSION_DEPTH {
+            return Err(Diagnostic::error(
+                ERR_PARSER,
+                format!("maximum nesting depth ({}) exceeded", MAX_RECURSION_DEPTH),
+                self.file,
+                span,
+            ));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn current(&self) -> Option<&Token> {
@@ -528,6 +549,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, Diagnostic> {
+        let span = self.current_span();
+        self.enter_recursion(span)?;
+        let res = self.parse_type_expr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_type_expr_inner(&mut self) -> Result<TypeExpr, Diagnostic> {
         let (name, start_span) = self.expect_ident("for type name")?;
         match name.as_str() {
             "Untrusted" => {
@@ -559,6 +588,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block(&mut self) -> Result<Block, Diagnostic> {
+        let span = self.current_span();
+        self.enter_recursion(span)?;
+        let res = self.parse_block_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Block, Diagnostic> {
         let start_span = self.expect(&TokenKind::LBrace, "`{` to start block")?;
         let mut stmts = Vec::new();
         while !self.at_eof() && !self.check(&TokenKind::RBrace) {
@@ -606,6 +643,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let span = self.current_span();
+        self.enter_recursion(span)?;
+        let res = self.parse_if_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_if_stmt_inner(&mut self) -> Result<Stmt, Diagnostic> {
         let start_span = self.expect(&TokenKind::If, "`if`")?;
         let condition = self.parse_expr()?;
         let then_branch = self.parse_block()?;
@@ -668,152 +713,82 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
-        self.parse_or()
+        let span = self.current_span();
+        self.enter_recursion(span)?;
+        let res = self.parse_binary(1);
+        self.depth -= 1;
+        res
     }
 
-    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_and()?;
-        while self.match_kind(&TokenKind::OrOr) {
-            let right = self.parse_and()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::Or,
-                right: Box::new(right),
-                span,
-            };
+    fn peek_binary_op(&self) -> Option<(BinaryOp, u8)> {
+        match self.peek_kind() {
+            Some(TokenKind::OrOr) => Some((BinaryOp::Or, 1)),
+            Some(TokenKind::AndAnd) => Some((BinaryOp::And, 2)),
+            Some(TokenKind::EqEq) => Some((BinaryOp::Eq, 3)),
+            Some(TokenKind::BangEq) => Some((BinaryOp::Neq, 3)),
+            Some(TokenKind::LAngle) => Some((BinaryOp::Lt, 4)),
+            Some(TokenKind::LtEq) => Some((BinaryOp::Lte, 4)),
+            Some(TokenKind::RAngle) => Some((BinaryOp::Gt, 4)),
+            Some(TokenKind::GtEq) => Some((BinaryOp::Gte, 4)),
+            Some(TokenKind::Plus) => Some((BinaryOp::Add, 5)),
+            Some(TokenKind::Minus) => Some((BinaryOp::Sub, 5)),
+            Some(TokenKind::Star) => Some((BinaryOp::Mul, 6)),
+            Some(TokenKind::Slash) => Some((BinaryOp::Div, 6)),
+            _ => None,
         }
-        Ok(expr)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_equality()?;
-        while self.match_kind(&TokenKind::AndAnd) {
-            let right = self.parse_equality()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op: BinaryOp::And,
-                right: Box::new(right),
-                span,
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_equality(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_comparison()?;
-        loop {
-            let op = if self.match_kind(&TokenKind::EqEq) {
-                BinaryOp::Eq
-            } else if self.match_kind(&TokenKind::BangEq) {
-                BinaryOp::Neq
-            } else {
+    fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_unary()?;
+        while let Some((op, prec)) = self.peek_binary_op() {
+            if prec < min_prec {
                 break;
-            };
-            let right = self.parse_comparison()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
+            }
+            self.advance();
+            let right = self.parse_binary(prec + 1)?;
+            let span = left.span().merge(right.span());
+            left = Expr::Binary {
+                left: Box::new(left),
                 op,
                 right: Box::new(right),
                 span,
             };
         }
-        Ok(expr)
-    }
-
-    fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_term()?;
-        loop {
-            let op = if self.match_kind(&TokenKind::LAngle) {
-                BinaryOp::Lt
-            } else if self.match_kind(&TokenKind::LtEq) {
-                BinaryOp::Lte
-            } else if self.match_kind(&TokenKind::RAngle) {
-                BinaryOp::Gt
-            } else if self.match_kind(&TokenKind::GtEq) {
-                BinaryOp::Gte
-            } else {
-                break;
-            };
-            let right = self.parse_term()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-                span,
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_term(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_factor()?;
-        loop {
-            let op = if self.match_kind(&TokenKind::Plus) {
-                BinaryOp::Add
-            } else if self.match_kind(&TokenKind::Minus) {
-                BinaryOp::Sub
-            } else {
-                break;
-            };
-            let right = self.parse_factor()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-                span,
-            };
-        }
-        Ok(expr)
-    }
-
-    fn parse_factor(&mut self) -> Result<Expr, Diagnostic> {
-        let mut expr = self.parse_unary()?;
-        loop {
-            let op = if self.match_kind(&TokenKind::Star) {
-                BinaryOp::Mul
-            } else if self.match_kind(&TokenKind::Slash) {
-                BinaryOp::Div
-            } else {
-                break;
-            };
-            let right = self.parse_unary()?;
-            let span = expr.span().merge(right.span());
-            expr = Expr::Binary {
-                left: Box::new(expr),
-                op,
-                right: Box::new(right),
-                span,
-            };
-        }
-        Ok(expr)
+        Ok(left)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
-        let start_span = self.current_span();
-        if self.match_kind(&TokenKind::Bang) {
-            let inner = self.parse_unary()?;
-            let span = start_span.merge(inner.span());
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(inner),
-                span,
-            });
+        let mut ops: Vec<(UnaryOp, Span)> = Vec::new();
+        loop {
+            let op_span = self.current_span();
+            let op = if self.match_kind(&TokenKind::Bang) {
+                UnaryOp::Not
+            } else if self.match_kind(&TokenKind::Minus) {
+                UnaryOp::Neg
+            } else {
+                break;
+            };
+            if self.depth + ops.len() >= MAX_RECURSION_DEPTH {
+                return Err(Diagnostic::error(
+                    ERR_PARSER,
+                    format!("maximum nesting depth ({}) exceeded", MAX_RECURSION_DEPTH),
+                    self.file,
+                    op_span,
+                ));
+            }
+            ops.push((op, op_span));
         }
-        if self.match_kind(&TokenKind::Minus) {
-            let inner = self.parse_unary()?;
-            let span = start_span.merge(inner.span());
-            return Ok(Expr::Unary {
-                op: UnaryOp::Neg,
-                expr: Box::new(inner),
+
+        let mut expr = self.parse_postfix()?;
+        for (op, op_span) in ops.into_iter().rev() {
+            let span = op_span.merge(expr.span());
+            expr = Expr::Unary {
+                op,
+                expr: Box::new(expr),
                 span,
-            });
+            };
         }
-        self.parse_postfix()
+        Ok(expr)
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
@@ -939,7 +914,7 @@ impl<'a> Parser<'a> {
                                     )
                                 })
                             })?;
-                    let mut sub_parser = Parser::new(self.file, sub_tokens);
+                    let mut sub_parser = Parser::new_with_depth(self.file, sub_tokens, self.depth);
                     let expr = sub_parser.parse_expr()?;
                     if !sub_parser.at_eof() {
                         return Err(Diagnostic::error(

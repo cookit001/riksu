@@ -438,6 +438,7 @@ fn resolve_artifact_path(
     base_dir: &Path,
     raw_posix: &str,
     allow_absolute_paths: bool,
+    allow_parent_escape: bool,
     file: &str,
     span: Span,
 ) -> Result<PathBuf, Diagnostic> {
@@ -456,30 +457,96 @@ fn resolve_artifact_path(
         return Ok(PathBuf::from(raw_posix));
     }
 
+    if !allow_absolute_paths {
+        if raw_posix.contains('\\') {
+            return Err(Diagnostic::error(
+                ERR_ATTEST,
+                format!(
+                    "attestation artifact path `{}` contains forbidden backslash `\\`",
+                    raw_posix
+                ),
+                file,
+                span,
+            ));
+        }
+        if raw_posix.contains(':') {
+            return Err(Diagnostic::error(
+                ERR_ATTEST,
+                format!(
+                    "attestation artifact path `{}` contains forbidden drive/colon character `:`",
+                    raw_posix
+                ),
+                file,
+                span,
+            ));
+        }
+    }
+
     let mut resolved = base_dir.to_path_buf();
+    let mut rel_depth: usize = 0;
     for seg in raw_posix.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            resolved.push("..");
+            if rel_depth == 0 {
+                if !allow_absolute_paths && !allow_parent_escape {
+                    return Err(Diagnostic::error(
+                        ERR_ATTEST,
+                        format!(
+                            "attestation artifact path `{}` escapes the attestation directory",
+                            raw_posix
+                        ),
+                        file,
+                        span,
+                    ));
+                }
+                resolved.push("..");
+            } else {
+                rel_depth -= 1;
+                resolved.pop();
+            }
         } else {
+            if !allow_absolute_paths {
+                let comps: Vec<Component<'_>> = Path::new(seg).components().collect();
+                if comps.len() != 1 || !matches!(comps.first(), Some(Component::Normal(_))) {
+                    return Err(Diagnostic::error(
+                        ERR_ATTEST,
+                        format!(
+                            "attestation artifact path `{}` contains invalid path component `{}`",
+                            raw_posix, seg
+                        ),
+                        file,
+                        span,
+                    ));
+                }
+            }
+            rel_depth += 1;
             resolved.push(seg);
         }
     }
     Ok(resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_artifact_hash(
     base_dir: &Path,
     raw_path: &str,
     expected_hash: &str,
     label: &str,
     allow_absolute_paths: bool,
+    allow_parent_escape: bool,
     file: &str,
     span: Span,
 ) -> Result<(), Diagnostic> {
-    let target = resolve_artifact_path(base_dir, raw_path, allow_absolute_paths, file, span)?;
+    let target = resolve_artifact_path(
+        base_dir,
+        raw_path,
+        allow_absolute_paths,
+        allow_parent_escape,
+        file,
+        span,
+    )?;
     let bytes = fs::read(&target).map_err(|err| {
         Diagnostic::error(
             ERR_ATTEST,
@@ -736,13 +803,13 @@ pub fn verify_attestation(
         .unwrap_or_else(|| Path::new("."));
 
     let required_artifacts = [
-        ("sourcePath", "sourceSha256", "source file"),
-        ("typescriptPath", "compiledTsSha256", "compiled TypeScript"),
-        ("manifestPath", "manifestSha256", "A2A manifest"),
+        ("sourcePath", "sourceSha256", "source file", true),
+        ("typescriptPath", "compiledTsSha256", "compiled TypeScript", false),
+        ("manifestPath", "manifestSha256", "A2A manifest", false),
     ];
 
     let mut verified_artifacts = 0usize;
-    for (path_key, hash_key, label) in required_artifacts {
+    for (path_key, hash_key, label, allow_parent_escape) in required_artifacts {
         let (p_val, p_span) = get_obj_field(artifacts_obj, path_key, &file_label, *artifacts_span)
             .map_err(|d| vec![d])?;
         let p_str = expect_str(p_val, *p_span, path_key, &file_label).map_err(|d| vec![d])?;
@@ -757,6 +824,7 @@ pub fn verify_attestation(
             h_str,
             label,
             allow_absolute_paths,
+            allow_parent_escape,
             &file_label,
             *p_span,
         )
@@ -777,6 +845,7 @@ pub fn verify_attestation(
                     lh,
                     "MCP lockfile",
                     allow_absolute_paths,
+                    true,
                     &file_label,
                     *lp_span,
                 )

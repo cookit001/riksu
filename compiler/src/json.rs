@@ -174,6 +174,8 @@ pub fn parse_json(file: &str, src: &str, err_code: &str) -> Result<(JsonVal, Spa
     Ok((val, span))
 }
 
+const MAX_RECURSION_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     file: &'a str,
     err_code: &'a str,
@@ -181,6 +183,7 @@ struct JsonParser<'a> {
     pos: usize,
     line: usize,
     col: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -193,6 +196,7 @@ impl<'a> JsonParser<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            depth: 0,
         }
     }
 
@@ -230,6 +234,12 @@ impl<'a> JsonParser<'a> {
         self.skip_ws();
         let line = self.line;
         let col = self.col;
+        if self.depth >= MAX_RECURSION_DEPTH {
+            return Err(self.err(
+                format!("maximum JSON nesting depth ({}) exceeded", MAX_RECURSION_DEPTH),
+                Span::point(line, col),
+            ));
+        }
         let ch = match self.peek() {
             Some(c) => c,
             None => {
@@ -237,7 +247,8 @@ impl<'a> JsonParser<'a> {
             }
         };
 
-        match ch {
+        self.depth += 1;
+        let res = match ch {
             '{' => self.parse_object(),
             '[' => self.parse_array(),
             '"' => {
@@ -261,7 +272,9 @@ impl<'a> JsonParser<'a> {
                 format!("unexpected character `{}` in JSON", other),
                 Span::point(line, col),
             )),
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn expect_literal(&mut self, expected: &str, span: Span) -> Result<(), Diagnostic> {
@@ -271,6 +284,27 @@ impl<'a> JsonParser<'a> {
             }
         }
         Ok(())
+    }
+
+    fn parse_hex4(&mut self, start_line: usize, start_col: usize) -> Result<u16, Diagnostic> {
+        let mut hex = String::with_capacity(4);
+        for _ in 0..4 {
+            match self.advance() {
+                Some(h) => hex.push(h),
+                None => {
+                    return Err(self.err(
+                        "incomplete unicode escape in JSON string",
+                        Span::point(start_line, start_col),
+                    ));
+                }
+            }
+        }
+        u16::from_str_radix(&hex, 16).map_err(|_| {
+            self.err(
+                "invalid unicode escape in JSON string",
+                Span::point(start_line, start_col),
+            )
+        })
     }
 
     fn parse_string(&mut self) -> Result<String, Diagnostic> {
@@ -304,31 +338,44 @@ impl<'a> JsonParser<'a> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        let mut hex = String::with_capacity(4);
-                        for _ in 0..4 {
-                            match self.advance() {
-                                Some(h) => hex.push(h),
-                                None => {
-                                    return Err(self.err(
-                                        "incomplete unicode escape in JSON string",
-                                        Span::point(start_line, start_col),
-                                    ));
-                                }
+                        let unit = self.parse_hex4(start_line, start_col)?;
+                        if (0xD800..=0xDBFF).contains(&unit) {
+                            if self.advance() != Some('\\') || self.advance() != Some('u') {
+                                return Err(self.err(
+                                    "unpaired high surrogate in JSON string",
+                                    Span::point(start_line, start_col),
+                                ));
                             }
+                            let low = self.parse_hex4(start_line, start_col)?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(self.err(
+                                    "invalid low surrogate in JSON string",
+                                    Span::point(start_line, start_col),
+                                ));
+                            }
+                            let combined =
+                                0x10000 + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let ch_u = char::from_u32(combined).ok_or_else(|| {
+                                self.err(
+                                    "invalid unicode scalar in JSON string",
+                                    Span::point(start_line, start_col),
+                                )
+                            })?;
+                            out.push(ch_u);
+                        } else if (0xDC00..=0xDFFF).contains(&unit) {
+                            return Err(self.err(
+                                "unpaired low surrogate in JSON string",
+                                Span::point(start_line, start_col),
+                            ));
+                        } else {
+                            let ch_u = char::from_u32(unit as u32).ok_or_else(|| {
+                                self.err(
+                                    "invalid unicode scalar in JSON string",
+                                    Span::point(start_line, start_col),
+                                )
+                            })?;
+                            out.push(ch_u);
                         }
-                        let code = u32::from_str_radix(&hex, 16).map_err(|_| {
-                            self.err(
-                                "invalid unicode escape in JSON string",
-                                Span::point(start_line, start_col),
-                            )
-                        })?;
-                        let ch_u = char::from_u32(code).ok_or_else(|| {
-                            self.err(
-                                "invalid unicode scalar in JSON string",
-                                Span::point(start_line, start_col),
-                            )
-                        })?;
-                        out.push(ch_u);
                     }
                     other => {
                         return Err(self.err(
@@ -363,6 +410,9 @@ impl<'a> JsonParser<'a> {
         let num = raw
             .parse::<f64>()
             .map_err(|_| self.err(format!("invalid JSON number `{}`", raw), span))?;
+        if !num.is_finite() {
+            return Err(self.err(format!("invalid JSON number `{}`", raw), span));
+        }
         Ok((JsonVal::Number(num), span))
     }
 
