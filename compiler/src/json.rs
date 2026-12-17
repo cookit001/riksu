@@ -70,14 +70,15 @@ pub fn canonical_mcp_spec_signature(
     input_schema: &JsonVal,
     annotations: &JsonVal,
 ) -> String {
-    format!(
-        "mcp-v1|url={}|name={}|desc={}|inputSchema={}|annotations={}",
-        server_url,
-        name,
-        description,
-        canonical_json(input_schema),
-        canonical_json(annotations)
-    )
+    let envelope = JsonVal::obj(vec![
+        ("v", JsonVal::String("mcp-v1".to_string())),
+        ("url", JsonVal::String(server_url.to_string())),
+        ("name", JsonVal::String(name.to_string())),
+        ("desc", JsonVal::String(description.to_string())),
+        ("inputSchema", input_schema.clone()),
+        ("annotations", annotations.clone()),
+    ]);
+    canonical_json(&envelope)
 }
 
 pub fn compute_mcp_spec_hash(
@@ -153,10 +154,64 @@ fn format_json_number(n: f64) -> String {
     if n == 0.0 {
         return "0".to_string();
     }
-    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0 {
-        return format!("{}", *(&n) as i64);
+
+    let neg = n.is_sign_negative();
+    let sci = format!("{:e}", n.abs());
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return if neg { format!("-{}", sci) } else { sci };
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return if neg { format!("-{}", sci) } else { sci };
+    };
+
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
     }
-    format!("{}", n)
+    let k = digits.len() as i32;
+    let n_exp = exp + 1;
+
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+
+    if k <= n_exp && n_exp <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(n_exp - k) {
+            out.push('0');
+        }
+    } else if 0 < n_exp && n_exp <= 21 {
+        let split = n_exp as usize;
+        if let (Some(int_part), Some(frac_part)) = (digits.get(..split), digits.get(split..)) {
+            out.push_str(int_part);
+            out.push('.');
+            out.push_str(frac_part);
+        }
+    } else if -6 < n_exp && n_exp <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-n_exp) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        if let Some(first) = digits.get(..1) {
+            out.push_str(first);
+        }
+        if let Some(rest) = digits.get(1..) {
+            if !rest.is_empty() {
+                out.push('.');
+                out.push_str(rest);
+            }
+        }
+        out.push('e');
+        if exp >= 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+
+    out
 }
 
 pub fn parse_json(file: &str, src: &str, err_code: &str) -> Result<(JsonVal, Span), Diagnostic> {

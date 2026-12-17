@@ -87,18 +87,29 @@ export interface ReplayCassetteResult {
   durationMs: number;
 }
 
-function redactTraceValue(value: unknown): unknown {
+function redactTraceValue(value: unknown, seen = new WeakSet<object>()): unknown {
   if (isSecret(value)) {
     return "[REDACTED]";
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactTraceValue(item));
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => redactTraceValue(item, seen));
+    seen.delete(value);
+    return out;
   }
   if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactTraceValue(v);
+      out[k] = redactTraceValue(v, seen);
     }
+    seen.delete(value);
     return out;
   }
   return value;
@@ -190,8 +201,11 @@ export class TraceRecorder {
 /** Parses and validates a `.rktrace` JSON string. */
 export function parseTrace(raw: string): RiksuTrace {
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
-  const parsed = JSON.parse(clean) as Partial<RiksuTrace>;
+  const parsed = JSON.parse(clean) as Partial<RiksuTrace> | null;
   if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
     parsed.traceVersion !== 1 ||
     typeof parsed.agentName !== "string" ||
     !Array.isArray(parsed.events)
@@ -281,9 +295,13 @@ export class ReplayRunner {
         }
 
         if (cached && cached.kind === "llm") {
+          const cachedCost =
+            typeof cached.costUsd === "number" && Number.isFinite(cached.costUsd)
+              ? cached.costUsd
+              : 0;
           return {
             content: cached.response,
-            costUsd: dryRun ? 0 : cached.costUsd,
+            costUsd: dryRun ? 0 : cachedCost,
             tier: cached.tier,
             model: cached.model,
             escalatedFrom: cached.escalatedFrom,
@@ -352,7 +370,11 @@ export class ReplayRunner {
         }
 
         if (cached && cached.kind === "llm") {
-          const cost = dryRun ? 0 : cached.costUsd;
+          const cachedCost =
+            typeof cached.costUsd === "number" && Number.isFinite(cached.costUsd)
+              ? cached.costUsd
+              : 0;
+          const cost = dryRun ? 0 : cachedCost;
           opts.budget?.recordStep(cost, opts.label ?? `replay:step_${step}`);
           const check = validateJsonAgainstSchema(cached.response, opts.schema);
           if (!check.ok) {
@@ -448,7 +470,8 @@ export class ReplayRunner {
             systemPrompt: ev.systemPrompt,
             attempt: 1,
           });
-          totalApiCostUsd += resp.costUsd;
+          totalApiCostUsd +=
+            typeof resp.costUsd === "number" && Number.isFinite(resp.costUsd) ? resp.costUsd : 0;
         }
       } else if (ev.kind === "mcp") {
         if (this.dryRun && (ev.riskTier === "destructive" || ev.riskTier === "write")) {
@@ -468,7 +491,8 @@ export class ReplayRunner {
               riskTier: ev.riskTier,
             });
           }
-          totalApiCostUsd += ev.costUsd;
+          totalApiCostUsd +=
+            typeof ev.costUsd === "number" && Number.isFinite(ev.costUsd) ? ev.costUsd : 0;
         }
       }
     }

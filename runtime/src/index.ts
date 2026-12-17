@@ -32,6 +32,7 @@ export {
   McpToolError,
   RiksuError,
   SchemaValidationError,
+  formatFetchError,
   type McpToolErrorCode,
   type McpToolErrorOptions,
   type SchemaValidationErrorOptions,

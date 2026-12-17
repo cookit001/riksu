@@ -6,6 +6,7 @@ use riksu::json::{
     canonical_json, canonical_mcp_spec_signature, compute_mcp_spec_hash, parse_json, JsonVal,
 };
 use riksu::replay::parse_and_validate_trace;
+use riksu::sha256::sha256_hex;
 use riksu::{compile_source, compile_source_checked, lock_source};
 use riksu::diagnostics::{
     ERR_ATTEST, ERR_LAW1_UNLISTED_TOOL, ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET,
@@ -1517,4 +1518,89 @@ fn f22_cli_rejects_trailing_check_args_and_signing_key_without_attest() {
     );
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn wave2_canonical_json_and_mcp_spec_hash_parity() {
+    assert_eq!(riksu::attest::COMPILER_VERSION, "0.1.5");
+
+    // F-12: \b and \f escaping + Unicode code-point key sort (\uE000 before \u1F600)
+    let sort_val = JsonVal::obj(vec![
+        ("\u{1F600}", JsonVal::Number(2.0)),
+        ("\u{E000}", JsonVal::Number(1.0)),
+    ]);
+    let sort_canon = canonical_json(&sort_val);
+    assert_eq!(
+        sort_canon,
+        format!("{{\"{}\":1,\"{}\":2}}", '\u{E000}', '\u{1F600}')
+    );
+    assert_eq!(
+        sha256_hex(sort_canon.as_bytes()),
+        "871954531859c7572c6279f90eb83a594ddc3a289e8bdc28d2a84ffb8c1a1703"
+    );
+
+    // F-12: Number formatting parity (-0, 1e20, 1e21, 1e-6, 1e-7, 0.1+0.2) + \b/\f
+    let parity_val = JsonVal::obj(vec![
+        ("bf", JsonVal::String("\u{0008}\u{000C}".to_string())),
+        ("negZero", JsonVal::Number(-0.0)),
+        ("big", JsonVal::Number(1e21)),
+        ("tiny", JsonVal::Number(1e-7)),
+        ("twenty", JsonVal::Number(1e20)),
+        ("six", JsonVal::Number(1e-6)),
+        ("sum", JsonVal::Number(0.1_f64 + 0.2_f64)),
+        ("\u{E000}", JsonVal::Number(1.0)),
+        ("\u{1F600}", JsonVal::Number(2.0)),
+    ]);
+    let parity_canon = canonical_json(&parity_val);
+    assert_eq!(
+        parity_canon,
+        format!(
+            "{{\"bf\":\"\\b\\f\",\"big\":1e+21,\"negZero\":0,\"six\":0.000001,\"sum\":0.30000000000000004,\"tiny\":1e-7,\"twenty\":100000000000000000000,\"{}\":1,\"{}\":2}}",
+            '\u{E000}', '\u{1F600}'
+        )
+    );
+    assert_eq!(
+        sha256_hex(parity_canon.as_bytes()),
+        "bda3539e73231b3e61c2fad580d5e8913ffc5ca535017ea9a86eb1af702fca71"
+    );
+    assert_eq!(canonical_json(&JsonVal::Number(1.5e21)), "1.5e+21");
+    assert_eq!(canonical_json(&JsonVal::Number(1.25e-7)), "1.25e-7");
+
+    // F-11: Collision-free canonical MCP spec signature (a|desc=b PoC)
+    let schema = JsonVal::obj(vec![
+        ("type", JsonVal::String("object".to_string())),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                (
+                    "\u{E000}",
+                    JsonVal::obj(vec![("type", JsonVal::String("string".to_string()))]),
+                ),
+                (
+                    "\u{1F600}",
+                    JsonVal::obj(vec![("type", JsonVal::String("number".to_string()))]),
+                ),
+            ]),
+        ),
+        ("default", JsonVal::Number(-0.0)),
+        ("limit", JsonVal::Number(1e21)),
+        ("eps", JsonVal::Number(1e-7)),
+        ("note", JsonVal::String("\u{0008}\u{000C}".to_string())),
+    ]);
+    let ann = JsonVal::obj(vec![
+        ("readOnlyHint", JsonVal::Bool(true)),
+        ("destructiveHint", JsonVal::Bool(false)),
+    ]);
+
+    let hash1 = compute_mcp_spec_hash("https://mcp.example.com", "a|desc=b", "c", &schema, &ann);
+    let hash2 = compute_mcp_spec_hash("https://mcp.example.com", "a", "b|desc=c", &schema, &ann);
+    assert_ne!(hash1, hash2, "pipe-delimited collision PoC must not collide");
+    assert_eq!(
+        hash1,
+        "b5350e27fe5ea591babfd5a95391270b79f5c9b09169ff1dd9210bd689b48b2e"
+    );
+    assert_eq!(
+        hash2,
+        "f9abe4b3a1eee244d69e80e809ac71ebdfa567b5045bfe3b32b7d6be0c92ed44"
+    );
 }

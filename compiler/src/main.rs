@@ -47,7 +47,7 @@ impl Drop for TempDirGuard {
 }
 
 fn print_usage() {
-    eprintln!("Riksu v0.1.4 Compiler");
+    eprintln!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
     eprintln!("  riksu check <input.rk>");
     eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]");

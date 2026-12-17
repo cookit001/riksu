@@ -9,7 +9,7 @@ use crate::json::{canonical_json, parse_json, pretty_json, JsonVal};
 use crate::sha256::{constant_time_eq_bytes, hmac_sha256_hex, sha256_hex};
 
 pub const ATTESTATION_VERSION: u64 = 1;
-pub const COMPILER_VERSION: &str = "0.1.3";
+pub const COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AttestInputs<'a> {
     pub checked: &'a CheckedProgram,

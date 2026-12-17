@@ -11,39 +11,40 @@ export function markUntrusted<T>(value: T): Untrusted<T> {
   return value as Untrusted<T>;
 }
 
-function stripDisallowedControlChars(raw: string): string {
-  // Strip ASCII control characters other than \t (0x09), \n (0x0A), and \r (0x0D).
-  let cleaned = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    const isAllowedControl = code === 0x09 || code === 0x0a || code === 0x0d;
-    if ((code >= 0x20 && code !== 0x7f) || isAllowedControl) {
-      cleaned += raw[i] ?? "";
-    }
-  }
-  return cleaned;
+const ANSI_ESCAPE_RE =
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+function stripUnsafeTextChars(raw: string): string {
+  // Strip ANSI CSI/OSC escapes, disallowed C0/C1 controls (keeping \t, \n, \r),
+  // Unicode BiDi overrides/marks, and zero-width characters.
+  return raw
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
+    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, "")
+    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, "");
 }
 
 /**
  * Strips HTML/XML tags to a fixed point so nested payloads like `<scr<script>ipt>`
  * cannot survive a single pass, removes remaining raw `<`/`>` delimiters,
- * and removes disallowed ASCII control characters.
+ * and removes ANSI escapes, disallowed C0/C1 control characters, BiDi overrides,
+ * and zero-width characters.
  */
 export function strip_tags(raw: string): string {
   if (typeof raw !== "string") {
     throw new RiksuError("SANITIZATION_FAILED", "strip_tags expects a string input");
   }
-  let cleaned = raw;
+  let cleaned = stripUnsafeTextChars(raw);
   let prev: string;
   do {
     prev = cleaned;
     cleaned = cleaned.replace(/<[^<>]*>/g, "");
   } while (cleaned !== prev);
   cleaned = cleaned.replace(/[<>]/g, "");
-  return stripDisallowedControlChars(cleaned);
+  return stripUnsafeTextChars(cleaned);
 }
 
-/** Rejects non-strings, NUL bytes, and empty/whitespace-only strings; returns trimmed text. */
+/** Rejects non-strings, NUL bytes, and empty/invisible-only strings; strips unsafe controls/BiDi/zero-width chars. */
 export function non_empty_text(raw: string): string {
   if (typeof raw !== "string") {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text expects a string input");
@@ -51,7 +52,7 @@ export function non_empty_text(raw: string): string {
   if (raw.includes("\0")) {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text rejects NUL bytes");
   }
-  const trimmed = raw.trim();
+  const trimmed = stripUnsafeTextChars(raw).trim();
   if (trimmed.length === 0) {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text requires non-whitespace content");
   }
@@ -59,17 +60,18 @@ export function non_empty_text(raw: string): string {
 }
 
 const ALPHANUMERIC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const FORBIDDEN_PROTO_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** Strictly validates trimmed identifier strings against `/^[A-Za-z0-9_-]{1,128}$/`. */
+/** Strictly validates trimmed identifier strings against `/^[A-Za-z0-9_-]{1,128}$/` and prototype keys. */
 export function alphanumeric_id(raw: string): string {
   if (typeof raw !== "string") {
     throw new RiksuError("SANITIZATION_FAILED", "alphanumeric_id expects a string input");
   }
   const trimmed = raw.trim();
-  if (!ALPHANUMERIC_ID_RE.test(trimmed)) {
+  if (!ALPHANUMERIC_ID_RE.test(trimmed) || FORBIDDEN_PROTO_IDS.has(trimmed)) {
     throw new RiksuError(
       "SANITIZATION_FAILED",
-      "alphanumeric_id must match /^[A-Za-z0-9_-]{1,128}$/",
+      "alphanumeric_id must match /^[A-Za-z0-9_-]{1,128}$/ and not be a prototype property",
     );
   }
   return trimmed;
@@ -206,9 +208,10 @@ export function wrapUntrusted(value: unknown): string {
     }
   }
 
-  const escaped = serialized
-    .replace(/<\/untrusted_data>/gi, "&lt;/untrusted_data&gt;")
-    .replace(/<untrusted_data>/gi, "&lt;untrusted_data&gt;");
+  const escaped = serialized.replace(
+    /<\/?untrusted_data(?:[\s/][^>]*)?>/gi,
+    (match) => `&lt;${match.slice(1, -1)}&gt;`,
+  );
 
   return `<untrusted_data>${escaped}</untrusted_data>`;
 }
@@ -220,20 +223,13 @@ export interface Secret<T> {
   toJSON(): "[REDACTED]";
 }
 
-const SECRET_BOX_TOKEN = Symbol("riksu.secret.box");
+const SECRET_VALUES = new WeakMap<SecretBox<unknown>, unknown>();
 
 class SecretBox<T> implements Secret<T> {
   declare readonly [SECRET_BRAND]: true;
-  readonly [SECRET_BOX_TOKEN] = true;
-  #value: T;
 
   constructor(value: T) {
-    this.#value = value;
-  }
-
-  /** Internal accessor used only by `revealSecret`. */
-  reveal(): T {
-    return this.#value;
+    SECRET_VALUES.set(this as SecretBox<unknown>, value);
   }
 
   toString(): "[REDACTED]" {
@@ -256,13 +252,13 @@ export function createSecret<T>(value: T): Secret<T> {
 
 /** Extracts the underlying value from a `Secret<T>` at an authorized internal boundary. */
 export function revealSecret<T>(secret: Secret<T>): T {
-  if (secret instanceof SecretBox) {
-    return secret.reveal();
+  if (secret instanceof SecretBox && SECRET_VALUES.has(secret as SecretBox<unknown>)) {
+    return SECRET_VALUES.get(secret as SecretBox<unknown>) as T;
   }
   throw new TypeError("Invalid Secret<T> container");
 }
 
 /** Type guard checking whether an arbitrary value is a `Secret<unknown>` container. */
 export function isSecret(value: unknown): value is Secret<unknown> {
-  return typeof value === "object" && value !== null && SECRET_BOX_TOKEN in value;
+  return value instanceof SecretBox && SECRET_VALUES.has(value as SecretBox<unknown>);
 }

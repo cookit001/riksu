@@ -1,5 +1,5 @@
 import type { BudgetGuard } from "./budget.js";
-import { RiksuError } from "./errors.js";
+import { RiksuError, formatFetchError } from "./errors.js";
 import {
   MockLlmProvider,
   type LlmProvider,
@@ -31,6 +31,7 @@ export const ZERO_LOCAL_PRICING: ModelPricing = {
 };
 
 export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
+  "gemini-3.5-flash-lite": { inputPer1M: 0.1, outputPer1M: 0.4 },
   "gemini-2.5-flash": { inputPer1M: 0.15, outputPer1M: 0.6 },
   "gemini-2.5-pro": { inputPer1M: 1.25, outputPer1M: 10.0 },
   "gemini-2.0-flash": { inputPer1M: 0.1, outputPer1M: 0.4 },
@@ -108,15 +109,22 @@ export function estimateConservativeInputTokens(text: string): number {
   return Math.ceil(Buffer.byteLength(text, "utf8") / 2);
 }
 
+function clampTokenCount(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return Math.max(0, value);
+}
+
 export function calculateActualCostUsd(
   pricing: ModelPricing,
   promptTokens: number,
   completionTokens: number,
 ): number {
+  const safePrompt = Number.isFinite(promptTokens) ? Math.max(0, promptTokens) : 0;
+  const safeCompletion = Number.isFinite(completionTokens) ? Math.max(0, completionTokens) : 0;
   const cost =
-    (Math.max(0, promptTokens) * pricing.inputPer1M +
-      Math.max(0, completionTokens) * pricing.outputPer1M) /
-    1_000_000;
+    (safePrompt * pricing.inputPer1M + safeCompletion * pricing.outputPer1M) / 1_000_000;
   return Math.round(cost * 1e10) / 1e10;
 }
 
@@ -226,6 +234,7 @@ export async function fetchJsonWithBackoff(
     try {
       const response = await fetch(url, {
         ...init,
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });
 
@@ -252,8 +261,9 @@ export async function fetchJsonWithBackoff(
         continue;
       }
 
+      let parsed: unknown;
       try {
-        return JSON.parse(bodyText) as Record<string, unknown>;
+        parsed = JSON.parse(bodyText);
       } catch (parseErr) {
         throw new ProviderHttpError(
           `${options.provider} (${options.model}) returned non-JSON response body`,
@@ -266,6 +276,18 @@ export async function fetchJsonWithBackoff(
           },
         );
       }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new ProviderHttpError(
+          `${options.provider} (${options.model}) returned non-object JSON response`,
+          {
+            status: response.status,
+            retryable: false,
+            provider: options.provider,
+            model: options.model,
+          },
+        );
+      }
+      return parsed as Record<string, unknown>;
     } catch (err) {
       if (err instanceof ProviderHttpError) {
         if (!err.retryable || attempt >= httpRetries) {
@@ -273,17 +295,18 @@ export async function fetchJsonWithBackoff(
         }
         lastError = err;
       } else {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = formatFetchError(err);
+        const isRedirect = msg.toLowerCase().includes("redirect");
         const wrapped = new ProviderHttpError(
           `${options.provider} (${options.model}) request failed: ${msg}`,
           {
-            retryable: true,
+            retryable: !isRedirect,
             provider: options.provider,
             model: options.model,
             cause: err,
           },
         );
-        if (attempt >= httpRetries) {
+        if (!wrapped.retryable || attempt >= httpRetries) {
           throw wrapped;
         }
         lastError = wrapped;
@@ -339,6 +362,7 @@ export class OllamaProvider implements LlmProvider {
   readonly timeoutMs: number;
   readonly httpRetries: number;
   readonly pricing: ModelPricing;
+  private readonly pricingOverride?: ModelPricing;
 
   constructor(options: HttpProviderOptions = {}) {
     this.model = options.model ?? "llama3.2";
@@ -350,11 +374,13 @@ export class OllamaProvider implements LlmProvider {
     this.baseUrl = normalizeOllamaBaseUrl(rawBase);
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.httpRetries = options.httpRetries ?? 2;
+    this.pricingOverride = options.pricing;
     this.pricing = options.pricing ?? ZERO_LOCAL_PRICING;
   }
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = request.model || this.model;
+    const pricing = resolveModelPricing(model, "local", this.pricingOverride);
     const messages: Array<{ role: string; content: string }> = [];
     if (request.systemPrompt) {
       messages.push({ role: "system", content: request.systemPrompt });
@@ -393,12 +419,12 @@ export class OllamaProvider implements LlmProvider {
         : typeof json.response === "string"
           ? json.response
           : "";
-    const promptTokens = typeof json.prompt_eval_count === "number" ? json.prompt_eval_count : 0;
-    const completionTokens = typeof json.eval_count === "number" ? json.eval_count : 0;
+    const promptTokens = clampTokenCount(json.prompt_eval_count) ?? 0;
+    const completionTokens = clampTokenCount(json.eval_count) ?? 0;
 
     return {
       content,
-      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      costUsd: calculateActualCostUsd(pricing, promptTokens, completionTokens),
       model,
       usage: { promptTokens, completionTokens },
     };
@@ -413,6 +439,7 @@ export class OpenAiProvider implements LlmProvider {
   readonly timeoutMs: number;
   readonly httpRetries: number;
   readonly pricing: ModelPricing;
+  private readonly pricingOverride?: ModelPricing;
 
   constructor(options: HttpProviderOptions = {}) {
     this.model = options.model ?? "gpt-4o-mini";
@@ -420,11 +447,13 @@ export class OpenAiProvider implements LlmProvider {
     this.apiKey = options.apiKey ?? process.env.OPENAI_API_KEY;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.httpRetries = options.httpRetries ?? 2;
+    this.pricingOverride = options.pricing;
     this.pricing = resolveModelPricing(this.model, "cloud", options.pricing);
   }
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = request.model || this.model;
+    const pricing = resolveModelPricing(model, "cloud", this.pricingOverride);
     const messages: Array<{ role: string; content: string }> = [];
     if (request.systemPrompt) {
       messages.push({ role: "system", content: request.systemPrompt });
@@ -465,17 +494,15 @@ export class OpenAiProvider implements LlmProvider {
     const content = typeof first?.message?.content === "string" ? first.message.content : "";
     const usageObj = json.usage as { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined;
     const promptTokens =
-      typeof usageObj?.prompt_tokens === "number"
-        ? usageObj.prompt_tokens
-        : estimateConservativeInputTokens(request.prompt);
+      clampTokenCount(usageObj?.prompt_tokens) ??
+      estimateConservativeInputTokens(request.prompt);
     const completionTokens =
-      typeof usageObj?.completion_tokens === "number"
-        ? usageObj.completion_tokens
-        : estimateConservativeInputTokens(content);
+      clampTokenCount(usageObj?.completion_tokens) ??
+      estimateConservativeInputTokens(content);
 
     return {
       content,
-      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      costUsd: calculateActualCostUsd(pricing, promptTokens, completionTokens),
       model,
       usage: { promptTokens, completionTokens },
     };
@@ -490,9 +517,10 @@ export class GeminiProvider implements LlmProvider {
   readonly timeoutMs: number;
   readonly httpRetries: number;
   readonly pricing: ModelPricing;
+  private readonly pricingOverride?: ModelPricing;
 
   constructor(options: HttpProviderOptions = {}) {
-    this.model = options.model ?? "gemini-2.5-flash";
+    this.model = options.model ?? "gemini-3.5-flash-lite";
     this.baseUrl = (
       options.baseUrl ??
       process.env.GEMINI_BASE_URL ??
@@ -501,11 +529,13 @@ export class GeminiProvider implements LlmProvider {
     this.apiKey = options.apiKey ?? process.env.GEMINI_API_KEY;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.httpRetries = options.httpRetries ?? 2;
+    this.pricingOverride = options.pricing;
     this.pricing = resolveModelPricing(this.model, "cloud", options.pricing);
   }
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = request.model || this.model;
+    const pricing = resolveModelPricing(model, "cloud", this.pricingOverride);
     const url = `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
 
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -555,20 +585,18 @@ export class GeminiProvider implements LlmProvider {
         }
       | undefined;
     const promptTokens =
-      typeof meta?.promptTokenCount === "number"
-        ? meta.promptTokenCount
-        : estimateConservativeInputTokens(request.prompt);
-    const hasCandidates = typeof meta?.candidatesTokenCount === "number";
-    const hasThoughts = typeof meta?.thoughtsTokenCount === "number";
+      clampTokenCount(meta?.promptTokenCount) ??
+      estimateConservativeInputTokens(request.prompt);
+    const candTokens = clampTokenCount(meta?.candidatesTokenCount);
+    const thoughtTokens = clampTokenCount(meta?.thoughtsTokenCount);
     const completionTokens =
-      hasCandidates || hasThoughts
-        ? (hasCandidates ? (meta.candidatesTokenCount as number) : 0) +
-          (hasThoughts ? (meta.thoughtsTokenCount as number) : 0)
+      candTokens !== undefined || thoughtTokens !== undefined
+        ? (candTokens ?? 0) + (thoughtTokens ?? 0)
         : estimateConservativeInputTokens(content);
 
     return {
       content,
-      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      costUsd: calculateActualCostUsd(pricing, promptTokens, completionTokens),
       model,
       usage: { promptTokens, completionTokens },
     };
@@ -583,6 +611,7 @@ export class AnthropicProvider implements LlmProvider {
   readonly timeoutMs: number;
   readonly httpRetries: number;
   readonly pricing: ModelPricing;
+  private readonly pricingOverride?: ModelPricing;
 
   constructor(options: HttpProviderOptions = {}) {
     this.model = options.model ?? "claude-sonnet-4-5";
@@ -593,11 +622,13 @@ export class AnthropicProvider implements LlmProvider {
     this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.httpRetries = options.httpRetries ?? 2;
+    this.pricingOverride = options.pricing;
     this.pricing = resolveModelPricing(this.model, "frontier", options.pricing);
   }
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = request.model || this.model;
+    const pricing = resolveModelPricing(model, "frontier", this.pricingOverride);
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "anthropic-version": "2023-06-01",
@@ -635,17 +666,15 @@ export class AnthropicProvider implements LlmProvider {
     const content = typeof firstBlock?.text === "string" ? firstBlock.text : "";
     const usageObj = json.usage as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
     const promptTokens =
-      typeof usageObj?.input_tokens === "number"
-        ? usageObj.input_tokens
-        : estimateConservativeInputTokens(request.prompt);
+      clampTokenCount(usageObj?.input_tokens) ??
+      estimateConservativeInputTokens(request.prompt);
     const completionTokens =
-      typeof usageObj?.output_tokens === "number"
-        ? usageObj.output_tokens
-        : estimateConservativeInputTokens(content);
+      clampTokenCount(usageObj?.output_tokens) ??
+      estimateConservativeInputTokens(content);
 
     return {
       content,
-      costUsd: calculateActualCostUsd(this.pricing, promptTokens, completionTokens),
+      costUsd: calculateActualCostUsd(pricing, promptTokens, completionTokens),
       model,
       usage: { promptTokens, completionTokens },
     };
@@ -681,7 +710,7 @@ export function autoProvider(options: HttpProviderOptions = {}): LlmProvider {
     if (nonEmptyEnv("GEMINI_API_KEY")) {
       return new GeminiProvider({
         ...options,
-        model: alias === "balanced" ? "gemini-2.5-pro" : "gemini-2.5-flash",
+        model: alias === "balanced" ? "gemini-2.5-pro" : "gemini-3.5-flash-lite",
       });
     }
     if (nonEmptyEnv("OPENAI_API_KEY")) {

@@ -28,7 +28,6 @@ import {
   type PromptCallOptions,
   type PromptRequest,
 } from "./prompt.js";
-import { isSecret } from "./security.js";
 import type { LlmTraceEvent, TraceRecorder } from "./trace.js";
 
 export interface RiksuRuntimeOptions {
@@ -258,9 +257,9 @@ export class RiksuRuntime {
     return client;
   }
 
-  /** Logs diagnostic values while automatically redacting any `Secret<T>` instances. */
+  /** Logs diagnostic values while automatically redacting any `Secret<T>` instances (including nested objects/arrays). */
   log(...args: unknown[]): void {
-    const safeArgs = args.map((arg) => (isSecret(arg) ? "[REDACTED]" : arg));
+    const safeArgs = args.map((arg) => redactSecretsDeep(arg));
     this.logger(...safeArgs);
   }
 }

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type { z } from "zod";
 import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
-import { McpToolError, RiksuError } from "./errors.js";
+import { McpToolError, RiksuError, formatFetchError } from "./errors.js";
 import { synthesizeFromSchema } from "./llm.js";
 
 export type RiskTier = "read" | "write" | "destructive";
@@ -86,10 +86,25 @@ function stripUndefinedDeep(value: unknown): unknown {
   return value;
 }
 
+function compareCodePoints(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const cpA = a.codePointAt(i) as number;
+    const cpB = b.codePointAt(j) as number;
+    if (cpA !== cpB) {
+      return cpA - cpB;
+    }
+    i += cpA > 0xffff ? 2 : 1;
+    j += cpB > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
 /**
- * Serializes any JSON-compatible value with recursive lexicographical key sorting,
- * skipping `undefined` object properties so Rust (`BTreeMap`) and TypeScript produce
- * byte-for-byte identical canonical JSON.
+ * Serializes any JSON-compatible value with recursive Unicode code-point key sorting
+ * (matching Rust `BTreeMap<String, _>`), skipping `undefined` object properties so Rust
+ * and TypeScript produce byte-for-byte identical canonical JSON.
  */
 export function canonicalJson(value: unknown): string {
   if (value === null || value === undefined) {
@@ -115,7 +130,7 @@ export function canonicalJson(value: unknown): string {
   }
   if (typeof value === "object") {
     const obj = value as Record<string, unknown>;
-    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const keys = Object.keys(obj).sort(compareCodePoints);
     const parts: string[] = [];
     for (const key of keys) {
       const prop = obj[key];
@@ -159,7 +174,14 @@ export function canonicalMcpSpecSignature(
   spec: RawMcpToolDescriptor,
 ): string {
   const norm = normalizeMcpToolSpec(spec);
-  return `mcp-v1|url=${serverUrl}|name=${norm.name}|desc=${norm.description}|inputSchema=${canonicalJson(norm.inputSchema)}|annotations=${canonicalJson(norm.annotations)}`;
+  return canonicalJson({
+    v: "mcp-v1",
+    url: serverUrl,
+    name: norm.name,
+    desc: norm.description,
+    inputSchema: norm.inputSchema,
+    annotations: norm.annotations,
+  });
 }
 
 /**
@@ -210,11 +232,20 @@ export function computeMcpFunctionHash(
 /** Parses and validates a `riksu.lock` JSON string. */
 export function parseMcpLockfile(raw: string): McpLockfile {
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
-  const parsed = JSON.parse(clean) as Partial<McpLockfile>;
-  if (parsed.lockfileVersion !== 1 || !parsed.tools || typeof parsed.tools !== "object") {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clean);
+  } catch (err) {
+    throw new RiksuError(
+      "INVALID_LOCKFILE",
+      `Invalid riksu.lock JSON: ${err instanceof Error ? err.message : String(err)}`,
+      err,
+    );
+  }
+  if (!isPlainObject(parsed) || parsed.lockfileVersion !== 1 || !isPlainObject(parsed.tools)) {
     throw new RiksuError("INVALID_LOCKFILE", "Invalid riksu.lock: expected lockfileVersion === 1 and tools map");
   }
-  return parsed as McpLockfile;
+  return parsed as unknown as McpLockfile;
 }
 
 /** Loads and validates a `riksu.lock` JSON file from disk. */
@@ -287,13 +318,9 @@ function parseSseJsonRpcResponse(rawSse: string, expectedId: number | string): J
   if (matching) {
     return matching;
   }
-  const fallback = [...payloads]
-    .reverse()
-    .find((entry) => "result" in entry || "error" in entry);
-  if (fallback) {
-    return fallback;
-  }
-  throw new Error("SSE response did not contain a valid JSON-RPC 2.0 response payload");
+  throw new Error(
+    `SSE response did not contain a JSON-RPC 2.0 response matching id ${JSON.stringify(expectedId)}`,
+  );
 }
 
 /**
@@ -318,12 +345,20 @@ export async function postMcpJsonRpc<T = unknown>(
     headers["mcp-session-id"] = options.sessionId;
   }
 
-  const response = await fetch(serverUrl, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(request),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  let response: Response;
+  try {
+    response = await fetch(serverUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(request),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    throw new Error(`MCP request to ${serverUrl} failed: ${formatFetchError(err)}`, {
+      cause: err,
+    });
+  }
 
   const nextSessionId = response.headers.get("mcp-session-id") ?? options.sessionId;
   const bodyText = await response.text();
@@ -407,7 +442,7 @@ export async function fetchMcpToolsList(
         ? response.result.nextCursor
         : undefined;
     if (!nextCursor) {
-      break;
+      return { tools, sessionId };
     }
     if (seenCursors.has(nextCursor)) {
       throw new Error(`MCP tools/list pagination loop detected at cursor "${nextCursor}"`);
@@ -416,7 +451,11 @@ export async function fetchMcpToolsList(
     cursor = nextCursor;
   }
 
-  return { tools, sessionId };
+  throw new McpToolError(
+    "MCP_TOOL_EXECUTION_FAILED",
+    `MCP tools/list exceeded 100-page pagination safety limit on "${serverUrl}"`,
+    { serverUrl, toolName: "tools/list" },
+  );
 }
 
 function unwrapMcpCallResult(result: unknown): unknown {
@@ -748,7 +787,10 @@ export class McpClient {
       });
       this.sessionId = listResult.sessionId;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof McpToolError) {
+        throw err;
+      }
+      const message = formatFetchError(err);
       throw new McpToolError(
         "MCP_TOOL_EXECUTION_FAILED",
         `Failed to query tools/list on "${this.serverUrl}" for lockfile verification: ${message}`,

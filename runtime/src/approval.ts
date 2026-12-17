@@ -384,6 +384,49 @@ function extractPendingTools(state: Record<string, unknown>): PendingToolSummary
   return tools;
 }
 
+const ANSI_ESCAPE_RE =
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+function sanitizeTerminalText(raw: string): string {
+  // Strip ANSI CSI/OSC sequences first, then strip all remaining C0/C1 control chars.
+  return raw.replace(ANSI_ESCAPE_RE, "").replace(/[\x00-\x1f\x7f-\x9f]/g, "");
+}
+
+function sanitizeTerminalValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === "string") {
+    return sanitizeTerminalText(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => sanitizeTerminalValue(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      out[sanitizeTerminalText(key)] = sanitizeTerminalValue(src[key], seen);
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+const PROTECTED_WEBHOOK_HEADERS = new Set([
+  "content-type",
+  "x-riksu-timestamp",
+  "x-riksu-signature",
+]);
+
 function terminalApproval(options: TerminalApprovalOptions = {}): ApprovalResolver {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stderr;
@@ -404,18 +447,19 @@ function terminalApproval(options: TerminalApprovalOptions = {}): ApprovalResolv
     const lines = [
       "",
       "=== Riksu Human Approval Required ===",
-      `Checkpoint: ${checkpoint.id}`,
-      `Agent:      ${checkpoint.agentName}`,
-      `Prompt:     ${checkpoint.prompt}`,
+      `Checkpoint: ${sanitizeTerminalText(checkpoint.id)}`,
+      `Agent:      ${sanitizeTerminalText(checkpoint.agentName)}`,
+      `Prompt:     ${sanitizeTerminalText(checkpoint.prompt)}`,
       `Budget:     ${formatBudgetLine(safeState)}`,
     ];
 
     if (pendingTools.length > 0) {
       lines.push("Tools:");
       for (const tool of pendingTools) {
-        const tier = tool.riskTier ?? "destructive";
-        const argsJson = canonicalJson(tool.args ?? {});
-        lines.push(`  - ${tool.tool} [${tier}] args=${argsJson}`);
+        const tier = sanitizeTerminalText(tool.riskTier ?? "destructive");
+        const safeArgs = sanitizeTerminalValue(tool.args ?? {});
+        const argsJson = sanitizeTerminalText(canonicalJson(safeArgs));
+        lines.push(`  - ${sanitizeTerminalText(tool.tool)} [${tier}] args=${argsJson}`);
       }
     }
 
@@ -506,11 +550,16 @@ function webhookApproval(url: string, options: WebhookApprovalOptions = {}): App
       state: safeState,
     });
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      "x-riksu-timestamp": timestamp,
-      ...(options.headers ?? {}),
-    };
+    const headers: Record<string, string> = {};
+    if (options.headers) {
+      for (const [k, v] of Object.entries(options.headers)) {
+        if (!PROTECTED_WEBHOOK_HEADERS.has(k.toLowerCase())) {
+          headers[k] = v;
+        }
+      }
+    }
+    headers["content-type"] = "application/json";
+    headers["x-riksu-timestamp"] = timestamp;
     if (options.secret) {
       const signature = createHmac("sha256", options.secret)
         .update(`${timestamp}.${body}`, "utf8")

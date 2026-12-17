@@ -112,3 +112,56 @@ export class McpToolError extends RiksuError {
     this.riskTier = options.riskTier;
   }
 }
+
+/**
+ * Formats network/`fetch` errors by walking `err.cause` (and `AggregateError.errors`)
+ * so callers see root causes like `ECONNREFUSED` or `ETIMEDOUT` instead of bare `"fetch failed"`.
+ */
+export function formatFetchError(err: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof Error) {
+      const rec = current as Error & { code?: unknown; errno?: unknown; errors?: unknown[] };
+      const code = typeof rec.code === "string" && rec.code.length > 0 ? rec.code : undefined;
+      let msg = rec.message?.trim() ?? "";
+      if (!msg && Array.isArray(rec.errors) && rec.errors.length > 0) {
+        const sub = rec.errors[0];
+        if (sub instanceof Error) {
+          const subCode = typeof (sub as { code?: unknown }).code === "string"
+            ? String((sub as { code?: unknown }).code)
+            : undefined;
+          const subMsg = sub.message?.trim() ?? "";
+          msg = subCode && subMsg ? `${subCode}: ${subMsg}` : (subCode ?? subMsg);
+        }
+      }
+      const label = code && msg && !msg.includes(code)
+        ? `${code}: ${msg}`
+        : (msg || code || current.name);
+      if (label && !parts.includes(label)) {
+        parts.push(label);
+      }
+      current = rec.cause;
+    } else if (typeof current === "object") {
+      const rec = current as { code?: unknown; message?: unknown; cause?: unknown };
+      const code = typeof rec.code === "string" ? rec.code : undefined;
+      const msg = typeof rec.message === "string" ? rec.message.trim() : "";
+      const label = code && msg ? `${code}: ${msg}` : (msg || code);
+      if (label && !parts.includes(label)) {
+        parts.push(label);
+      }
+      current = rec.cause;
+    } else {
+      const str = String(current).trim();
+      if (str && !parts.includes(str)) {
+        parts.push(str);
+      }
+      break;
+    }
+  }
+
+  return parts.length > 0 ? parts.join(" -> ") : "Unknown network error";
+}

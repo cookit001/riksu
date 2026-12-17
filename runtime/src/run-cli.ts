@@ -1,3 +1,4 @@
+import dns from "node:dns";
 import { access, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -110,16 +111,16 @@ export function resolveMethodArgs(
   env: NodeJS.ProcessEnv = process.env,
   warn: (message: string) => void = (msg) => console.error(msg),
 ): unknown[] {
-  const parsedArgs = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+  if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object")) {
+    throw new RiksuError("INVALID_CLI_ARGS", "--args must be a JSON object or JSON array");
+  }
+  const parsedArgs = rawArgs === undefined ? {} : rawArgs;
 
   if (params.length === 0) {
     return Array.isArray(parsedArgs) ? parsedArgs : [];
   }
 
   const isArr = Array.isArray(parsedArgs);
-  if (!isArr && typeof parsedArgs !== "object") {
-    throw new RiksuError("INVALID_CLI_ARGS", "--args must be a JSON object or JSON array");
-  }
   const obj = isArr ? undefined : (parsedArgs as Record<string, unknown>);
 
   return params.map((param, idx) => {
@@ -256,15 +257,20 @@ function findAgentClass(
   throw new Error("No exported Agent class found in compiled module");
 }
 
-function findMethodName(instance: Record<string, unknown>, preferred?: string): string {
-  if (preferred) {
-    if (typeof instance[preferred] === "function") {
+export function findMethodName(instance: Record<string, unknown>, preferred?: string): string {
+  const proto = Object.getPrototypeOf(instance) as Record<string, unknown> | null;
+  if (preferred !== undefined) {
+    if (
+      preferred !== "constructor" &&
+      proto !== null &&
+      Object.prototype.hasOwnProperty.call(proto, preferred) &&
+      typeof proto[preferred] === "function"
+    ) {
       return preferred;
     }
     throw new Error(`Method "${preferred}" does not exist on agent instance`);
   }
 
-  const proto = Object.getPrototypeOf(instance) as Record<string, unknown> | null;
   if (proto) {
     for (const name of Object.getOwnPropertyNames(proto)) {
       if (name !== "constructor" && typeof proto[name] === "function") {
@@ -326,6 +332,11 @@ async function loadManifest(
 }
 
 async function main(): Promise<void> {
+  try {
+    dns.setDefaultResultOrder("ipv4first");
+  } catch {
+    // Ignore on platforms/runtimes where setDefaultResultOrder is unavailable
+  }
   await loadDotEnv();
   const cli = parseCliArgs(process.argv.slice(2));
   const absPath = path.resolve(cli.agentPath);
@@ -383,6 +394,8 @@ async function main(): Promise<void> {
   let resolvedArgs: unknown[];
   if (methodMeta) {
     resolvedArgs = resolveMethodArgs(methodMeta.params, cli.rawArgs, process.env);
+  } else if (cli.rawArgs !== undefined && (cli.rawArgs === null || typeof cli.rawArgs !== "object")) {
+    throw new RiksuError("INVALID_CLI_ARGS", "--args must be a JSON object or JSON array");
   } else if (Array.isArray(cli.rawArgs)) {
     resolvedArgs = cli.rawArgs;
   } else if (cli.rawArgs && typeof cli.rawArgs === "object") {

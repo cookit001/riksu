@@ -26,8 +26,22 @@ export interface BudgetState {
   history: BudgetUsageEntry[];
 }
 
+function assertValidUsd(value: number, label = "costUsd"): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new RiksuError(
+      "INVALID_BUDGET_USAGE",
+      `${label} must be a finite non-negative number, got ${String(value)}`,
+    );
+  }
+  return Object.is(value, -0) ? 0 : value;
+}
+
 function roundUsd(value: number): number {
-  const rounded = Math.round(value * 1e10) / 1e10;
+  const valid = assertValidUsd(value);
+  if (valid >= 1e15) {
+    return valid;
+  }
+  const rounded = Math.round(valid * 1e10) / 1e10;
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
@@ -98,13 +112,13 @@ export class BudgetGuard {
     return {
       estimatedCostUsd: est,
       commit: (actualCostUsd: number, finalLabel?: string): BudgetSnapshot => {
+        const actual = roundUsd(assertValidUsd(actualCostUsd, "actualCostUsd"));
         if (settled) {
           return this.snapshot();
         }
         settled = true;
         this.reservedSteps = Math.max(0, this.reservedSteps - 1);
-        this.reservedCost = Math.max(0, roundUsd(this.reservedCost - est));
-        const actual = roundUsd(Math.max(0, actualCostUsd));
+        this.reservedCost = roundUsd(Math.max(0, this.reservedCost - est));
         this.usedSteps += 1;
         this.spentCost = roundUsd(this.spentCost + actual);
         this.history.push({
@@ -119,13 +133,13 @@ export class BudgetGuard {
         return this.snapshot();
       },
       release: (actualCostUsd = 0, consumeStep = false, finalLabel?: string): BudgetSnapshot => {
+        const actual = roundUsd(assertValidUsd(actualCostUsd, "actualCostUsd"));
         if (settled) {
           return this.snapshot();
         }
         settled = true;
         this.reservedSteps = Math.max(0, this.reservedSteps - 1);
-        this.reservedCost = Math.max(0, roundUsd(this.reservedCost - est));
-        const actual = roundUsd(Math.max(0, actualCostUsd));
+        this.reservedCost = roundUsd(Math.max(0, this.reservedCost - est));
         if (consumeStep || actual > 0) {
           if (consumeStep) {
             this.usedSteps += 1;
@@ -221,7 +235,25 @@ export class BudgetGuard {
 
   /** Restores a `BudgetGuard` from serialized checkpoint state. */
   static fromJSON(state: BudgetState): BudgetGuard {
+    if (typeof state !== "object" || state === null || Array.isArray(state)) {
+      throw new RiksuError("INVALID_BUDGET", "BudgetGuard.fromJSON expects a state object");
+    }
     const guard = new BudgetGuard(state.maxCost, state.maxSteps);
+    if (typeof state.spentCost !== "number" || !Number.isFinite(state.spentCost) || state.spentCost < 0) {
+      throw new RiksuError(
+        "INVALID_BUDGET",
+        `spentCost must be a finite non-negative number, got ${String(state.spentCost)}`,
+      );
+    }
+    if (typeof state.usedSteps !== "number" || !Number.isInteger(state.usedSteps) || state.usedSteps < 0) {
+      throw new RiksuError(
+        "INVALID_BUDGET",
+        `usedSteps must be a non-negative integer, got ${String(state.usedSteps)}`,
+      );
+    }
+    if (!Array.isArray(state.history)) {
+      throw new RiksuError("INVALID_BUDGET", "BudgetState.history must be an array");
+    }
     guard.spentCost = roundUsd(state.spentCost);
     guard.usedSteps = state.usedSteps;
     guard.history = state.history.map((entry) => ({ ...entry }));
