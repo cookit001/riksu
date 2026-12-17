@@ -18,7 +18,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit",
-    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs"
+    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs"
   },
   "dependencies": {
     "zod": "^3.24.2"

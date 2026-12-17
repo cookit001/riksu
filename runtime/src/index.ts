@@ -2,6 +2,8 @@ export {
   ApprovalManager,
   InMemoryCheckpointStore,
   JsonFileCheckpointStore,
+  approvals,
+  redactSecretsDeep,
   type ApprovalCheckpoint,
   type ApprovalDecision,
   type ApprovalManagerOptions,
@@ -10,6 +12,9 @@ export {
   type ApprovalStatus,
   type CheckpointStore,
   type PauseForApprovalOptions,
+  type PendingToolSummary,
+  type TerminalApprovalOptions,
+  type WebhookApprovalOptions,
 } from "./approval.js";
 
 export {
@@ -57,9 +62,11 @@ export {
   ProviderHttpError,
   ZERO_LOCAL_PRICING,
   autoForTier,
+  autoProvider,
   calculateActualCostUsd,
   estimateConservativeInputTokens,
   fetchJsonWithBackoff,
+  normalizeOllamaBaseUrl,
   planUpperBoundBudgetCall,
   providers,
   resolveModelPricing,
@@ -80,12 +87,19 @@ export {
 } from "./cascade.js";
 
 export {
+  DEFAULT_MCP_TIMEOUT_MS,
   McpClient,
+  canonicalJson,
   canonicalMcpFunctionSignature,
+  canonicalMcpSpecSignature,
   computeMcpFunctionHash,
+  computeMcpSpecHash,
   createMcpClient,
+  fetchMcpToolsList,
   loadMcpLockfile,
+  normalizeMcpToolSpec,
   parseMcpLockfile,
+  postMcpJsonRpc,
   type McpBeforeCallHook,
   type McpBeforeCallResult,
   type McpCallContext,
@@ -96,10 +110,19 @@ export {
   type McpLockedFunction,
   type McpLockedTool,
   type McpLockfile,
+  type McpToolAnnotations,
   type McpToolDefinition,
   type McpToolHandler,
+  type McpTransportOptions,
+  type NormalizedMcpToolSpec,
+  type RawMcpToolDescriptor,
   type RiskTier,
 } from "./mcp.js";
+
+export {
+  syncMcpLockfile,
+  verifyLaw3Annotations,
+} from "./mcp-lock-sync.js";
 
 export {
   ReplayRunner,

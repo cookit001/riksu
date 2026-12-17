@@ -111,9 +111,11 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
             out.push_str("          \"params\": [\n");
             for (p_idx, p) in method.params.iter().enumerate() {
                 out.push_str(&format!(
-                    "            {{ \"name\": {}, \"type\": {} }}",
+                    "            {{ \"name\": {}, \"type\": {}, \"untrusted\": {}, \"secret\": {} }}",
                     json_quote(&p.name),
-                    json_quote(&format_type(&p.ty))
+                    json_quote(&format_type(&p.ty)),
+                    has_untrusted(&p.ty),
+                    has_secret(&p.ty)
                 ));
                 if p_idx + 1 < method.params.len() {
                     out.push(',');
@@ -227,5 +229,21 @@ fn format_type(ty: &TypeExpr) -> String {
         TypeExpr::Untrusted(inner, _) => format!("Untrusted<{}>", format_type(inner)),
         TypeExpr::Secret(inner, _) => format!("Secret<{}>", format_type(inner)),
         TypeExpr::List(inner, _) => format!("List<{}>", format_type(inner)),
+    }
+}
+
+fn has_untrusted(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Untrusted(_, _) => true,
+        TypeExpr::Secret(inner, _) | TypeExpr::List(inner, _) => has_untrusted(inner),
+        TypeExpr::Named(_, _) => false,
+    }
+}
+
+fn has_secret(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Secret(_, _) => true,
+        TypeExpr::Untrusted(inner, _) | TypeExpr::List(inner, _) => has_secret(inner),
+        TypeExpr::Named(_, _) => false,
     }
 }

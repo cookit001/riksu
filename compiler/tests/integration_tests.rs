@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
+use riksu::json::{canonical_json, canonical_mcp_spec_signature, compute_mcp_spec_hash, JsonVal};
 use riksu::replay::parse_and_validate_trace;
 use riksu::{compile_source, compile_source_checked, lock_source};
 use riksu::diagnostics::{
@@ -622,4 +623,152 @@ agent SecretPromptBypassAgent(model: "fast") {
             }
         }
     }
+}
+
+#[test]
+fn canonical_mcp_spec_hash_and_static_lockfile_emit_spec_fields() {
+    let schema_a = JsonVal::obj(vec![
+        ("type", JsonVal::String("object".to_string())),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                ("zeta", JsonVal::obj(vec![("type", JsonVal::String("integer".to_string()))])),
+                ("alpha", JsonVal::obj(vec![("type", JsonVal::String("string".to_string()))])),
+            ]),
+        ),
+        (
+            "required",
+            JsonVal::arr(vec![
+                JsonVal::String("zeta".to_string()),
+                JsonVal::String("alpha".to_string()),
+            ]),
+        ),
+    ]);
+    let schema_b = JsonVal::obj(vec![
+        (
+            "required",
+            JsonVal::arr(vec![
+                JsonVal::String("zeta".to_string()),
+                JsonVal::String("alpha".to_string()),
+            ]),
+        ),
+        (
+            "properties",
+            JsonVal::obj(vec![
+                ("alpha", JsonVal::obj(vec![("type", JsonVal::String("string".to_string()))])),
+                ("zeta", JsonVal::obj(vec![("type", JsonVal::String("integer".to_string()))])),
+            ]),
+        ),
+        ("type", JsonVal::String("object".to_string())),
+    ]);
+    let ann_a = JsonVal::obj(vec![
+        ("readOnlyHint", JsonVal::Bool(false)),
+        ("destructiveHint", JsonVal::Bool(true)),
+    ]);
+    let ann_b = JsonVal::obj(vec![
+        ("destructiveHint", JsonVal::Bool(true)),
+        ("readOnlyHint", JsonVal::Bool(false)),
+    ]);
+
+    assert_eq!(canonical_json(&schema_a), canonical_json(&schema_b));
+    assert_eq!(
+        canonical_mcp_spec_signature("https://mcp.example.com", "op", "desc", &schema_a, &ann_a),
+        canonical_mcp_spec_signature("https://mcp.example.com", "op", "desc", &schema_b, &ann_b)
+    );
+    assert_eq!(
+        compute_mcp_spec_hash("https://mcp.example.com", "op", "desc", &schema_a, &ann_a),
+        compute_mcp_spec_hash("https://mcp.example.com", "op", "desc", &schema_b, &ann_b)
+    );
+
+    let src = r#"
+tool ops from mcp("https://mcp.ops.example.com") {
+    @read fn read_item(id: string) -> string
+    @write fn update_item(id: string, count: int) -> bool
+    @destructive fn delete_item(id: string) -> bool
+}
+"#;
+    let lock = lock_source("ops.rk", src).expect("lock_source should emit spec fields");
+    assert!(lock.contains("\"inputSchema\": {"));
+    assert!(lock.contains("\"annotations\": {"));
+    assert!(lock.contains("\"mcpSha256\": \""));
+    assert!(lock.contains("\"sha256\": \""));
+    assert!(lock.contains("\"readOnlyHint\": true"));
+    assert!(lock.contains("\"destructiveHint\": true"));
+}
+
+#[test]
+fn manifest_emits_untrusted_and_secret_param_flags() {
+    let support = compile_fixture("tests/valid/support_agent.rk")
+        .expect("support_agent.rk should compile");
+    assert!(support.manifest_json.contains(
+        "{ \"name\": \"invoice_id\", \"type\": \"string\", \"untrusted\": false, \"secret\": false }"
+    ));
+    assert!(support.manifest_json.contains(
+        "{ \"name\": \"msg\", \"type\": \"Untrusted<string>\", \"untrusted\": true, \"secret\": false }"
+    ));
+
+    let branched = compile_fixture("tests/valid/branched_gate_and_secret.rk")
+        .expect("branched_gate_and_secret.rk should compile");
+    assert!(branched.manifest_json.contains(
+        "{ \"name\": \"api_token\", \"type\": \"Secret<string>\", \"untrusted\": false, \"secret\": true }"
+    ));
+}
+
+#[test]
+fn require_human_codegen_is_side_effect_free_and_scope_aware() {
+    let src = r#"
+tool vault from mcp("https://mcp.vault.example.com") {
+    @destructive fn wipe(
+        safe_var: string,
+        lit_str: string,
+        lit_int: int,
+        lit_float: float,
+        lit_bool: bool,
+        call_arg: string,
+        field_arg: string,
+        interp_arg: string,
+        post_gate_var: string
+    ) -> bool
+}
+
+schema Info {
+    id: string
+}
+
+agent GateAgent(model: "fast") {
+    uses [vault.wipe]
+    budget max_cost: 0.10, max_steps: 5
+
+    fn compute_id() -> string {
+        return "computed"
+    }
+
+    fn execute(info: Info) -> bool {
+        let pre_var = "pre_ok"
+        require_human("Confirm wipe?")
+        let post_var = compute_id()
+        return vault.wipe(
+            pre_var,
+            "fixed",
+            42,
+            1.5,
+            true,
+            compute_id(),
+            info.id,
+            "tag-{pre_var}",
+            post_var
+        )
+    }
+}
+"#;
+    let out = compile_source("gate_scope.rk", src).expect("gate_scope.rk should compile");
+    assert!(out.typescript.contains(
+        "await this.runtime.pauseForApproval(\"Confirm wipe?\", { __pendingTools: [{ tool: \"vault.wipe\", riskTier: \"destructive\", args: { safe_var: pre_var, lit_str: \"fixed\", lit_int: 42, lit_float: 1.5, lit_bool: true, call_arg: \"[computed after gate]\", field_arg: \"[computed after gate]\", interp_arg: \"[computed after gate]\", post_gate_var: \"[computed after gate]\" } }] });"
+    ));
+
+    let branched = compile_fixture("tests/valid/branched_gate_and_secret.rk")
+        .expect("branched_gate_and_secret.rk should compile");
+    assert!(branched.typescript.contains(
+        "__pendingTools: [{ tool: \"billing.cancel_subscription\", riskTier: \"destructive\", args: { sub_id } }]"
+    ));
 }

@@ -314,6 +314,24 @@ export interface HttpProviderOptions {
   pricing?: ModelPricing;
 }
 
+function nonEmptyEnv(name: string): string | undefined {
+  const raw = process.env[name];
+  if (typeof raw !== "string") {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+export function normalizeOllamaBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "http://127.0.0.1:11434";
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  return withScheme.replace(/\/+$/, "");
+}
+
 export class OllamaProvider implements LlmProvider {
   readonly name = "ollama";
   readonly model: string;
@@ -324,7 +342,12 @@ export class OllamaProvider implements LlmProvider {
 
   constructor(options: HttpProviderOptions = {}) {
     this.model = options.model ?? "llama3.2";
-    this.baseUrl = (options.baseUrl ?? process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434").replace(/\/+$/, "");
+    const rawBase =
+      options.baseUrl ??
+      nonEmptyEnv("OLLAMA_HOST") ??
+      nonEmptyEnv("OLLAMA_BASE_URL") ??
+      "http://127.0.0.1:11434";
+    this.baseUrl = normalizeOllamaBaseUrl(rawBase);
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.httpRetries = options.httpRetries ?? 2;
     this.pricing = options.pricing ?? ZERO_LOCAL_PRICING;
@@ -483,9 +506,12 @@ export class GeminiProvider implements LlmProvider {
 
   async complete(request: LlmRequest): Promise<LlmResponse> {
     const model = request.model || this.model;
-    const url = this.apiKey
-      ? `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(this.apiKey)}`
-      : `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${this.baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (this.apiKey) {
+      headers["x-goog-api-key"] = this.apiKey;
+    }
 
     const generationConfig: Record<string, unknown> = {
       responseMimeType: "application/json",
@@ -506,7 +532,7 @@ export class GeminiProvider implements LlmProvider {
       url,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       },
       {
@@ -522,15 +548,22 @@ export class GeminiProvider implements LlmProvider {
     const parts = firstCand?.content?.parts ?? [];
     const content = typeof parts[0]?.text === "string" ? parts[0].text : "";
     const meta = json.usageMetadata as
-      | { promptTokenCount?: unknown; candidatesTokenCount?: unknown }
+      | {
+          promptTokenCount?: unknown;
+          candidatesTokenCount?: unknown;
+          thoughtsTokenCount?: unknown;
+        }
       | undefined;
     const promptTokens =
       typeof meta?.promptTokenCount === "number"
         ? meta.promptTokenCount
         : estimateConservativeInputTokens(request.prompt);
+    const hasCandidates = typeof meta?.candidatesTokenCount === "number";
+    const hasThoughts = typeof meta?.thoughtsTokenCount === "number";
     const completionTokens =
-      typeof meta?.candidatesTokenCount === "number"
-        ? meta.candidatesTokenCount
+      hasCandidates || hasThoughts
+        ? (hasCandidates ? (meta.candidatesTokenCount as number) : 0) +
+          (hasThoughts ? (meta.thoughtsTokenCount as number) : 0)
         : estimateConservativeInputTokens(content);
 
     return {
@@ -637,12 +670,90 @@ export function autoForTier(
   return new OpenAiProvider({ ...options, model });
 }
 
+export function autoProvider(options: HttpProviderOptions = {}): LlmProvider {
+  const rawModel = options.model?.trim() ?? "";
+  const lower = rawModel.toLowerCase();
+  const isGenericAlias =
+    rawModel.length === 0 || lower === "fast" || lower === "balanced" || lower === "default";
+
+  if (isGenericAlias) {
+    const alias = lower || "default";
+    if (nonEmptyEnv("GEMINI_API_KEY")) {
+      return new GeminiProvider({
+        ...options,
+        model: alias === "balanced" ? "gemini-2.5-pro" : "gemini-2.5-flash",
+      });
+    }
+    if (nonEmptyEnv("OPENAI_API_KEY")) {
+      return new OpenAiProvider({
+        ...options,
+        model: alias === "balanced" ? "gpt-4o" : "gpt-4o-mini",
+      });
+    }
+    if (nonEmptyEnv("ANTHROPIC_API_KEY")) {
+      return new AnthropicProvider({
+        ...options,
+        model: alias === "balanced" ? "claude-sonnet-4-5" : "claude-3-5-haiku",
+      });
+    }
+    if (options.baseUrl || nonEmptyEnv("OLLAMA_HOST") || nonEmptyEnv("OLLAMA_BASE_URL")) {
+      return new OllamaProvider({
+        ...options,
+        model: "llama3.2",
+      });
+    }
+    throw new RiksuError(
+      "NO_PROVIDER_CONFIGURED",
+      "No LLM provider configured. Set GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, or OLLAMA_HOST/OLLAMA_BASE_URL.",
+    );
+  }
+
+  if (lower.startsWith("gemini-") || lower === "gemini") {
+    if (!options.apiKey && !nonEmptyEnv("GEMINI_API_KEY")) {
+      throw new RiksuError(
+        "MISSING_PROVIDER_KEY",
+        `Model "${rawModel}" requires GEMINI_API_KEY to be set.`,
+      );
+    }
+    return new GeminiProvider({ ...options, model: rawModel });
+  }
+
+  if (lower.startsWith("gpt-") || /^o[134]/.test(lower)) {
+    if (!options.apiKey && !nonEmptyEnv("OPENAI_API_KEY")) {
+      throw new RiksuError(
+        "MISSING_PROVIDER_KEY",
+        `Model "${rawModel}" requires OPENAI_API_KEY to be set.`,
+      );
+    }
+    return new OpenAiProvider({ ...options, model: rawModel });
+  }
+
+  if (lower.startsWith("claude-") || lower === "claude") {
+    if (!options.apiKey && !nonEmptyEnv("ANTHROPIC_API_KEY")) {
+      throw new RiksuError(
+        "MISSING_PROVIDER_KEY",
+        `Model "${rawModel}" requires ANTHROPIC_API_KEY to be set.`,
+      );
+    }
+    return new AnthropicProvider({ ...options, model: rawModel });
+  }
+
+  if (!options.baseUrl && !nonEmptyEnv("OLLAMA_HOST") && !nonEmptyEnv("OLLAMA_BASE_URL")) {
+    throw new RiksuError(
+      "MISSING_PROVIDER_KEY",
+      `Model "${rawModel}" requires OLLAMA_HOST or OLLAMA_BASE_URL to be set.`,
+    );
+  }
+  return new OllamaProvider({ ...options, model: rawModel });
+}
+
 export const providers = {
   ollama: (options?: HttpProviderOptions) => new OllamaProvider(options),
   openai: (options?: HttpProviderOptions) => new OpenAiProvider(options),
   gemini: (options?: HttpProviderOptions) => new GeminiProvider(options),
   anthropic: (options?: HttpProviderOptions) => new AnthropicProvider(options),
   mock: (options?: MockLlmProviderOptions) => new MockLlmProvider(options),
+  auto: autoProvider,
   autoForTier,
   cascade: (tiers: CascadeTier[], options?: CascadeOptions) => new CascadeLlmProvider(tiers, options),
 };

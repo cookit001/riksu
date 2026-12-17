@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import {
   ApprovalManager,
+  redactSecretsDeep,
   type ApprovalCheckpoint,
   type ApprovalDecision,
   type ApprovalOutcome,
@@ -41,6 +42,9 @@ export interface RiksuRuntimeOptions {
   resumeCheckpointId?: string;
   logger?: (...args: unknown[]) => void;
   lockfile?: McpLockfile;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  mockMode?: boolean;
   traceRecorder?: TraceRecorder;
   mcpBeforeCall?: McpBeforeCallHook;
 }
@@ -58,6 +62,9 @@ export class RiksuRuntime {
   private readonly resumeCheckpointId?: string;
   private readonly logger: (...args: unknown[]) => void;
   private readonly lockfile?: McpLockfile;
+  private readonly timeoutMs?: number;
+  private readonly headers?: Record<string, string>;
+  private readonly mockMode?: boolean;
   private readonly traceRecorder?: TraceRecorder;
   private readonly mcpBeforeCall?: McpBeforeCallHook;
   private readonly mcpClients = new Map<string, McpClient>();
@@ -75,6 +82,9 @@ export class RiksuRuntime {
     this.resumeCheckpointId = options.resumeCheckpointId;
     this.logger = options.logger ?? ((...args: unknown[]) => console.log(...args));
     this.lockfile = options.lockfile;
+    this.timeoutMs = options.timeoutMs;
+    this.headers = options.headers ? { ...options.headers } : undefined;
+    this.mockMode = options.mockMode;
     this.traceRecorder = options.traceRecorder;
     this.mcpBeforeCall = options.mcpBeforeCall;
     if (isCascadeLlmProvider(baseLlm)) {
@@ -181,8 +191,9 @@ export class RiksuRuntime {
     state: Record<string, unknown> = {},
     options: PauseForApprovalOptions = {},
   ): Promise<ApprovalOutcome> {
+    const redactedState = redactSecretsDeep(state) as Record<string, unknown>;
     const serializedState: Record<string, unknown> = {
-      ...state,
+      ...redactedState,
       __budget: this.budget.toJSON(),
     };
 
@@ -205,9 +216,16 @@ export class RiksuRuntime {
     serverUrl: string,
     options?: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard },
   ): McpClient {
+    const mergedHeaders =
+      this.headers || options?.headers
+        ? { ...(this.headers ?? {}), ...(options?.headers ?? {}) }
+        : undefined;
     const mergedOptions: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard } = {
       ...options,
       lockfile: options?.lockfile ?? this.lockfile,
+      timeoutMs: options?.timeoutMs ?? this.timeoutMs,
+      headers: mergedHeaders,
+      mockMode: options?.mockMode ?? this.mockMode,
       beforeCall: options?.beforeCall ?? this.mcpBeforeCall,
       onCallComplete:
         options?.onCallComplete ??

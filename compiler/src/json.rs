@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::codegen::typescript::json_quote;
 use crate::diagnostics::{Diagnostic, Span};
+use crate::sha256::sha256_hex;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonVal {
@@ -60,6 +61,34 @@ pub fn canonical_json(val: &JsonVal) -> String {
             out
         }
     }
+}
+
+pub fn canonical_mcp_spec_signature(
+    server_url: &str,
+    name: &str,
+    description: &str,
+    input_schema: &JsonVal,
+    annotations: &JsonVal,
+) -> String {
+    format!(
+        "mcp-v1|url={}|name={}|desc={}|inputSchema={}|annotations={}",
+        server_url,
+        name,
+        description,
+        canonical_json(input_schema),
+        canonical_json(annotations)
+    )
+}
+
+pub fn compute_mcp_spec_hash(
+    server_url: &str,
+    name: &str,
+    description: &str,
+    input_schema: &JsonVal,
+    annotations: &JsonVal,
+) -> String {
+    let sig = canonical_mcp_spec_signature(server_url, name, description, input_schema, annotations);
+    sha256_hex(sig.as_bytes())
 }
 
 pub fn pretty_json(val: &JsonVal) -> String {

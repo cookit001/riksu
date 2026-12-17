@@ -1,7 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
 import { ApprovalPendingError, ApprovalRejectedError, RiksuError } from "./errors.js";
+import { canonicalJson } from "./mcp.js";
+import { isSecret } from "./security.js";
 
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
@@ -41,6 +44,39 @@ export interface CheckpointStore {
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/**
+ * Recursively replaces any `Secret<T>` wrappers with `"[REDACTED]"` so approval
+ * prompts, checkpoint stores, and webhook payloads never serialize raw secret values.
+ */
+export function redactSecretsDeep(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (isSecret(value)) {
+    return "[REDACTED]";
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => redactSecretsDeep(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (typeof value === "object" && value !== null) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      out[key] = redactSecretsDeep(src[key], seen);
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
 }
 
 function isErrnoCode(err: unknown, code: string): boolean {
@@ -223,7 +259,7 @@ export class ApprovalManager {
       prompt,
       status: "pending",
       createdAt: new Date().toISOString(),
-      state: cloneJson(state),
+      state: cloneJson(redactSecretsDeep(state) as Record<string, unknown>),
     };
 
     await this.store.save(checkpoint);
@@ -287,3 +323,267 @@ export class ApprovalManager {
     return updated;
   }
 }
+
+export interface PendingToolSummary {
+  tool: string;
+  riskTier?: string;
+  args?: Record<string, unknown>;
+}
+
+export interface TerminalApprovalOptions {
+  input?: NodeJS.ReadableStream & { isTTY?: boolean };
+  output?: NodeJS.WritableStream;
+  resolvedBy?: string;
+}
+
+export interface WebhookApprovalOptions {
+  secret?: string;
+  timeoutMs?: number;
+  allowInsecureHttp?: boolean;
+  headers?: Record<string, string>;
+  resolvedBy?: string;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "localhost" || lower === "127.0.0.1" || lower === "::1" || lower === "[::1]";
+}
+
+function formatBudgetLine(state: Record<string, unknown>): string {
+  const budget = state.__budget;
+  if (typeof budget === "object" && budget !== null) {
+    const b = budget as Record<string, unknown>;
+    const spent = typeof b.spentCost === "number" ? b.spentCost : 0;
+    const maxCost = typeof b.maxCost === "number" ? b.maxCost : 0;
+    const steps = typeof b.usedSteps === "number" ? b.usedSteps : 0;
+    const maxSteps = typeof b.maxSteps === "number" ? b.maxSteps : 0;
+    return `$${spent.toFixed(4)} / $${maxCost.toFixed(4)} | steps ${steps} / ${maxSteps}`;
+  }
+  return "unavailable";
+}
+
+function extractPendingTools(state: Record<string, unknown>): PendingToolSummary[] {
+  const raw = state.__pendingTools;
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const tools: PendingToolSummary[] = [];
+  for (const item of raw) {
+    if (typeof item === "object" && item !== null) {
+      const entry = item as Record<string, unknown>;
+      tools.push({
+        tool: typeof entry.tool === "string" ? entry.tool : "unknown",
+        riskTier: typeof entry.riskTier === "string" ? entry.riskTier : "destructive",
+        args:
+          typeof entry.args === "object" && entry.args !== null && !Array.isArray(entry.args)
+            ? (redactSecretsDeep(entry.args) as Record<string, unknown>)
+            : {},
+      });
+    }
+  }
+  return tools;
+}
+
+function terminalApproval(options: TerminalApprovalOptions = {}): ApprovalResolver {
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stderr;
+  const resolvedBy = options.resolvedBy ?? "terminal";
+
+  return async (checkpoint: ApprovalCheckpoint): Promise<ApprovalDecision> => {
+    const isUsingProcessStdin = options.input === undefined || options.input === process.stdin;
+    if ((isUsingProcessStdin && !process.stdin.isTTY) || input.isTTY === false) {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: "Non-interactive input stream (not a TTY); failing closed",
+      };
+    }
+
+    const safeState = redactSecretsDeep(checkpoint.state) as Record<string, unknown>;
+    const pendingTools = extractPendingTools(safeState);
+    const lines = [
+      "",
+      "=== Riksu Human Approval Required ===",
+      `Checkpoint: ${checkpoint.id}`,
+      `Agent:      ${checkpoint.agentName}`,
+      `Prompt:     ${checkpoint.prompt}`,
+      `Budget:     ${formatBudgetLine(safeState)}`,
+    ];
+
+    if (pendingTools.length > 0) {
+      lines.push("Tools:");
+      for (const tool of pendingTools) {
+        const tier = tool.riskTier ?? "destructive";
+        const argsJson = canonicalJson(tool.args ?? {});
+        lines.push(`  - ${tool.tool} [${tier}] args=${argsJson}`);
+      }
+    }
+
+    const streamState = input as NodeJS.ReadableStream & {
+      readableEnded?: boolean;
+      destroyed?: boolean;
+    };
+    if (streamState.readableEnded || streamState.destroyed) {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: "Input stream already closed/ended (EOF); failing closed",
+      };
+    }
+
+    output.write(`${lines.join("\n")}\n`);
+
+    const rl = createInterface({
+      input,
+      output,
+      terminal: Boolean(input.isTTY),
+    });
+
+    const ac = new AbortController();
+    const onCloseOrEnd = (): void => {
+      ac.abort();
+    };
+    input.once("end", onCloseOrEnd);
+    input.once("close", onCloseOrEnd);
+    rl.once("close", onCloseOrEnd);
+
+    try {
+      const answer = await rl.question("Approve? [y/N]: ", { signal: ac.signal });
+      const normalized = answer.trim().toLowerCase();
+      const approved = normalized === "y" || normalized === "yes";
+      return {
+        approved,
+        resolvedBy,
+        reason: approved ? "Approved via terminal" : "Rejected via terminal",
+      };
+    } catch {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: "EOF or closed input stream; failing closed",
+      };
+    } finally {
+      input.removeListener("end", onCloseOrEnd);
+      input.removeListener("close", onCloseOrEnd);
+      rl.removeListener("close", onCloseOrEnd);
+      rl.close();
+    }
+  };
+}
+
+function webhookApproval(url: string, options: WebhookApprovalOptions = {}): ApprovalResolver {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch (err) {
+    throw new RiksuError("INVALID_WEBHOOK_URL", `Invalid approval webhook URL "${url}"`, err);
+  }
+
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new RiksuError(
+      "INVALID_WEBHOOK_URL",
+      `Approval webhook URL "${url}" must use http: or https:`,
+    );
+  }
+
+  if (parsedUrl.protocol === "http:" && !isLoopbackHost(parsedUrl.hostname) && !options.allowInsecureHttp) {
+    throw new RiksuError(
+      "INSECURE_WEBHOOK_URL",
+      `Plaintext http:// webhook URL "${url}" is forbidden for non-loopback host "${parsedUrl.hostname}"; use https:// or pass allowInsecureHttp: true`,
+    );
+  }
+
+  const timeoutMs = options.timeoutMs ?? 30_000;
+  const resolvedBy = options.resolvedBy ?? "webhook";
+
+  return async (checkpoint: ApprovalCheckpoint): Promise<ApprovalDecision> => {
+    const safeState = redactSecretsDeep(checkpoint.state);
+    const body = JSON.stringify({
+      checkpointId: checkpoint.id,
+      agentName: checkpoint.agentName,
+      prompt: checkpoint.prompt,
+      createdAt: checkpoint.createdAt,
+      state: safeState,
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "x-riksu-timestamp": timestamp,
+      ...(options.headers ?? {}),
+    };
+    if (options.secret) {
+      const signature = createHmac("sha256", options.secret)
+        .update(`${timestamp}.${body}`, "utf8")
+        .digest("hex");
+      headers["x-riksu-signature"] = `sha256=${signature}`;
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(parsedUrl.toString(), {
+        method: "POST",
+        headers,
+        body,
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        approved: false,
+        resolvedBy,
+        reason: `Webhook request failed: ${msg}`,
+      };
+    }
+
+    if (!response.ok) {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: `Webhook returned HTTP ${response.status}`,
+      };
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: "Webhook returned invalid JSON body",
+      };
+    }
+
+    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+      return {
+        approved: false,
+        resolvedBy,
+        reason: "Webhook response must be a JSON object",
+      };
+    }
+
+    const record = payload as Record<string, unknown>;
+    const approved =
+      record.approved === true &&
+      typeof record.checkpointId === "string" &&
+      record.checkpointId.length > 0 &&
+      record.checkpointId === checkpoint.id;
+
+    return {
+      approved,
+      resolvedBy: typeof record.resolvedBy === "string" ? record.resolvedBy : resolvedBy,
+      reason:
+        typeof record.reason === "string"
+          ? record.reason
+          : approved
+            ? "Approved via webhook"
+            : "Webhook rejected or returned mismatched checkpointId",
+    };
+  };
+}
+
+export const approvals = {
+  terminal: terminalApproval,
+  webhook: webhookApproval,
+};

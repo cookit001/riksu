@@ -7,6 +7,31 @@ import { synthesizeFromSchema } from "./llm.js";
 
 export type RiskTier = "read" | "write" | "destructive";
 
+export const DEFAULT_MCP_TIMEOUT_MS = 15_000;
+
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+  title?: string;
+  [key: string]: unknown;
+}
+
+export interface RawMcpToolDescriptor {
+  name: string;
+  description?: unknown;
+  inputSchema?: unknown;
+  annotations?: unknown;
+}
+
+export interface NormalizedMcpToolSpec {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown>;
+}
+
 export interface McpToolDefinition {
   name: string;
   riskTier: RiskTier;
@@ -22,7 +47,10 @@ export interface McpLockedFunction {
   params: string;
   returnType: string;
   description: string;
+  inputSchema?: Record<string, unknown>;
+  annotations?: Record<string, unknown>;
   sha256: string;
+  mcpSha256?: string;
 }
 
 export interface McpLockedTool {
@@ -37,8 +65,114 @@ export interface McpLockfile {
   tools: Record<string, McpLockedTool>;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stripUndefinedDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : stripUndefinedDeep(item)));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const prop = value[key];
+      if (prop !== undefined) {
+        out[key] = stripUndefinedDeep(prop);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 /**
- * Builds the canonical signature string matching `riksu lock` in the Rust compiler.
+ * Serializes any JSON-compatible value with recursive lexicographical key sorting,
+ * skipping `undefined` object properties so Rust (`BTreeMap`) and TypeScript produce
+ * byte-for-byte identical canonical JSON.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "null";
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return "null";
+    }
+    if (Object.is(value, -0)) {
+      return "0";
+    }
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const parts: string[] = [];
+    for (const key of keys) {
+      const prop = obj[key];
+      if (prop === undefined) {
+        continue;
+      }
+      parts.push(`${JSON.stringify(key)}:${canonicalJson(prop)}`);
+    }
+    return `{${parts.join(",")}}`;
+  }
+  return "null";
+}
+
+/**
+ * Single shared MCP tool descriptor normalizer used by both `syncMcpLockfile` and
+ * `McpClient.call()` so `mcpSha256` hashing is guaranteed identical.
+ */
+export function normalizeMcpToolSpec(raw: RawMcpToolDescriptor): NormalizedMcpToolSpec {
+  const name = String(raw.name);
+  const description = typeof raw.description === "string" ? raw.description : "";
+  const inputSchema = isPlainObject(raw.inputSchema)
+    ? (stripUndefinedDeep(raw.inputSchema) as Record<string, unknown>)
+    : { type: "object", properties: {} };
+  const annotations = isPlainObject(raw.annotations)
+    ? (stripUndefinedDeep(raw.annotations) as Record<string, unknown>)
+    : {};
+
+  return {
+    name,
+    description,
+    inputSchema,
+    annotations,
+  };
+}
+
+/**
+ * Builds the canonical MCP spec signature matching `canonical_mcp_spec_signature` in Rust.
+ */
+export function canonicalMcpSpecSignature(
+  serverUrl: string,
+  spec: RawMcpToolDescriptor,
+): string {
+  const norm = normalizeMcpToolSpec(spec);
+  return `mcp-v1|url=${serverUrl}|name=${norm.name}|desc=${norm.description}|inputSchema=${canonicalJson(norm.inputSchema)}|annotations=${canonicalJson(norm.annotations)}`;
+}
+
+/**
+ * Computes the deterministic SHA-256 hex digest for a live MCP tool descriptor.
+ */
+export function computeMcpSpecHash(serverUrl: string, spec: RawMcpToolDescriptor): string {
+  return createHash("sha256")
+    .update(canonicalMcpSpecSignature(serverUrl, spec), "utf8")
+    .digest("hex");
+}
+
+/**
+ * Builds the legacy static canonical signature string matching `riksu lock` in the Rust compiler.
  */
 export function canonicalMcpFunctionSignature(
   serverUrl: string,
@@ -52,7 +186,7 @@ export function canonicalMcpFunctionSignature(
 }
 
 /**
- * Computes the deterministic SHA-256 hex digest for an MCP tool function signature.
+ * Computes the deterministic SHA-256 hex digest for a static Riksu MCP function signature.
  */
 export function computeMcpFunctionHash(
   serverUrl: string,
@@ -87,6 +221,243 @@ export function parseMcpLockfile(raw: string): McpLockfile {
 export async function loadMcpLockfile(filePath: string): Promise<McpLockfile> {
   const raw = await readFile(filePath, "utf8");
   return parseMcpLockfile(raw);
+}
+
+export interface McpTransportOptions {
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  sessionId?: string;
+}
+
+interface JsonRpcRequestPayload {
+  jsonrpc: "2.0";
+  id: number | string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcEnvelope {
+  jsonrpc?: string;
+  id?: number | string | null;
+  result?: unknown;
+  error?: { code?: unknown; message?: unknown; data?: unknown };
+}
+
+function parseSseJsonRpcResponse(rawSse: string, expectedId: number | string): JsonRpcEnvelope {
+  const lines = rawSse.split(/\r?\n/);
+  const payloads: JsonRpcEnvelope[] = [];
+  let dataBuffer: string[] = [];
+
+  const flushFrame = (): void => {
+    if (dataBuffer.length === 0) {
+      return;
+    }
+    const rawData = dataBuffer.join("\n").trim();
+    dataBuffer = [];
+    if (!rawData || rawData === "[DONE]") {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(rawData) as unknown;
+      if (isPlainObject(parsed)) {
+        payloads.push(parsed as JsonRpcEnvelope);
+      }
+    } catch {
+      // Ignore non-JSON SSE control/keepalive payloads
+    }
+  };
+
+  for (const line of lines) {
+    if (line === "") {
+      flushFrame();
+      continue;
+    }
+    if (line.startsWith(":")) {
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      dataBuffer.push(line.slice(5).trimStart());
+    }
+  }
+  flushFrame();
+
+  const matching = payloads.find(
+    (entry) => entry.id === expectedId && ("result" in entry || "error" in entry),
+  );
+  if (matching) {
+    return matching;
+  }
+  const fallback = [...payloads]
+    .reverse()
+    .find((entry) => "result" in entry || "error" in entry);
+  if (fallback) {
+    return fallback;
+  }
+  throw new Error("SSE response did not contain a valid JSON-RPC 2.0 response payload");
+}
+
+/**
+ * Sends a single MCP Streamable HTTP JSON-RPC 2.0 POST request.
+ *
+ * Supports both stateless HTTP MCP endpoints (returning `application/json` or
+ * `text/event-stream` without session headers) and sessioned HTTP MCP servers
+ * (capturing and reusing any returned `Mcp-Session-Id` header across calls).
+ */
+export async function postMcpJsonRpc<T = unknown>(
+  serverUrl: string,
+  request: JsonRpcRequestPayload,
+  options: McpTransportOptions = {},
+): Promise<{ result: T; sessionId?: string }> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    ...(options.headers ?? {}),
+  };
+  if (options.sessionId && !headers["mcp-session-id"] && !headers["Mcp-Session-Id"]) {
+    headers["mcp-session-id"] = options.sessionId;
+  }
+
+  const response = await fetch(serverUrl, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(request),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  const nextSessionId = response.headers.get("mcp-session-id") ?? options.sessionId;
+  const bodyText = await response.text();
+  if (!response.ok) {
+    throw new Error(`MCP HTTP ${response.status} from ${serverUrl}: ${bodyText.slice(0, 300)}`);
+  }
+
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  let envelope: JsonRpcEnvelope;
+  if (contentType.includes("text/event-stream")) {
+    envelope = parseSseJsonRpcResponse(bodyText, request.id);
+  } else {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch (err) {
+      throw new Error(
+        `MCP server ${serverUrl} returned non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error(`MCP server ${serverUrl} returned invalid JSON-RPC envelope`);
+    }
+    envelope = parsed as JsonRpcEnvelope;
+  }
+
+  if (envelope.error) {
+    const code = envelope.error.code !== undefined ? String(envelope.error.code) : "unknown";
+    const message =
+      typeof envelope.error.message === "string"
+        ? envelope.error.message
+        : JSON.stringify(envelope.error);
+    throw new Error(`MCP JSON-RPC error (${code}): ${message}`);
+  }
+
+  return {
+    result: envelope.result as T,
+    sessionId: nextSessionId,
+  };
+}
+
+/**
+ * Queries `tools/list` from an HTTP(S) MCP server with `nextCursor` pagination
+ * and optional `Mcp-Session-Id` header reuse.
+ */
+export async function fetchMcpToolsList(
+  serverUrl: string,
+  options: McpTransportOptions = {},
+): Promise<{ tools: RawMcpToolDescriptor[]; sessionId?: string }> {
+  const tools: RawMcpToolDescriptor[] = [];
+  let cursor: string | undefined;
+  let sessionId = options.sessionId;
+  const seenCursors = new Set<string>();
+  let rpcId = 1;
+
+  for (let page = 0; page < 100; page += 1) {
+    const response = await postMcpJsonRpc<{
+      tools?: unknown;
+      nextCursor?: unknown;
+    }>(
+      serverUrl,
+      {
+        jsonrpc: "2.0",
+        id: rpcId++,
+        method: "tools/list",
+        params: cursor ? { cursor } : {},
+      },
+      { ...options, sessionId },
+    );
+
+    sessionId = response.sessionId;
+    const pageTools = Array.isArray(response.result?.tools) ? response.result.tools : [];
+    for (const item of pageTools) {
+      if (isPlainObject(item) && typeof item.name === "string") {
+        tools.push(item as unknown as RawMcpToolDescriptor);
+      }
+    }
+
+    const nextCursor =
+      typeof response.result?.nextCursor === "string" && response.result.nextCursor.length > 0
+        ? response.result.nextCursor
+        : undefined;
+    if (!nextCursor) {
+      break;
+    }
+    if (seenCursors.has(nextCursor)) {
+      throw new Error(`MCP tools/list pagination loop detected at cursor "${nextCursor}"`);
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+
+  return { tools, sessionId };
+}
+
+function unwrapMcpCallResult(result: unknown): unknown {
+  if (!isPlainObject(result)) {
+    return result;
+  }
+  if ("structuredContent" in result && result.structuredContent !== undefined) {
+    return result.structuredContent;
+  }
+  if (Array.isArray(result.content)) {
+    const textParts: string[] = [];
+    for (const block of result.content) {
+      if (isPlainObject(block) && block.type === "text" && typeof block.text === "string") {
+        textParts.push(block.text);
+      }
+    }
+    if (textParts.length > 0) {
+      const joined = textParts.join("\n");
+      try {
+        return JSON.parse(joined) as unknown;
+      } catch {
+        return joined;
+      }
+    }
+  }
+  return result;
+}
+
+function extractMcpErrorText(result: Record<string, unknown>): string {
+  if (Array.isArray(result.content)) {
+    const texts: string[] = [];
+    for (const block of result.content) {
+      if (isPlainObject(block) && block.type === "text" && typeof block.text === "string") {
+        texts.push(block.text);
+      }
+    }
+    if (texts.length > 0) {
+      return texts.join("; ");
+    }
+  }
+  return JSON.stringify(result);
 }
 
 export interface McpCallContext {
@@ -134,6 +505,9 @@ export interface McpClientOptions {
   budget?: BudgetGuard;
   costPerCall?: number;
   lockfile?: McpLockfile;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+  mockMode?: boolean;
   beforeCall?: McpBeforeCallHook;
   onCallComplete?: (event: McpCompletedCallEvent) => void;
 }
@@ -145,8 +519,10 @@ export interface McpCallOptions<TResult = unknown> {
 }
 
 /**
- * Lightweight MCP client stub enforcing runtime tool allow-lists, `riksu.lock` SHA-256
- * verification, optional input/output Zod validation, budget metering, and trace hooks.
+ * Spec-aligned MCP client supporting real HTTP(S) JSON-RPC 2.0 (`tools/list`, `tools/call`,
+ * SSE responses, `nextCursor` pagination, and `Mcp-Session-Id` reuse), lockfile drift
+ * verification (`mcpSha256` live / `sha256` static), local `registerTool` overrides,
+ * deterministic `mockMode` stubs, Zod schema checks, `BudgetGuard` metering, and trace hooks.
  */
 export class McpClient {
   readonly serverUrl: string;
@@ -156,6 +532,11 @@ export class McpClient {
   private readonly budget?: BudgetGuard;
   private readonly costPerCall: number;
   private lockfile?: McpLockfile;
+  private timeoutMs: number;
+  private headers?: Record<string, string>;
+  private mockMode: boolean;
+  private sessionId?: string;
+  private rpcId = 1;
   private beforeCall?: McpBeforeCallHook;
   private onCallComplete?: (event: McpCompletedCallEvent) => void;
   private readonly callLog: McpCallRecord[] = [];
@@ -166,6 +547,9 @@ export class McpClient {
     this.budget = options.budget;
     this.costPerCall = options.costPerCall ?? 0;
     this.lockfile = options.lockfile;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
+    this.headers = options.headers ? { ...options.headers } : undefined;
+    this.mockMode = options.mockMode ?? false;
     this.beforeCall = options.beforeCall;
     this.onCallComplete = options.onCallComplete;
 
@@ -249,6 +633,15 @@ export class McpClient {
     if (options.lockfile) {
       this.lockfile = options.lockfile;
     }
+    if (options.timeoutMs !== undefined) {
+      this.timeoutMs = options.timeoutMs;
+    }
+    if (options.headers) {
+      this.headers = { ...(this.headers ?? {}), ...options.headers };
+    }
+    if (options.mockMode !== undefined) {
+      this.mockMode = options.mockMode;
+    }
     if (options.beforeCall) {
       this.beforeCall = options.beforeCall;
     }
@@ -264,10 +657,9 @@ export class McpClient {
     return this.allowList === null || this.allowList.has(toolName);
   }
 
-  /** Verifies the live tool metadata against the attached `riksu.lock`, throwing `MCP_LOCKFILE_MISMATCH` on drift. */
-  private verifyLockfile(toolName: string, riskTier: RiskTier, def?: McpToolDefinition): void {
+  private lookupLockedFunction(toolName: string, riskTier: RiskTier): McpLockedFunction | undefined {
     if (!this.lockfile) {
-      return;
+      return undefined;
     }
 
     const lockedTool = Object.values(this.lockfile.tools).find(
@@ -288,6 +680,15 @@ export class McpClient {
         `MCP tool "${toolName}" for "${this.serverUrl}" is not present in riksu.lock`,
         { serverUrl: this.serverUrl, toolName, riskTier },
       );
+    }
+    return lockedFn;
+  }
+
+  /** Verifies static local tool metadata against the attached `riksu.lock`, throwing `MCP_LOCKFILE_MISMATCH` on drift. */
+  private verifyStaticLockfile(toolName: string, riskTier: RiskTier, def?: McpToolDefinition): void {
+    const lockedFn = this.lookupLockedFunction(toolName, riskTier);
+    if (!lockedFn) {
+      return;
     }
 
     const expectedLockedHash = computeMcpFunctionHash(
@@ -324,10 +725,61 @@ export class McpClient {
     }
   }
 
+  /** Verifies live remote `tools/list` metadata against `riksu.lock` `mcpSha256` BEFORE calling `tools/call`. */
+  private async verifyLiveLockfile(toolName: string, riskTier: RiskTier): Promise<void> {
+    const lockedFn = this.lookupLockedFunction(toolName, riskTier);
+    if (!lockedFn) {
+      return;
+    }
+    if (!lockedFn.mcpSha256) {
+      throw new McpToolError(
+        "MCP_LOCKFILE_MISMATCH",
+        `Lockfile entry for "${toolName}" is missing mcpSha256; run \`riksu lock --live\` first`,
+        { serverUrl: this.serverUrl, toolName, riskTier },
+      );
+    }
+
+    let listResult: { tools: RawMcpToolDescriptor[]; sessionId?: string };
+    try {
+      listResult = await fetchMcpToolsList(this.serverUrl, {
+        timeoutMs: this.timeoutMs,
+        headers: this.headers,
+        sessionId: this.sessionId,
+      });
+      this.sessionId = listResult.sessionId;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      throw new McpToolError(
+        "MCP_TOOL_EXECUTION_FAILED",
+        `Failed to query tools/list on "${this.serverUrl}" for lockfile verification: ${message}`,
+        { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+      );
+    }
+
+    const liveTool = listResult.tools.find((entry) => entry.name === toolName);
+    if (!liveTool) {
+      throw new McpToolError(
+        "MCP_LOCKFILE_MISMATCH",
+        `MCP tool "${toolName}" is absent from live tools/list on "${this.serverUrl}"`,
+        { serverUrl: this.serverUrl, toolName, riskTier },
+      );
+    }
+
+    const liveHash = computeMcpSpecHash(this.serverUrl, liveTool);
+    if (liveHash !== lockedFn.mcpSha256) {
+      throw new McpToolError(
+        "MCP_LOCKFILE_MISMATCH",
+        `Live MCP tool "${toolName}" drifted from riksu.lock (expected mcpSha256=${lockedFn.mcpSha256}, got ${liveHash})`,
+        { serverUrl: this.serverUrl, toolName, riskTier },
+      );
+    }
+  }
+
   /**
-   * Invokes an allowed MCP tool (or deterministic stub if no handler is registered),
-   * verifying any attached `riksu.lock`, validating Zod schemas, metering `BudgetGuard`,
-   * and supporting replay/dry-run interception.
+   * Invokes an allowed MCP tool (via local `registerTool` override, live HTTP(S) JSON-RPC 2.0
+   * when `mockMode` is false, or deterministic stub when `mockMode` is true), verifying any
+   * attached `riksu.lock`, validating Zod schemas, metering `BudgetGuard`, and supporting
+   * replay/dry-run interception.
    */
   async call<TResult = unknown>(
     toolName: string,
@@ -344,8 +796,6 @@ export class McpClient {
         { serverUrl: this.serverUrl, toolName, riskTier },
       );
     }
-
-    this.verifyLockfile(toolName, riskTier, def);
 
     if (def?.inputSchema) {
       const inputCheck = def.inputSchema.safeParse(args);
@@ -378,13 +828,54 @@ export class McpClient {
       }
     }
 
+    const handler = this.handlers.get(toolName);
+    const isLiveMcp =
+      !handledByHook &&
+      !handler &&
+      !this.mockMode &&
+      /^https?:\/\//i.test(this.serverUrl);
+
+    if (!handledByHook) {
+      if (isLiveMcp) {
+        await this.verifyLiveLockfile(toolName, riskTier);
+      } else {
+        this.verifyStaticLockfile(toolName, riskTier, def);
+      }
+    }
+
     const budgetAfter = this.budget?.recordStep(callCost, `mcp:${toolName}`);
 
     if (!handledByHook) {
-      const handler = this.handlers.get(toolName);
       try {
         if (handler) {
           rawResult = await handler(args, { serverUrl: this.serverUrl, toolName, riskTier });
+        } else if (isLiveMcp) {
+          const rpcResponse = await postMcpJsonRpc<unknown>(
+            this.serverUrl,
+            {
+              jsonrpc: "2.0",
+              id: this.rpcId++,
+              method: "tools/call",
+              params: {
+                name: toolName,
+                arguments: args,
+              },
+            },
+            {
+              timeoutMs: this.timeoutMs,
+              headers: this.headers,
+              sessionId: this.sessionId,
+            },
+          );
+          this.sessionId = rpcResponse.sessionId;
+          if (isPlainObject(rpcResponse.result) && rpcResponse.result.isError === true) {
+            throw new McpToolError(
+              "MCP_TOOL_EXECUTION_FAILED",
+              `MCP tool "${toolName}" returned isError=true: ${extractMcpErrorText(rpcResponse.result)}`,
+              { serverUrl: this.serverUrl, toolName, riskTier },
+            );
+          }
+          rawResult = unwrapMcpCallResult(rpcResponse.result);
         } else if (options.outputSchema) {
           rawResult = synthesizeFromSchema(options.outputSchema);
         } else if (def?.outputSchema) {
@@ -458,7 +949,7 @@ export class McpClient {
   }
 }
 
-/** Factory helper to create an `McpClient` stub bound to `serverUrl`. */
+/** Factory helper to create an `McpClient` bound to `serverUrl`. */
 export function createMcpClient(serverUrl: string, options: McpClientOptions = {}): McpClient {
   return new McpClient(serverUrl, options);
 }

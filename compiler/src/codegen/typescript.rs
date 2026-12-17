@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use crate::checker::{CheckedProgram, SanitizeValidatorKind};
 use crate::diagnostics::Span;
 use crate::parser::ast::{
-    AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, Stmt, TemplatePart, TypeExpr, UnaryOp,
+    AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, RiskTier, Stmt, TemplatePart, TypeExpr,
+    UnaryOp,
 };
 
 pub fn emit_typescript(checked: &CheckedProgram) -> String {
@@ -203,13 +204,212 @@ fn emit_method(out: &mut String, checked: &CheckedProgram, method: &FnDecl) {
         params.join(", "),
         ret
     ));
-    emit_block_stmts(out, checked, &method.body, 2);
+    let mut initial_scope = BTreeSet::new();
+    for p in &method.params {
+        initial_scope.insert(p.name.clone());
+    }
+    emit_block_stmts(out, checked, &method.body, 2, &initial_scope, &[]);
     out.push_str("  }\n");
 }
 
-fn emit_block_stmts(out: &mut String, checked: &CheckedProgram, block: &Block, indent: usize) {
+struct PendingDestructiveCall<'a> {
+    tool_ref: String,
+    param_names: Vec<String>,
+    args: &'a [Expr],
+}
+
+enum ScanControl {
+    Continue,
+    Stop,
+}
+
+fn collect_destructive_calls_in_expr<'a>(
+    checked: &CheckedProgram,
+    expr: &'a Expr,
+    out: &mut Vec<PendingDestructiveCall<'a>>,
+) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            for arg in args {
+                collect_destructive_calls_in_expr(checked, arg, out);
+            }
+            if let Expr::FieldAccess {
+                object,
+                field: fn_name,
+                ..
+            } = callee.as_ref()
+            {
+                if let Expr::Ident(tool_name, _) = object.as_ref() {
+                    if let Some(tool_info) = checked.tools.get(tool_name) {
+                        if let Some(tool_fn) = tool_info.functions.get(fn_name) {
+                            if tool_fn.tier == RiskTier::Destructive {
+                                out.push(PendingDestructiveCall {
+                                    tool_ref: format!("{}.{}", tool_name, fn_name),
+                                    param_names: tool_fn
+                                        .params
+                                        .iter()
+                                        .map(|p| p.name.clone())
+                                        .collect(),
+                                    args,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            collect_destructive_calls_in_expr(checked, callee, out);
+        }
+        Expr::FieldAccess { object, .. } | Expr::Unary { expr: object, .. } => {
+            collect_destructive_calls_in_expr(checked, object, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_destructive_calls_in_expr(checked, left, out);
+            collect_destructive_calls_in_expr(checked, right, out);
+        }
+        Expr::StringTemplate { parts, .. } | Expr::Prompt { parts, .. } => {
+            for part in parts {
+                if let TemplatePart::Expr(inner) = part {
+                    collect_destructive_calls_in_expr(checked, inner, out);
+                }
+            }
+        }
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Ident(_, _) => {}
+    }
+}
+
+fn collect_destructive_calls_in_stmts<'a>(
+    checked: &CheckedProgram,
+    stmts: &'a [Stmt],
+    out: &mut Vec<PendingDestructiveCall<'a>>,
+) -> ScanControl {
+    for stmt in stmts {
+        match stmt {
+            Stmt::RequireHuman { .. } => return ScanControl::Stop,
+            Stmt::Return { value, .. } => {
+                if let Some(expr) = value {
+                    collect_destructive_calls_in_expr(checked, expr, out);
+                }
+                return ScanControl::Stop;
+            }
+            Stmt::Let { value, .. } => {
+                collect_destructive_calls_in_expr(checked, value, out);
+            }
+            Stmt::ExprStmt { expr, .. } => {
+                collect_destructive_calls_in_expr(checked, expr, out);
+            }
+            Stmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_destructive_calls_in_expr(checked, condition, out);
+                let then_ctrl =
+                    collect_destructive_calls_in_stmts(checked, &then_branch.stmts, out);
+                let else_ctrl = match else_branch {
+                    Some(else_blk) => {
+                        collect_destructive_calls_in_stmts(checked, &else_blk.stmts, out)
+                    }
+                    None => ScanControl::Continue,
+                };
+                if matches!(then_ctrl, ScanControl::Stop) && matches!(else_ctrl, ScanControl::Stop)
+                {
+                    return ScanControl::Stop;
+                }
+            }
+        }
+    }
+    ScanControl::Continue
+}
+
+fn collect_pending_destructive_calls<'a>(
+    checked: &CheckedProgram,
+    slices: &[&'a [Stmt]],
+) -> Vec<PendingDestructiveCall<'a>> {
+    let mut out = Vec::new();
+    for slice in slices {
+        if matches!(
+            collect_destructive_calls_in_stmts(checked, slice, &mut out),
+            ScanControl::Stop
+        ) {
+            break;
+        }
+    }
+    out
+}
+
+fn emit_gate_safe_arg(arg_expr: &Expr, scope: &BTreeSet<String>) -> String {
+    match arg_expr {
+        Expr::Int(v, _) => v.to_string(),
+        Expr::Float(v, _) => format_float(*v),
+        Expr::Bool(v, _) => v.to_string(),
+        Expr::StringTemplate { parts, .. } => {
+            let has_expr = parts.iter().any(|p| matches!(p, TemplatePart::Expr(_)));
+            if has_expr {
+                json_quote("[computed after gate]")
+            } else {
+                let mut plain = String::new();
+                for p in parts {
+                    if let TemplatePart::Literal(t, _) = p {
+                        plain.push_str(t);
+                    }
+                }
+                json_quote(&plain)
+            }
+        }
+        Expr::Ident(name, _) if scope.contains(name) => name.clone(),
+        _ => json_quote("[computed after gate]"),
+    }
+}
+
+fn format_pending_tools_meta(
+    pending: &[PendingDestructiveCall<'_>],
+    scope: &BTreeSet<String>,
+) -> String {
+    let items: Vec<String> = pending
+        .iter()
+        .map(|call| {
+            let mut kv_args = Vec::with_capacity(call.args.len());
+            for (idx, arg_expr) in call.args.iter().enumerate() {
+                let param_name = call
+                    .param_names
+                    .get(idx)
+                    .map(|s| s.as_str())
+                    .unwrap_or("arg");
+                let safe_val = emit_gate_safe_arg(arg_expr, scope);
+                if param_name == safe_val {
+                    kv_args.push(param_name.to_string());
+                } else {
+                    kv_args.push(format!("{}: {}", param_name, safe_val));
+                }
+            }
+            let args_obj = if kv_args.is_empty() {
+                "{}".to_string()
+            } else {
+                format!("{{ {} }}", kv_args.join(", "))
+            };
+            format!(
+                "{{ tool: {}, riskTier: \"destructive\", args: {} }}",
+                json_quote(&call.tool_ref),
+                args_obj
+            )
+        })
+        .collect();
+    format!("{{ __pendingTools: [{}] }}", items.join(", "))
+}
+
+fn emit_block_stmts(
+    out: &mut String,
+    checked: &CheckedProgram,
+    block: &Block,
+    indent: usize,
+    outer_scope: &BTreeSet<String>,
+    continuations: &[&[Stmt]],
+) {
     let pad = "  ".repeat(indent);
-    for stmt in &block.stmts {
+    let mut scope = outer_scope.clone();
+    for (idx, stmt) in block.stmts.iter().enumerate() {
         match stmt {
             Stmt::Let {
                 name,
@@ -223,6 +423,7 @@ fn emit_block_stmts(out: &mut String, checked: &CheckedProgram, block: &Block, i
                     .unwrap_or_default();
                 let rhs = emit_expr(checked, value);
                 out.push_str(&format!("{}const {}{} = {};\n", pad, name, type_ann, rhs));
+                scope.insert(name.clone());
             }
             Stmt::If {
                 condition,
@@ -231,19 +432,27 @@ fn emit_block_stmts(out: &mut String, checked: &CheckedProgram, block: &Block, i
                 span: _,
             } => {
                 let cond_str = emit_expr(checked, condition);
+                let mut next_conts = Vec::with_capacity(continuations.len() + 1);
+                next_conts.push(&block.stmts[idx + 1..]);
+                next_conts.extend_from_slice(continuations);
                 out.push_str(&format!("{}if ({}) {{\n", pad, cond_str));
-                emit_block_stmts(out, checked, then_branch, indent + 1);
+                emit_block_stmts(out, checked, then_branch, indent + 1, &scope, &next_conts);
                 if let Some(else_blk) = else_branch {
                     out.push_str(&format!("{}}} else {{\n", pad));
-                    emit_block_stmts(out, checked, else_blk, indent + 1);
+                    emit_block_stmts(out, checked, else_blk, indent + 1, &scope, &next_conts);
                 }
                 out.push_str(&format!("{}}}\n", pad));
             }
             Stmt::RequireHuman { message, span: _ } => {
                 let msg = emit_expr(checked, message);
+                let mut slices = Vec::with_capacity(continuations.len() + 1);
+                slices.push(&block.stmts[idx + 1..]);
+                slices.extend_from_slice(continuations);
+                let pending = collect_pending_destructive_calls(checked, &slices);
+                let meta = format_pending_tools_meta(&pending, &scope);
                 out.push_str(&format!(
-                    "{}await this.runtime.pauseForApproval({});\n",
-                    pad, msg
+                    "{}await this.runtime.pauseForApproval({}, {});\n",
+                    pad, msg, meta
                 ));
             }
             Stmt::Return { value, span: _ } => match value {
