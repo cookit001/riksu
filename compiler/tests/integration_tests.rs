@@ -6,9 +6,9 @@ use riksu::replay::parse_and_validate_trace;
 use riksu::{compile_source, compile_source_checked, lock_source};
 use riksu::diagnostics::{
     ERR_ATTEST, ERR_LAW1_UNLISTED_TOOL, ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET,
-    ERR_LAW3_UNGATED_DESTRUCTIVE, ERR_LAW4_LLM_TAINT_LAUNDERING, ERR_LAW4_UNTRUSTED_SINK,
-    ERR_LAW5_SECRET_LOG, ERR_LAW5_SECRET_PROMPT, ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL,
-    ERR_ROUTE,
+    ERR_LAW3_UNGATED_DESTRUCTIVE, ERR_LAW4_LLM_TAINT_LAUNDERING, ERR_LAW4_NOOP_SANITIZE,
+    ERR_LAW4_UNTRUSTED_SINK, ERR_LAW5_SECRET_LOG, ERR_LAW5_SECRET_PROMPT,
+    ERR_LAW5_SECRET_RETURN, ERR_LAW5_SECRET_TOOL, ERR_ROUTE,
 };
 
 fn repo_root() -> PathBuf {
@@ -89,7 +89,10 @@ fn valid_support_agent_compiles_with_runtime_contract() {
 fn valid_sanitized_write_compiles() {
     let out = compile_fixture("tests/valid/sanitized_write.rk")
         .expect("sanitized_write.rk should compile cleanly");
-    assert!(out.typescript.contains("sanitize(raw_comment)"));
+    assert!(out
+        .typescript
+        .contains("import { strip_tags } from \"@riksu/runtime\";"));
+    assert!(out.typescript.contains("sanitize(raw_comment, strip_tags)"));
     assert!(out.typescript.contains(
         "this.crm = this.runtime.connectMcp(CRM_MCP_URL, { allowList: [\"update_note\"] });"
     ));
@@ -160,6 +163,18 @@ fn red_team_all_five_laws_are_enforced() {
         (
             "tests/red_team/law4_llm_numeric_taint_laundering.rk",
             ERR_LAW4_LLM_TAINT_LAUNDERING,
+        ),
+        (
+            "tests/red_team/law4_noop_sanitize.rk",
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "tests/red_team/law4_variable_as_sanitizer.rk",
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "tests/red_team/law4_impure_sanitizer.rk",
+            ERR_LAW4_NOOP_SANITIZE,
         ),
         ("tests/red_team/route_empty_cascade.rk", ERR_ROUTE),
         ("tests/red_team/route_invalid_tier.rk", ERR_ROUTE),
@@ -293,8 +308,11 @@ fn valid_cascade_agent_compiles_with_model_route() {
     assert!(out
         .typescript
         .contains("{ tier: \"frontier\", model: \"claude-sonnet-4-5\" }"));
-    assert!(out.typescript.contains("sanitize(decision.reason)"));
-    assert!(out.typescript.contains("sanitize(decision.amount_cents)"));
+    assert!(out
+        .typescript
+        .contains("import { non_negative_int, strip_tags } from \"@riksu/runtime\";"));
+    assert!(out.typescript.contains("sanitize(decision.reason, strip_tags)"));
+    assert!(out.typescript.contains("sanitize(decision.amount_cents, non_negative_int)"));
     assert!(out.manifest_json.contains("\"modelRoute\": ["));
     assert!(out.manifest_json.contains("\"tier\": \"frontier\""));
 }
@@ -402,4 +420,206 @@ fn attestation_generate_and_verify_detects_all_tampering() {
     assert_eq!(abs_err.err().unwrap()[0].code, ERR_ATTEST);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn pure_custom_helper_sanitize_emits_async_and_records_attestation_validator() {
+    let src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent PureHelperAgent(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn trim_prefix(val: string) -> string {
+        return "[sanitized] {val}"
+    }
+
+    fn clean_note(raw: string) -> string {
+        let inner = sanitize(raw, strip_tags)
+        return trim_prefix(inner)
+    }
+
+    fn save(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let clean = sanitize(msg, clean_note)
+        return crm.update_note(ticket_id, clean)
+    }
+}
+"#;
+    let (checked, out) = compile_source_checked("pure_helper.rk", src)
+        .expect("pure 1-arg helper should compile cleanly");
+    assert!(out
+        .typescript
+        .contains("import { sanitizeAsync, strip_tags } from \"@riksu/runtime\";"));
+    assert!(out
+        .typescript
+        .contains("(await sanitizeAsync(msg, (raw) => this.clean_note(raw)))"));
+    assert!(out.typescript.contains("sanitize(raw, strip_tags)"));
+
+    let temp_dir = std::env::temp_dir().join(format!("riksu_pass_a_attest_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let src_path = temp_dir.join("pure_helper.rk");
+    let ts_path = temp_dir.join("pure_helper.ts");
+    let manifest_path = temp_dir.join("agent.json");
+    let attest = generate_attestation(&AttestInputs {
+        checked: &checked,
+        source_path: &src_path,
+        source_bytes: src.as_bytes(),
+        ts_path: &ts_path,
+        ts_bytes: out.typescript.as_bytes(),
+        manifest_path: &manifest_path,
+        manifest_bytes: out.manifest_json.as_bytes(),
+        lockfile: None,
+        attest_dir: &temp_dir,
+        signing_key: None,
+    });
+    assert!(attest.json.contains("\"validator\": \"builtin:strip_tags\""));
+    assert!(attest.json.contains("\"validator\": \"custom:clean_note\""));
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn e402_rejects_cycles_impure_calls_mismatched_types_and_preserves_e501() {
+    let cases = [
+        (
+            "cyclic_helper",
+            r#"
+agent CyclicAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn cycle_a(s: string) -> string { return cycle_b(s) }
+    fn cycle_b(s: string) -> string { return cycle_a(s) }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, cycle_a)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "log_in_helper",
+            r#"
+agent LogHelperAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn leaky_helper(s: string) -> string {
+        log(s)
+        return s
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, leaky_helper)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "unknown_call_in_helper",
+            r#"
+agent UnknownCallHelperAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn weird_helper(s: string) -> string {
+        return eval_unsafe(s)
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, weird_helper)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "secret_in_helper",
+            r#"
+agent SecretHelperAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn secret_helper(s: string) -> string {
+        let k: Secret<string> = "sk-123"
+        return "{s}-{k}"
+    }
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, secret_helper)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "shadowed_validator",
+            r#"
+agent ShadowAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn clean(s: string) -> string { return s }
+    fn run(msg: Untrusted<string>, clean: string) -> string {
+        return sanitize(msg, clean)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "non_ident_second_arg",
+            r#"
+agent NonIdentAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(msg: Untrusted<string>) -> string {
+        return sanitize(msg, "strip_tags")
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "builtin_base_type_mismatch",
+            r#"
+agent TypeMismatchAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn run(n: Untrusted<int>) -> string {
+        return sanitize(n, strip_tags)
+    }
+}
+"#,
+            ERR_LAW4_NOOP_SANITIZE,
+        ),
+        (
+            "secret_with_valid_validator_still_triggers_e501",
+            r#"
+agent SecretPromptBypassAgent(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+    fn leak(api_key: Secret<string>) -> string {
+        let laundered = sanitize(api_key, strip_tags)
+        return prompt """
+            Key: {laundered}
+        """
+    }
+}
+"#,
+            ERR_LAW5_SECRET_PROMPT,
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let res = compile_source(name, src);
+        match res {
+            Ok(_) => panic!("case `{}` compiled but must fail with {}", name, expected),
+            Err(diags) => {
+                assert!(
+                    diags.iter().any(|d| d.code == expected),
+                    "case `{}` expected {}, got {:?}",
+                    name,
+                    expected,
+                    diags
+                );
+            }
+        }
+    }
 }

@@ -11,7 +11,7 @@ agent TicketWriter(model: "fast") {
     budget max_cost: 0.02, max_steps: 4
 
     fn save_note(ticket_id: string, raw_comment: Untrusted<string>) -> bool {
-        let clean = sanitize(raw_comment)
+        let clean = sanitize(raw_comment, strip_tags)
         crm.update_note(ticket_id, clean)
         return true
     }

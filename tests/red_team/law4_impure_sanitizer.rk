@@ -1,0 +1,23 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @read fn lookup_policy(key: string) -> string
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent ImpureSanitizer(model: "fast") {
+    uses [crm.lookup_policy, crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn helper_b(s: string) -> string {
+        let policy = crm.lookup_policy(s)
+        return policy
+    }
+
+    fn helper_a(s: string) -> string {
+        return helper_b(s)
+    }
+
+    fn write_with_impure_helper(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let clean = sanitize(msg, helper_a)
+        return crm.update_note(ticket_id, clean)
+    }
+}

@@ -211,6 +211,7 @@ fn proof_to_json(proof: &AgentProof) -> JsonVal {
                 ("method", JsonVal::String(s.method.clone())),
                 ("line", JsonVal::Number(s.line as f64)),
                 ("col", JsonVal::Number(s.col as f64)),
+                ("validator", JsonVal::String(s.validator.clone())),
             ])
         })
         .collect();

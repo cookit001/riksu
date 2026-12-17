@@ -133,11 +133,19 @@ export {
 } from "./runtime.js";
 
 export {
+  alphanumeric_id,
   createSecret,
+  finite_float,
   isSecret,
   markUntrusted,
+  non_empty_text,
+  non_negative_int,
+  positive_int,
   revealSecret,
   sanitize,
+  sanitizeAsync,
+  strip_tags,
+  validators,
   wrapUntrusted,
   type Secret,
   type Untrusted,

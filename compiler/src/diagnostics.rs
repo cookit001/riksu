@@ -16,6 +16,7 @@ pub const ERR_LAW2_MISSING_BUDGET: &str = "E201";
 pub const ERR_LAW2_INVALID_BUDGET: &str = "E202";
 pub const ERR_LAW3_UNGATED_DESTRUCTIVE: &str = "E301";
 pub const ERR_LAW4_UNTRUSTED_SINK: &str = "E401";
+pub const ERR_LAW4_NOOP_SANITIZE: &str = "E402";
 pub const ERR_LAW4_LLM_TAINT_LAUNDERING: &str = "E403";
 pub const ERR_LAW5_SECRET_PROMPT: &str = "E501";
 pub const ERR_LAW5_SECRET_LOG: &str = "E502";

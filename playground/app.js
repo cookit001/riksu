@@ -60,11 +60,11 @@ agent CascadeSupportAgent {
             Customer message: {msg}
         """
 
-        let clean_reason = sanitize(decision.reason)
+        let clean_reason = sanitize(decision.reason, strip_tags)
         stripe.record_note(invoice_id, clean_reason)
 
         if decision.approved {
-            let safe_amount = sanitize(decision.amount_cents)
+            let safe_amount = sanitize(decision.amount_cents, non_negative_int)
             require_human("Approve refund of {safe_amount} cents for {invoice_id}?")
             stripe.refund_charge(invoice_id, safe_amount)
         }

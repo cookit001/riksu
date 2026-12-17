@@ -1,0 +1,13 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent NoopSanitizer(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn bypass_sanitize(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let clean = sanitize(msg)
+        return crm.update_note(ticket_id, clean)
+    }
+}

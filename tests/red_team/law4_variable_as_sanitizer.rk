@@ -1,0 +1,14 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent VarSanitizer(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn bypass_with_var(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let strip_tags = "not-a-function"
+        let clean = sanitize(msg, strip_tags)
+        return crm.update_note(ticket_id, clean)
+    }
+}

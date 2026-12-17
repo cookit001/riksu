@@ -1,3 +1,5 @@
+import { RiksuError } from "./errors.js";
+
 declare const UNTRUSTED_BRAND: unique symbol;
 declare const SECRET_BRAND: unique symbol;
 
@@ -9,8 +11,7 @@ export function markUntrusted<T>(value: T): Untrusted<T> {
   return value as Untrusted<T>;
 }
 
-/** Escapes `<untrusted_data>` delimiters and strips control characters (except whitespace). */
-function defaultStringSanitize(raw: string): string {
+function stripDisallowedControlChars(raw: string): string {
   // Strip ASCII control characters other than \t (0x09), \n (0x0A), and \r (0x0D).
   let cleaned = "";
   for (let i = 0; i < raw.length; i += 1) {
@@ -20,26 +21,171 @@ function defaultStringSanitize(raw: string): string {
       cleaned += raw[i] ?? "";
     }
   }
-  return cleaned
-    .replace(/<\/untrusted_data>/gi, "&lt;/untrusted_data&gt;")
-    .replace(/<untrusted_data>/gi, "&lt;untrusted_data&gt;");
+  return cleaned;
 }
 
 /**
- * Sanitizes an `Untrusted<T>` value (or a tainted LLM-prompt field) and removes the `Untrusted` brand.
- * When no custom `transform` is supplied, string values strip unsafe control chars and tags.
+ * Strips HTML/XML tags to a fixed point so nested payloads like `<scr<script>ipt>`
+ * cannot survive a single pass, removes remaining raw `<`/`>` delimiters,
+ * and removes disallowed ASCII control characters.
  */
-export function sanitize<T>(value: Untrusted<T>, transform?: (raw: T) => T): T;
-export function sanitize<T>(value: T, transform?: (raw: T) => T): T;
-export function sanitize<T>(value: Untrusted<T> | T, transform?: (raw: T) => T): T {
-  const raw = value as T;
-  if (transform) {
-    return transform(raw);
+export function strip_tags(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new RiksuError("SANITIZATION_FAILED", "strip_tags expects a string input");
   }
-  if (typeof raw === "string") {
-    return defaultStringSanitize(raw) as unknown as T;
+  let cleaned = raw;
+  let prev: string;
+  do {
+    prev = cleaned;
+    cleaned = cleaned.replace(/<[^<>]*>/g, "");
+  } while (cleaned !== prev);
+  cleaned = cleaned.replace(/[<>]/g, "");
+  return stripDisallowedControlChars(cleaned);
+}
+
+/** Rejects non-strings, NUL bytes, and empty/whitespace-only strings; returns trimmed text. */
+export function non_empty_text(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new RiksuError("SANITIZATION_FAILED", "non_empty_text expects a string input");
   }
-  return raw;
+  if (raw.includes("\0")) {
+    throw new RiksuError("SANITIZATION_FAILED", "non_empty_text rejects NUL bytes");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new RiksuError("SANITIZATION_FAILED", "non_empty_text requires non-whitespace content");
+  }
+  return trimmed;
+}
+
+const ALPHANUMERIC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Strictly validates trimmed identifier strings against `/^[A-Za-z0-9_-]{1,128}$/`. */
+export function alphanumeric_id(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new RiksuError("SANITIZATION_FAILED", "alphanumeric_id expects a string input");
+  }
+  const trimmed = raw.trim();
+  if (!ALPHANUMERIC_ID_RE.test(trimmed)) {
+    throw new RiksuError(
+      "SANITIZATION_FAILED",
+      "alphanumeric_id must match /^[A-Za-z0-9_-]{1,128}$/",
+    );
+  }
+  return trimmed;
+}
+
+const STRICT_INT_RE = /^-?\d+$/;
+const STRICT_FLOAT_RE = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictSafeInt(raw: number | string, label: string): number {
+  let num: number;
+  if (typeof raw === "number") {
+    num = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!STRICT_INT_RE.test(trimmed)) {
+      throw new RiksuError("SANITIZATION_FAILED", `${label} received invalid integer string`);
+    }
+    num = Number(trimmed);
+  } else {
+    throw new RiksuError("SANITIZATION_FAILED", `${label} expects a number or integer string`);
+  }
+  if (!Number.isSafeInteger(num)) {
+    throw new RiksuError("SANITIZATION_FAILED", `${label} requires a safe integer`);
+  }
+  return Object.is(num, -0) ? 0 : num;
+}
+
+/** Strictly parses and validates a safe integer strictly greater than 0. */
+export function positive_int(raw: number | string): number {
+  const num = parseStrictSafeInt(raw, "positive_int");
+  if (num <= 0) {
+    throw new RiksuError("SANITIZATION_FAILED", "positive_int requires an integer > 0");
+  }
+  return num;
+}
+
+/** Strictly parses and validates a safe integer >= 0 (normalizing `-0` to `0`). */
+export function non_negative_int(raw: number | string): number {
+  const num = parseStrictSafeInt(raw, "non_negative_int");
+  if (num < 0) {
+    throw new RiksuError("SANITIZATION_FAILED", "non_negative_int requires an integer >= 0");
+  }
+  return num;
+}
+
+/** Strictly parses and validates a finite floating-point number (normalizing `-0` to `0`). */
+export function finite_float(raw: number | string): number {
+  let num: number;
+  if (typeof raw === "number") {
+    num = raw;
+  } else if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!STRICT_FLOAT_RE.test(trimmed)) {
+      throw new RiksuError("SANITIZATION_FAILED", "finite_float received invalid numeric string");
+    }
+    num = Number(trimmed);
+  } else {
+    throw new RiksuError("SANITIZATION_FAILED", "finite_float expects a number or numeric string");
+  }
+  if (!Number.isFinite(num)) {
+    throw new RiksuError("SANITIZATION_FAILED", "finite_float requires a finite number");
+  }
+  return Object.is(num, -0) ? 0 : num;
+}
+
+/** Namespace of hardened built-in validators for `sanitize(...)`. */
+export const validators = {
+  strip_tags,
+  non_empty_text,
+  alphanumeric_id,
+  positive_int,
+  non_negative_int,
+  finite_float,
+} as const;
+
+/**
+ * Sanitizes an `Untrusted<T>` value (or a tainted LLM-prompt field) with a mandatory validator/transform.
+ * Throws `SECRET_SANITIZE_FORBIDDEN` for `Secret<T>` and `INVALID_SANITIZER` if `transform` is missing.
+ */
+export function sanitize<T, R = T>(value: Untrusted<T> | T, transform: (raw: T) => R): R {
+  if (isSecret(value)) {
+    throw new RiksuError(
+      "SECRET_SANITIZE_FORBIDDEN",
+      "Law 5 violation: Secret<T> values cannot be passed through sanitize()",
+    );
+  }
+  if (typeof transform !== "function") {
+    throw new RiksuError(
+      "INVALID_SANITIZER",
+      "sanitize() requires a validator function as its 2nd argument",
+    );
+  }
+  return transform(value as T);
+}
+
+/**
+ * Async variant of `sanitize()` used for pure agent helper methods compiled as async TypeScript methods.
+ * Throws `SECRET_SANITIZE_FORBIDDEN` for `Secret<T>` and `INVALID_SANITIZER` if `transform` is missing.
+ */
+export async function sanitizeAsync<T, R = T>(
+  value: Untrusted<T> | T,
+  transform: (raw: T) => Promise<R> | R,
+): Promise<R> {
+  if (isSecret(value)) {
+    throw new RiksuError(
+      "SECRET_SANITIZE_FORBIDDEN",
+      "Law 5 violation: Secret<T> values cannot be passed through sanitizeAsync()",
+    );
+  }
+  if (typeof transform !== "function") {
+    throw new RiksuError(
+      "INVALID_SANITIZER",
+      "sanitizeAsync() requires a validator function as its 2nd argument",
+    );
+  }
+  return await transform(value as T);
 }
 
 /**

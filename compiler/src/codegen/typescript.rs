@@ -1,4 +1,6 @@
-use crate::checker::CheckedProgram;
+use std::collections::BTreeSet;
+
+use crate::checker::{CheckedProgram, SanitizeValidatorKind};
 use crate::diagnostics::Span;
 use crate::parser::ast::{
     AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, Stmt, TemplatePart, TypeExpr, UnaryOp,
@@ -11,6 +13,24 @@ pub fn emit_typescript(checked: &CheckedProgram) -> String {
         "import { BudgetGuard, RiksuRuntime, wrapUntrusted, sanitize, z } from \"@riksu/runtime\";\n",
     );
     out.push_str("import type { McpClient, Untrusted } from \"@riksu/runtime\";\n");
+    let mut extra_sanitizer_imports: BTreeSet<String> = BTreeSet::new();
+    for kind in checked.sanitize_meta.values() {
+        match kind {
+            SanitizeValidatorKind::Builtin(name) => {
+                extra_sanitizer_imports.insert(name.clone());
+            }
+            SanitizeValidatorKind::CustomHelper(_) => {
+                extra_sanitizer_imports.insert("sanitizeAsync".to_string());
+            }
+        }
+    }
+    if !extra_sanitizer_imports.is_empty() {
+        let joined: Vec<&str> = extra_sanitizer_imports.iter().map(|s| s.as_str()).collect();
+        out.push_str(&format!(
+            "import {{ {} }} from \"@riksu/runtime\";\n",
+            joined.join(", ")
+        ));
+    }
     let any_route = checked
         .program
         .items
@@ -285,12 +305,29 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
                 emit_expr(checked, right)
             )
         }
-        Expr::Call { callee, args, .. } => {
+        Expr::Call { callee, args, span } => {
             if let Expr::Ident(fn_name, _) = callee.as_ref() {
                 if fn_name == "sanitize" {
-                    let rendered: Vec<String> =
-                        args.iter().map(|a| emit_expr(checked, a)).collect();
-                    return format!("sanitize({})", rendered.join(", "));
+                    let val_rendered = args
+                        .first()
+                        .map(|a| emit_expr(checked, a))
+                        .unwrap_or_default();
+                    return match checked.sanitize_meta.get(&(span.start_line, span.start_col)) {
+                        Some(SanitizeValidatorKind::Builtin(validator)) => {
+                            format!("sanitize({}, {})", val_rendered, validator)
+                        }
+                        Some(SanitizeValidatorKind::CustomHelper(helper)) => {
+                            format!(
+                                "(await sanitizeAsync({}, (raw) => this.{}(raw)))",
+                                val_rendered, helper
+                            )
+                        }
+                        None => {
+                            let rendered: Vec<String> =
+                                args.iter().map(|a| emit_expr(checked, a)).collect();
+                            format!("sanitize({})", rendered.join(", "))
+                        }
+                    };
                 }
                 if fn_name == "log" {
                     let rendered: Vec<String> =
