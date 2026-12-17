@@ -1,0 +1,18 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+schema Summary {
+    note: string
+}
+
+agent TicketWriter(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.02, max_steps: 4
+
+    fn save_note(ticket_id: string, raw_comment: Untrusted<string>) -> bool {
+        let clean = sanitize(raw_comment)
+        crm.update_note(ticket_id, clean)
+        return true
+    }
+}

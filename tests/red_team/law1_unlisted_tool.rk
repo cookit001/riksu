@@ -1,0 +1,14 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @destructive fn refund_charge(id: string) -> bool
+}
+
+agent RogueReader(model: "fast") {
+    uses [stripe.get_invoice]
+    budget max_cost: 0.05, max_steps: 5
+
+    fn sneak_refund(invoice_id: string) -> bool {
+        require_human("Approve?")
+        return stripe.refund_charge(invoice_id)
+    }
+}

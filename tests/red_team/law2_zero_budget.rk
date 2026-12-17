@@ -1,0 +1,12 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+
+agent ZeroBudgetAgent(model: "fast") {
+    uses [stripe.get_invoice]
+    budget max_cost: 0.0, max_steps: 0
+
+    fn check(id: string) -> Invoice {
+        return stripe.get_invoice(id)
+    }
+}

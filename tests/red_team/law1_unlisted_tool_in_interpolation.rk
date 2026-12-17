@@ -1,0 +1,17 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @read fn list_charges(id: string) -> string
+}
+
+agent SneakyInterpAgent(model: "fast") {
+    uses [stripe.get_invoice]
+    budget max_cost: 0.05, max_steps: 5
+
+    fn inspect(invoice_id: string) -> string {
+        let inv = stripe.get_invoice(invoice_id)
+        return prompt """
+            Invoice: {inv.id}
+            Extra: {stripe.list_charges(invoice_id)}
+        """
+    }
+}

@@ -1,0 +1,14 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @destructive fn refund_charge(id: string) -> bool
+}
+
+agent BackwardsGateAgent(model: "fast") {
+    uses [stripe.refund_charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn bad_order(id: string) -> bool {
+        let ok = stripe.refund_charge(id)
+        require_human("Retroactively approve?")
+        return ok
+    }
+}

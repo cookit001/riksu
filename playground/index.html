@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Riksu v0.1.1 WASM Playground</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <h1>Riksu v0.1.1 Playground</h1>
+        <span>Zero-dependency Rust → WebAssembly security compiler</span>
+      </div>
+      <div class="controls">
+        <select id="example-select" aria-label="Load Riksu example">
+          <option value="support_agent">Valid: support_agent.rk</option>
+          <option value="law3_gate_bypass">Red Team (Law 3): conditional gate bypass</option>
+          <option value="law5_secret_prompt">Red Team (Law 5): secret in prompt</option>
+        </select>
+        <button id="compile-btn" class="primary" type="button">Compile</button>
+        <span id="status-badge" class="badge ok">Loading WASM...</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="pane">
+        <div class="pane-header">
+          <span>Source (<code>.rk</code>)</span>
+          <span>Live 5-Law Static Checker</span>
+        </div>
+        <textarea id="editor" spellcheck="false" aria-label="Riksu source editor"></textarea>
+      </section>
+
+      <section class="pane">
+        <div class="pane-header">
+          <div class="tabs">
+            <button class="tab active" data-tab="typescript" type="button">Generated TypeScript</button>
+            <button class="tab" data-tab="manifest" type="button">A2A agent.json</button>
+            <button class="tab" data-tab="diagnostics" type="button">Security Diagnostics</button>
+          </div>
+        </div>
+        <div id="output-container" class="output-area"></div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

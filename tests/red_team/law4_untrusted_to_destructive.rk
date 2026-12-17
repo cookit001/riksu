@@ -1,0 +1,13 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @destructive fn refund_charge(id: string) -> bool
+}
+
+agent TaintedDestructor(model: "fast") {
+    uses [stripe.refund_charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn nuke(raw_id: Untrusted<string>) -> bool {
+        require_human("Approve?")
+        return stripe.refund_charge(raw_id)
+    }
+}

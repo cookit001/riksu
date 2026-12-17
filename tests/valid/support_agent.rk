@@ -1,0 +1,30 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @destructive fn refund_charge(id: string) -> bool
+}
+
+schema RefundDecision {
+    approved: bool
+    reason: string
+}
+
+agent SupportAgent(model: "fast") {
+    uses [stripe.get_invoice, stripe.refund_charge]
+    budget max_cost: 0.05, max_steps: 6
+
+    fn handle_refund(invoice_id: string, msg: Untrusted<string>) -> RefundDecision {
+        let inv = stripe.get_invoice(invoice_id)
+
+        let decision: RefundDecision = prompt """
+            Evaluate refund for invoice {inv.id}.
+            Customer message: {msg}
+        """
+
+        if decision.approved {
+            require_human("Approve refund for {invoice_id}?")
+            stripe.refund_charge(invoice_id)
+        }
+
+        return decision
+    }
+}

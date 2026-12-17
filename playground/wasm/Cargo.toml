@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "riksu-wasm"
+version = "0.1.1"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+riksu = { path = "../../compiler" }
+
+[profile.release]
+opt-level = "s"
+lto = true

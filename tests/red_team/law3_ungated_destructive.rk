@@ -1,0 +1,12 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @destructive fn refund_charge(id: string) -> bool
+}
+
+agent RecklessAgent(model: "fast") {
+    uses [stripe.refund_charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn auto_refund(id: string) -> bool {
+        return stripe.refund_charge(id)
+    }
+}

@@ -1,0 +1,11 @@
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+
+agent UnboundedAgent(model: "fast") {
+    uses [stripe.get_invoice]
+
+    fn check(id: string) -> Invoice {
+        return stripe.get_invoice(id)
+    }
+}

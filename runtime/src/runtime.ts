@@ -1,0 +1,227 @@
+import type { z } from "zod";
+import {
+  ApprovalManager,
+  type ApprovalCheckpoint,
+  type ApprovalDecision,
+  type ApprovalOutcome,
+  type ApprovalResolver,
+  type CheckpointStore,
+  type PauseForApprovalOptions,
+} from "./approval.js";
+import { BudgetGuard } from "./budget.js";
+import { MockLlmProvider, type LlmProvider } from "./llm.js";
+import {
+  McpClient,
+  createMcpClient,
+  type McpBeforeCallHook,
+  type McpClientOptions,
+  type McpLockfile,
+} from "./mcp.js";
+import {
+  promptWithSchema,
+  type PromptCallOptions,
+  type PromptRequest,
+} from "./prompt.js";
+import { isSecret } from "./security.js";
+import type { LlmTraceEvent, TraceRecorder } from "./trace.js";
+
+export interface RiksuRuntimeOptions {
+  agentName?: string;
+  model?: string;
+  budget?: BudgetGuard | { maxCost: number; maxSteps: number };
+  llm?: LlmProvider;
+  maxRetries?: number;
+  checkpointStore?: CheckpointStore;
+  onApprovalRequired?: ApprovalResolver;
+  resumeCheckpointId?: string;
+  logger?: (...args: unknown[]) => void;
+  lockfile?: McpLockfile;
+  traceRecorder?: TraceRecorder;
+  mcpBeforeCall?: McpBeforeCallHook;
+}
+
+/**
+ * Primary runtime facade imported by Riksu-compiled TypeScript agents.
+ */
+export class RiksuRuntime {
+  readonly agentName: string;
+  readonly model: string;
+  readonly budget: BudgetGuard;
+  readonly llm: LlmProvider;
+  readonly approvals: ApprovalManager;
+  private readonly defaultMaxRetries: number;
+  private readonly resumeCheckpointId?: string;
+  private readonly logger: (...args: unknown[]) => void;
+  private readonly lockfile?: McpLockfile;
+  private readonly traceRecorder?: TraceRecorder;
+  private readonly mcpBeforeCall?: McpBeforeCallHook;
+  private readonly mcpClients = new Map<string, McpClient>();
+  private lastLlmTraceEvent?: LlmTraceEvent;
+
+  constructor(options: RiksuRuntimeOptions = {}) {
+    this.agentName = options.agentName ?? "RiksuAgent";
+    this.model = options.model ?? "fast";
+    this.budget =
+      options.budget instanceof BudgetGuard
+        ? options.budget
+        : new BudgetGuard(options.budget?.maxCost ?? 1.0, options.budget?.maxSteps ?? 20);
+    const baseLlm = options.llm ?? new MockLlmProvider();
+    this.defaultMaxRetries = options.maxRetries ?? 3;
+    this.resumeCheckpointId = options.resumeCheckpointId;
+    this.logger = options.logger ?? ((...args: unknown[]) => console.log(...args));
+    this.lockfile = options.lockfile;
+    this.traceRecorder = options.traceRecorder;
+    this.mcpBeforeCall = options.mcpBeforeCall;
+    this.llm = this.traceRecorder
+      ? {
+          name: baseLlm.name,
+          complete: async (request) => {
+            const response = await baseLlm.complete(request);
+            this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
+              model: request.model,
+              prompt: request.prompt,
+              systemPrompt: request.systemPrompt,
+              response: response.content,
+              costUsd: response.costUsd,
+              budgetAfter: this.budget.snapshot(),
+            });
+            return response;
+          },
+        }
+      : baseLlm;
+    this.approvals = new ApprovalManager({
+      agentName: this.agentName,
+      store: options.checkpointStore,
+      onApprovalRequired: options.onApprovalRequired,
+    });
+  }
+
+  /** Executes a structured LLM prompt validated against `schema` with automatic retries. */
+  prompt<T>(
+    promptText: string,
+    schema: z.ZodType<T, z.ZodTypeDef, any>,
+    options?: PromptCallOptions,
+  ): Promise<T>;
+  /** Executes a structured LLM prompt from an options object with automatic retries. */
+  prompt<T>(request: PromptRequest<T>): Promise<T>;
+  async prompt<T>(
+    promptOrRequest: string | PromptRequest<T>,
+    schema?: z.ZodType<T, z.ZodTypeDef, any>,
+    options: PromptCallOptions = {},
+  ): Promise<T> {
+    if (typeof promptOrRequest === "string") {
+      if (!schema) {
+        throw new TypeError("runtime.prompt(promptText, schema) requires a Zod schema");
+      }
+      try {
+        return await promptWithSchema<T>({
+          prompt: promptOrRequest,
+          schema,
+          llm: this.llm,
+          budget: this.budget,
+          model: options.model ?? this.model,
+          systemPrompt: options.systemPrompt,
+          maxRetries: options.maxRetries ?? this.defaultMaxRetries,
+          label: options.label,
+        });
+      } finally {
+        if (this.lastLlmTraceEvent) {
+          this.lastLlmTraceEvent.budgetAfter = this.budget.snapshot();
+        }
+      }
+    }
+
+    try {
+      return await promptWithSchema<T>({
+        ...promptOrRequest,
+        llm: this.llm,
+        budget: this.budget,
+        model: promptOrRequest.model ?? this.model,
+        maxRetries: promptOrRequest.maxRetries ?? this.defaultMaxRetries,
+      });
+    } finally {
+      if (this.lastLlmTraceEvent) {
+        this.lastLlmTraceEvent.budgetAfter = this.budget.snapshot();
+      }
+    }
+  }
+
+  /**
+   * Pauses agent execution at a `require_human` gate, serializing state and current
+   * budget usage into a checkpoint.
+   */
+  async pauseForApproval(
+    prompt: string,
+    state: Record<string, unknown> = {},
+    options: PauseForApprovalOptions = {},
+  ): Promise<ApprovalOutcome> {
+    const serializedState: Record<string, unknown> = {
+      ...state,
+      __budget: this.budget.toJSON(),
+    };
+
+    return this.approvals.pauseForApproval(prompt, serializedState, {
+      ...options,
+      resumeCheckpointId: options.resumeCheckpointId ?? this.resumeCheckpointId,
+    });
+  }
+
+  /** Approves or rejects a persisted `require_human` checkpoint by ID. */
+  async resumeApproval(
+    checkpointId: string,
+    decision: ApprovalDecision,
+  ): Promise<ApprovalCheckpoint> {
+    return this.approvals.resume(checkpointId, decision);
+  }
+
+  /** Connects to (or retrieves and configures a cached) MCP client stub bound to this runtime's `BudgetGuard`. */
+  connectMcp(
+    serverUrl: string,
+    options?: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard },
+  ): McpClient {
+    const mergedOptions: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard } = {
+      ...options,
+      lockfile: options?.lockfile ?? this.lockfile,
+      beforeCall: options?.beforeCall ?? this.mcpBeforeCall,
+      onCallComplete:
+        options?.onCallComplete ??
+        (this.traceRecorder
+          ? (event) => {
+              this.traceRecorder?.recordMcp({
+                serverUrl: event.serverUrl,
+                toolName: event.toolName,
+                riskTier: event.riskTier,
+                args: event.args,
+                result: event.result,
+                costUsd: event.costUsd,
+                budgetAfter: event.budgetAfter,
+              });
+            }
+          : undefined),
+    };
+
+    const existing = this.mcpClients.get(serverUrl);
+    if (existing) {
+      existing.configure(mergedOptions);
+      return existing;
+    }
+
+    const client = createMcpClient(serverUrl, {
+      ...mergedOptions,
+      budget: options?.budget ?? this.budget,
+    });
+    this.mcpClients.set(serverUrl, client);
+    return client;
+  }
+
+  /** Logs diagnostic values while automatically redacting any `Secret<T>` instances. */
+  log(...args: unknown[]): void {
+    const safeArgs = args.map((arg) => (isSecret(arg) ? "[REDACTED]" : arg));
+    this.logger(...safeArgs);
+  }
+}
+
+/** Convenience factory creating a configured `RiksuRuntime` instance. */
+export function createRuntime(options: RiksuRuntimeOptions = {}): RiksuRuntime {
+  return new RiksuRuntime(options);
+}

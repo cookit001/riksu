@@ -1,0 +1,14 @@
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent LaunderingAgent(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn launder(ticket_id: string, raw: Untrusted<string>) -> bool {
+        let alias = raw
+        let wrapped = "User said: {alias}"
+        return crm.update_note(ticket_id, wrapped)
+    }
+}
