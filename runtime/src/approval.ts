@@ -480,7 +480,7 @@ function terminalApproval(options: TerminalApprovalOptions = {}): ApprovalResolv
     const rl = createInterface({
       input,
       output,
-      terminal: Boolean(input.isTTY),
+      terminal: false,
     });
 
     const ac = new AbortController();

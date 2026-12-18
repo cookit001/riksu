@@ -887,23 +887,50 @@ mod tests {
         assert!(p1);
         assert_eq!(rel1, "../tests/valid/support_agent.rk");
 
-        let (rel2, p2) = normalize_rel_posix_path_with_cwd(
-            Path::new("C:\\repo\\out"),
-            Path::new("C:\\repo\\out\\agent.ts"),
-            None,
-        );
-        assert!(p2);
-        assert_eq!(rel2, "agent.ts");
+        #[cfg(windows)]
+        {
+            let (rel2, p2) = normalize_rel_posix_path_with_cwd(
+                Path::new("C:\\repo\\out"),
+                Path::new("C:\\repo\\out\\agent.ts"),
+                None,
+            );
+            assert!(p2);
+            assert_eq!(rel2, "agent.ts");
 
-        // Cross-drive must not panic and must report is_portable = false
-        let (rel_cross, p_cross) = normalize_rel_posix_path_with_cwd(
-            Path::new("C:\\repo\\out"),
-            Path::new("D:\\external\\agent.rk"),
-            None,
-        );
-        assert!(!p_cross);
-        assert_eq!(rel_cross, "D:/external/agent.rk");
-        assert!(is_absolute_or_drive_path(&rel_cross));
+            // Cross-drive must not panic and must report is_portable = false
+            let (rel_cross, p_cross) = normalize_rel_posix_path_with_cwd(
+                Path::new("C:\\repo\\out"),
+                Path::new("D:\\external\\agent.rk"),
+                None,
+            );
+            assert!(!p_cross);
+            assert_eq!(rel_cross, "D:/external/agent.rk");
+            assert!(is_absolute_or_drive_path(&rel_cross));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let (rel2, p2) = normalize_rel_posix_path_with_cwd(
+                Path::new("/repo/out"),
+                Path::new("/repo/out/agent.ts"),
+                None,
+            );
+            assert!(p2);
+            assert_eq!(rel2, "agent.ts");
+
+            // Mismatched root (relative base vs absolute target without cwd) must not panic
+            // and must report is_portable = false.
+            let (rel_mismatch, p_mismatch) = normalize_rel_posix_path_with_cwd(
+                Path::new("repo/out"),
+                Path::new("/external/agent.rk"),
+                None,
+            );
+            assert!(!p_mismatch);
+            assert_eq!(rel_mismatch, "/external/agent.rk");
+            assert!(is_absolute_or_drive_path(&rel_mismatch));
+        }
+
+        assert!(is_absolute_or_drive_path("D:/external/agent.rk"));
         assert!(!is_absolute_or_drive_path("../tests/valid/support_agent.rk"));
         assert!(is_absolute_or_drive_path("/etc/passwd"));
     }
