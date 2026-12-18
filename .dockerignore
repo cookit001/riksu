@@ -10,4 +10,14 @@ out
 *.rktrace
 .env
 .env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+packages/riksu/LICENSE*
+packages/riksu/NOTICE
+packages/riksu/README.md
+packages/npm-platforms/*/LICENSE*
+packages/npm-platforms/*/NOTICE
 playground/wasm/target

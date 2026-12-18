@@ -19,6 +19,8 @@ import {
 import {
   McpClient,
   createMcpClient,
+  extractSensitiveHeaderValues,
+  scrubSecretsDeep,
   type McpBeforeCallHook,
   type McpClientOptions,
   type McpLockfile,
@@ -43,6 +45,7 @@ export interface RiksuRuntimeOptions {
   lockfile?: McpLockfile;
   timeoutMs?: number;
   headers?: Record<string, string>;
+  redactedSecrets?: readonly string[];
   mockMode?: boolean;
   mockMcp?: boolean;
   traceRecorder?: TraceRecorder;
@@ -63,7 +66,8 @@ export class RiksuRuntime {
   private readonly logger: (...args: unknown[]) => void;
   private readonly lockfile?: McpLockfile;
   private readonly timeoutMs?: number;
-  private readonly headers?: Record<string, string>;
+  readonly #headers?: Record<string, string>;
+  readonly #redactedSecrets: string[];
   private readonly mockMode?: boolean;
   private readonly traceRecorder?: TraceRecorder;
   private readonly mcpBeforeCall?: McpBeforeCallHook;
@@ -83,9 +87,16 @@ export class RiksuRuntime {
     this.logger = options.logger ?? ((...args: unknown[]) => console.log(...args));
     this.lockfile = options.lockfile;
     this.timeoutMs = options.timeoutMs;
-    this.headers = options.headers ? { ...options.headers } : undefined;
+    this.#headers = options.headers ? { ...options.headers } : undefined;
+    this.#redactedSecrets = extractSensitiveHeaderValues(
+      this.#headers,
+      options.redactedSecrets,
+    );
     this.mockMode = options.mockMode ?? options.mockMcp;
     this.traceRecorder = options.traceRecorder;
+    if (this.traceRecorder && this.#redactedSecrets.length > 0) {
+      this.traceRecorder.addRedactedSecrets(this.#redactedSecrets);
+    }
     this.mcpBeforeCall = options.mcpBeforeCall;
     if (isCascadeLlmProvider(baseLlm)) {
       baseLlm.bindBudget?.(this.budget);
@@ -217,14 +228,19 @@ export class RiksuRuntime {
     options?: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard },
   ): McpClient {
     const mergedHeaders =
-      this.headers || options?.headers
-        ? { ...(this.headers ?? {}), ...(options?.headers ?? {}) }
+      this.#headers || options?.headers
+        ? { ...(this.#headers ?? {}), ...(options?.headers ?? {}) }
         : undefined;
+    const mergedSecrets = extractSensitiveHeaderValues(mergedHeaders, [
+      ...this.#redactedSecrets,
+      ...(options?.extraRedactedSecrets ?? []),
+    ]);
     const mergedOptions: Omit<McpClientOptions, "budget"> & { budget?: BudgetGuard } = {
       ...options,
       lockfile: options?.lockfile ?? this.lockfile,
       timeoutMs: options?.timeoutMs ?? this.timeoutMs,
       headers: mergedHeaders,
+      extraRedactedSecrets: mergedSecrets,
       mockMode: options?.mockMode ?? this.mockMode,
       beforeCall: options?.beforeCall ?? this.mcpBeforeCall,
       onCallComplete:
@@ -258,9 +274,11 @@ export class RiksuRuntime {
     return client;
   }
 
-  /** Logs diagnostic values while automatically redacting any `Secret<T>` instances (including nested objects/arrays). */
+  /** Logs diagnostic values while automatically redacting any `Secret<T>` instances and sensitive header secrets. */
   log(...args: unknown[]): void {
-    const safeArgs = args.map((arg) => redactSecretsDeep(arg));
+    const safeArgs = args.map((arg) =>
+      scrubSecretsDeep(redactSecretsDeep(arg), this.#redactedSecrets),
+    );
     this.logger(...safeArgs);
   }
 }

@@ -2,6 +2,7 @@
   "name": "@riksu/runtime",
   "version": "0.1.5",
   "description": "Minimal TypeScript runtime for compiled Riksu agents",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

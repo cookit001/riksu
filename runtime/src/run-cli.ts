@@ -1,12 +1,20 @@
 import dns from "node:dns";
-import { access, readFile } from "node:fs/promises";
+import { access, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { approvals } from "./approval.js";
 import { BudgetGuard } from "./budget.js";
 import { RiksuError } from "./errors.js";
 import { MockLlmProvider, type LlmProvider } from "./llm.js";
-import { loadMcpLockfile, type McpLockfile } from "./mcp.js";
+import {
+  FORBIDDEN_MCP_HEADERS,
+  HTTP_HEADER_NAME_RE,
+  extractSensitiveHeaderValues,
+  loadMcpLockfile,
+  scrubSecretStrings,
+  scrubSecretsDeep,
+  type McpLockfile,
+} from "./mcp.js";
 import { providers } from "./providers.js";
 import { RiksuRuntime } from "./runtime.js";
 import { createSecret, markUntrusted } from "./security.js";
@@ -55,20 +63,64 @@ interface CliArgs {
   sourceDir?: string;
 }
 
-const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+export const MAX_ARGS_FILE_BYTES = 1_048_576; // 1 MiB
+
+const FORBIDDEN_HEADER_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
 
 /**
- * Loads JSON object arguments from disk (stripping UTF-8 BOM if present).
+ * Loads JSON object arguments from disk (enforcing regular-file check, size cap,
+ * and stripping UTF-8 BOM if present).
  */
 export async function loadArgsFile(filePath: string): Promise<Record<string, unknown>> {
-  let raw: string;
+  let info;
   try {
-    raw = await readFile(filePath, "utf8");
+    info = await stat(filePath);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new RiksuError("INVALID_CLI_ARGS", `Failed to read --args-file "${filePath}": ${msg}`, err);
   }
 
+  if (!info.isFile()) {
+    throw new RiksuError("INVALID_CLI_ARGS", `--args-file "${filePath}" must be a regular file`);
+  }
+  if (info.size > MAX_ARGS_FILE_BYTES) {
+    throw new RiksuError(
+      "INVALID_CLI_ARGS",
+      `--args-file "${filePath}" exceeds maximum size of ${MAX_ARGS_FILE_BYTES} bytes`,
+    );
+  }
+
+  let buf: Buffer;
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+    const scratch = Buffer.allocUnsafe(MAX_ARGS_FILE_BYTES + 1);
+    let total = 0;
+    while (total < scratch.length) {
+      const { bytesRead } = await handle.read(scratch, total, scratch.length - total, null);
+      if (bytesRead === 0) {
+        break;
+      }
+      total += bytesRead;
+    }
+    if (total > MAX_ARGS_FILE_BYTES) {
+      throw new RiksuError(
+        "INVALID_CLI_ARGS",
+        `--args-file "${filePath}" exceeds maximum size of ${MAX_ARGS_FILE_BYTES} bytes`,
+      );
+    }
+    buf = scratch.subarray(0, total);
+  } catch (err) {
+    if (err instanceof RiksuError) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RiksuError("INVALID_CLI_ARGS", `Failed to read --args-file "${filePath}": ${msg}`, err);
+  } finally {
+    await handle?.close();
+  }
+
+  const raw = buf.toString("utf8");
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   let parsed: unknown;
   try {
@@ -89,20 +141,28 @@ export async function loadArgsFile(filePath: string): Promise<Record<string, unk
 }
 
 /**
- * Parses repeatable `--mcp-header <Name:Value>` flags, validating HTTP header names,
- * rejecting CR/LF injection, and expanding `$env:VAR` references without leaking values.
+ * Parses repeatable `--mcp-header <Name:Value>` flags, returning both the normalized
+ * header map and any expanded/sensitive secret strings for redaction.
  */
-export function parseMcpHeaders(
+export function parseMcpHeadersWithSecrets(
   rawHeaders: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
+): { headers: Record<string, string>; expandedSecrets: string[] } {
   const out: Record<string, string> = {};
+  const keyMap = new Map<string, string>();
+  const rawSecrets: string[] = [];
 
   for (const entry of rawHeaders) {
     if (entry.includes("\r") || entry.includes("\n")) {
       throw new RiksuError(
         "INVALID_MCP_HEADER",
         "--mcp-header must not contain CR or LF characters",
+      );
+    }
+    if (FORBIDDEN_HEADER_CTRL_RE.test(entry)) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        "--mcp-header must not contain NUL or control characters",
       );
     }
 
@@ -118,12 +178,20 @@ export function parseMcpHeaders(
     if (!name || !HTTP_HEADER_NAME_RE.test(name)) {
       throw new RiksuError(
         "INVALID_MCP_HEADER",
-        `Invalid HTTP header name "${name}" in --mcp-header`,
+        "Invalid HTTP header name in --mcp-header; header names must be valid RFC 7230 tokens",
+      );
+    }
+    const lowerName = name.toLowerCase();
+    if (FORBIDDEN_MCP_HEADERS.has(lowerName)) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        `Header "${name}" cannot be overridden via --mcp-header`,
       );
     }
 
     const rawValue = entry.slice(colonIdx + 1).trim();
     let expandedValue = "";
+    let usedEnvExpansion = false;
     let cursor = 0;
 
     while (cursor < rawValue.length) {
@@ -152,6 +220,7 @@ export function parseMcpHeaders(
         );
       }
 
+      usedEnvExpansion = true;
       expandedValue += envVal;
       cursor = refIdx + 5 + varName.length;
     }
@@ -162,11 +231,40 @@ export function parseMcpHeaders(
         `Expanded value for --mcp-header "${name}" contains forbidden CR or LF characters`,
       );
     }
+    if (FORBIDDEN_HEADER_CTRL_RE.test(expandedValue)) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        `Expanded value for --mcp-header "${name}" contains forbidden control characters`,
+      );
+    }
 
+    const prevKey = keyMap.get(lowerName);
+    if (prevKey && prevKey !== name) {
+      delete out[prevKey];
+    }
+    keyMap.set(lowerName, name);
     out[name] = expandedValue;
+
+    if (usedEnvExpansion) {
+      rawSecrets.push(expandedValue);
+    }
   }
 
-  return out;
+  return {
+    headers: out,
+    expandedSecrets: extractSensitiveHeaderValues(out, rawSecrets),
+  };
+}
+
+/**
+ * Parses repeatable `--mcp-header <Name:Value>` flags, validating HTTP header names,
+ * rejecting CR/LF injection, and expanding `$env:VAR` references without leaking values.
+ */
+export function parseMcpHeaders(
+  rawHeaders: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  return parseMcpHeadersWithSecrets(rawHeaders, env).headers;
 }
 
 /**
@@ -482,6 +580,8 @@ async function loadManifest(
   return JSON.parse(raw) as AgentManifest;
 }
 
+let activeRedactedSecrets: string[] = [];
+
 async function main(): Promise<void> {
   try {
     dns.setDefaultResultOrder("ipv4first");
@@ -491,7 +591,11 @@ async function main(): Promise<void> {
   await loadDotEnv();
   const cli = parseCliArgs(process.argv.slice(2));
   const rawArgs = cli.argsFile ? await loadArgsFile(cli.argsFile) : cli.rawArgs;
-  const mcpHeaders = parseMcpHeaders(cli.mcpHeaders, process.env);
+  const { headers: mcpHeaders, expandedSecrets } = parseMcpHeadersWithSecrets(
+    cli.mcpHeaders,
+    process.env,
+  );
+  activeRedactedSecrets = expandedSecrets;
   const absPath = path.resolve(cli.agentPath);
   const agentDir = path.dirname(absPath);
 
@@ -533,6 +637,7 @@ async function main(): Promise<void> {
     budget,
     llm,
     headers: Object.keys(mcpHeaders).length > 0 ? mcpHeaders : undefined,
+    redactedSecrets: activeRedactedSecrets.length > 0 ? activeRedactedSecrets : undefined,
     mockMode: cli.mock || cli.mockMcp,
     traceRecorder,
     lockfile,
@@ -565,7 +670,11 @@ async function main(): Promise<void> {
     await traceRecorder.saveToFile(cli.tracePath);
   }
 
-  console.log(JSON.stringify({ ok: true, agent: agentName, method, result }, null, 2));
+  const safeResult =
+    activeRedactedSecrets.length > 0
+      ? scrubSecretsDeep(result, activeRedactedSecrets)
+      : result;
+  console.log(JSON.stringify({ ok: true, agent: agentName, method, result: safeResult }, null, 2));
 }
 
 const isDirectExecution =
@@ -574,7 +683,8 @@ const isDirectExecution =
 
 if (isDirectExecution) {
   main().catch((err: unknown) => {
-    const message = err instanceof Error ? err.message : String(err);
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const message = scrubSecretStrings(rawMessage, activeRedactedSecrets);
     console.error(`run-cli error: ${message}`);
     process.exit(1);
   });

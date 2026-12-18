@@ -4,10 +4,184 @@ import type { z } from "zod";
 import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
 import { McpToolError, RiksuError, formatFetchError } from "./errors.js";
 import { synthesizeFromSchema } from "./llm.js";
+import { isSecret } from "./security.js";
 
 export type RiskTier = "read" | "write" | "destructive";
 
 export const DEFAULT_MCP_TIMEOUT_MS = 15_000;
+
+export const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export const FORBIDDEN_MCP_HEADERS = new Set<string>([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "upgrade",
+  "te",
+  "trailer",
+  "proxy-connection",
+  "content-type",
+  "accept",
+]);
+
+const SENSITIVE_HEADER_NAME_RE =
+  /(?:^|-)(?:auth|authorization|token|secret|key|password|passwd|credential|cookie|session)(?:$|-)/i;
+
+const AUTH_SCHEME_VALUE_RE = /^(?:Bearer|Basic|Token)\s+(.+)$/i;
+
+const FORBIDDEN_HEADER_CTRL_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+
+/**
+ * Validates a single MCP HTTP header name/value pair without ever echoing raw header values.
+ */
+export function validateMcpHeaderPair(name: string, value: string): void {
+  if (!name || !HTTP_HEADER_NAME_RE.test(name)) {
+    throw new RiksuError(
+      "INVALID_MCP_HEADER",
+      "Invalid HTTP header name in MCP headers; header names must be valid RFC 7230 tokens",
+    );
+  }
+  if (FORBIDDEN_MCP_HEADERS.has(name.toLowerCase())) {
+    throw new RiksuError(
+      "INVALID_MCP_HEADER",
+      `Header "${name}" cannot be overridden in MCP requests`,
+    );
+  }
+  if (FORBIDDEN_HEADER_CTRL_RE.test(value)) {
+    throw new RiksuError(
+      "INVALID_MCP_HEADER",
+      `MCP header "${name}" contains forbidden control characters`,
+    );
+  }
+}
+
+function collectSecretCandidate(raw: string, bucket: Set<string>): void {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 6) {
+    bucket.add(trimmed);
+  }
+  const schemeMatch = AUTH_SCHEME_VALUE_RE.exec(trimmed);
+  if (schemeMatch && schemeMatch[1]) {
+    const tokenPart = schemeMatch[1].trim();
+    if (tokenPart.length >= 6) {
+      bucket.add(tokenPart);
+    }
+  }
+}
+
+/**
+ * Extracts sensitive header values (e.g., `Authorization`, `X-API-Key`, tokens, cookies)
+ * plus any caller-provided extra secrets (e.g., `$env:`-expanded values), deduplicated
+ * and sorted longest-first for safe redaction.
+ */
+export function extractSensitiveHeaderValues(
+  headers?: Record<string, string>,
+  extraSecrets?: Iterable<string>,
+): string[] {
+  const bucket = new Set<string>();
+  if (headers) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (typeof value === "string" && SENSITIVE_HEADER_NAME_RE.test(name)) {
+        collectSecretCandidate(value, bucket);
+      }
+    }
+  }
+  if (extraSecrets) {
+    for (const entry of extraSecrets) {
+      if (typeof entry === "string") {
+        collectSecretCandidate(entry, bucket);
+      }
+    }
+  }
+  return Array.from(bucket).sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Replaces every occurrence of any secret string in `secrets` with `"[REDACTED]"`.
+ */
+export function scrubSecretStrings(text: string, secrets: readonly string[]): string {
+  if (!text || secrets.length === 0) {
+    return text;
+  }
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length >= 6 && out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+/**
+ * Recursively redacts both `Secret<T>` wrappers and any known secret string values.
+ */
+export function scrubSecretsDeep(
+  value: unknown,
+  secrets: readonly string[],
+  seen = new WeakSet<object>(),
+): unknown {
+  if (isSecret(value)) {
+    return "[REDACTED]";
+  }
+  if (typeof value === "string") {
+    return scrubSecretStrings(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => scrubSecretsDeep(item, secrets, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      out[key] = scrubSecretsDeep(src[key], secrets, seen);
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+function normalizeAndValidateHeaders(
+  incoming?: Record<string, string>,
+  base?: Record<string, string>,
+): Record<string, string> | undefined {
+  if (!incoming && !base) {
+    return undefined;
+  }
+  const out: Record<string, string> = {};
+  const keyMap = new Map<string, string>();
+  const apply = (source?: Record<string, string>): void => {
+    if (!source) {
+      return;
+    }
+    for (const [rawName, value] of Object.entries(source)) {
+      const name = rawName.trim();
+      validateMcpHeaderPair(name, value);
+      const lower = name.toLowerCase();
+      const prevKey = keyMap.get(lower);
+      if (prevKey && prevKey !== name) {
+        delete out[prevKey];
+      }
+      keyMap.set(lower, name);
+      out[name] = value;
+    }
+  };
+  apply(base);
+  apply(incoming);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export interface McpToolAnnotations {
   readOnlyHint?: boolean;
@@ -258,6 +432,7 @@ export interface McpTransportOptions {
   timeoutMs?: number;
   headers?: Record<string, string>;
   sessionId?: string;
+  extraRedactedSecrets?: readonly string[];
 }
 
 interface JsonRpcRequestPayload {
@@ -336,13 +511,22 @@ export async function postMcpJsonRpc<T = unknown>(
   options: McpTransportOptions = {},
 ): Promise<{ result: T; sessionId?: string }> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
+  const userHeaders = normalizeAndValidateHeaders(options.headers);
+  const sensitiveValues = extractSensitiveHeaderValues(userHeaders, options.extraRedactedSecrets);
+  const scrub = (msg: string): string => scrubSecretStrings(msg, sensitiveValues);
+
   const headers: Record<string, string> = {
+    ...(userHeaders ?? {}),
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
-    ...(options.headers ?? {}),
   };
-  if (options.sessionId && !headers["mcp-session-id"] && !headers["Mcp-Session-Id"]) {
-    headers["mcp-session-id"] = options.sessionId;
+  if (options.sessionId) {
+    const hasSessionHeader = Object.keys(headers).some(
+      (k) => k.toLowerCase() === "mcp-session-id",
+    );
+    if (!hasSessionHeader) {
+      headers["mcp-session-id"] = options.sessionId;
+    }
   }
 
   let response: Response;
@@ -355,15 +539,15 @@ export async function postMcpJsonRpc<T = unknown>(
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
-    throw new Error(`MCP request to ${serverUrl} failed: ${formatFetchError(err)}`, {
-      cause: err,
+    throw new Error(scrub(`MCP request to ${serverUrl} failed: ${formatFetchError(err)}`), {
+      cause: err instanceof Error ? new Error(scrub(err.message)) : undefined,
     });
   }
 
   const nextSessionId = response.headers.get("mcp-session-id") ?? options.sessionId;
   const bodyText = await response.text();
   if (!response.ok) {
-    throw new Error(`MCP HTTP ${response.status} from ${serverUrl}: ${bodyText.slice(0, 300)}`);
+    throw new Error(scrub(`MCP HTTP ${response.status} from ${serverUrl}: ${bodyText.slice(0, 300)}`));
   }
 
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
@@ -376,7 +560,9 @@ export async function postMcpJsonRpc<T = unknown>(
       parsed = JSON.parse(bodyText);
     } catch (err) {
       throw new Error(
-        `MCP server ${serverUrl} returned non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
+        scrub(
+          `MCP server ${serverUrl} returned non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
+        ),
       );
     }
     if (!isPlainObject(parsed)) {
@@ -391,7 +577,7 @@ export async function postMcpJsonRpc<T = unknown>(
       typeof envelope.error.message === "string"
         ? envelope.error.message
         : JSON.stringify(envelope.error);
-    throw new Error(`MCP JSON-RPC error (${code}): ${message}`);
+    throw new Error(scrub(`MCP JSON-RPC error (${code}): ${message}`));
   }
 
   return {
@@ -546,6 +732,7 @@ export interface McpClientOptions {
   lockfile?: McpLockfile;
   timeoutMs?: number;
   headers?: Record<string, string>;
+  extraRedactedSecrets?: readonly string[];
   mockMode?: boolean;
   beforeCall?: McpBeforeCallHook;
   onCallComplete?: (event: McpCompletedCallEvent) => void;
@@ -572,7 +759,8 @@ export class McpClient {
   private readonly costPerCall: number;
   private lockfile?: McpLockfile;
   private timeoutMs: number;
-  private headers?: Record<string, string>;
+  #headers?: Record<string, string>;
+  #extraRedactedSecrets: string[] = [];
   private mockMode: boolean;
   private sessionId?: string;
   private rpcId = 1;
@@ -587,7 +775,11 @@ export class McpClient {
     this.costPerCall = options.costPerCall ?? 0;
     this.lockfile = options.lockfile;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
-    this.headers = options.headers ? { ...options.headers } : undefined;
+    this.#headers = normalizeAndValidateHeaders(options.headers);
+    this.#extraRedactedSecrets = extractSensitiveHeaderValues(
+      this.#headers,
+      options.extraRedactedSecrets,
+    );
     this.mockMode = options.mockMode ?? false;
     this.beforeCall = options.beforeCall;
     this.onCallComplete = options.onCallComplete;
@@ -676,7 +868,13 @@ export class McpClient {
       this.timeoutMs = options.timeoutMs;
     }
     if (options.headers) {
-      this.headers = { ...(this.headers ?? {}), ...options.headers };
+      this.#headers = normalizeAndValidateHeaders(options.headers, this.#headers);
+    }
+    if (options.headers || options.extraRedactedSecrets) {
+      this.#extraRedactedSecrets = extractSensitiveHeaderValues(this.#headers, [
+        ...this.#extraRedactedSecrets,
+        ...(options.extraRedactedSecrets ?? []),
+      ]);
     }
     if (options.mockMode !== undefined) {
       this.mockMode = options.mockMode;
@@ -782,19 +980,20 @@ export class McpClient {
     try {
       listResult = await fetchMcpToolsList(this.serverUrl, {
         timeoutMs: this.timeoutMs,
-        headers: this.headers,
+        headers: this.#headers,
         sessionId: this.sessionId,
+        extraRedactedSecrets: this.#extraRedactedSecrets,
       });
       this.sessionId = listResult.sessionId;
     } catch (err) {
       if (err instanceof McpToolError) {
         throw err;
       }
-      const message = formatFetchError(err);
+      const message = scrubSecretStrings(formatFetchError(err), this.#extraRedactedSecrets);
       throw new McpToolError(
         "MCP_TOOL_EXECUTION_FAILED",
         `Failed to query tools/list on "${this.serverUrl}" for lockfile verification: ${message}`,
-        { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+        { serverUrl: this.serverUrl, toolName, riskTier },
       );
     }
 
@@ -905,15 +1104,20 @@ export class McpClient {
             },
             {
               timeoutMs: this.timeoutMs,
-              headers: this.headers,
+              headers: this.#headers,
               sessionId: this.sessionId,
+              extraRedactedSecrets: this.#extraRedactedSecrets,
             },
           );
           this.sessionId = rpcResponse.sessionId;
           if (isPlainObject(rpcResponse.result) && rpcResponse.result.isError === true) {
+            const errText = scrubSecretStrings(
+              extractMcpErrorText(rpcResponse.result),
+              this.#extraRedactedSecrets,
+            );
             throw new McpToolError(
               "MCP_TOOL_EXECUTION_FAILED",
-              `MCP tool "${toolName}" returned isError=true: ${extractMcpErrorText(rpcResponse.result)}`,
+              `MCP tool "${toolName}" returned isError=true: ${errText}`,
               { serverUrl: this.serverUrl, toolName, riskTier },
             );
           }
@@ -935,11 +1139,14 @@ export class McpClient {
         if (err instanceof McpToolError) {
           throw err;
         }
-        const message = err instanceof Error ? err.message : String(err);
+        const message = scrubSecretStrings(
+          err instanceof Error ? err.message : String(err),
+          this.#extraRedactedSecrets,
+        );
         throw new McpToolError(
           "MCP_TOOL_EXECUTION_FAILED",
           `MCP tool "${toolName}" failed: ${message}`,
-          { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+          { serverUrl: this.serverUrl, toolName, riskTier },
         );
       }
     }

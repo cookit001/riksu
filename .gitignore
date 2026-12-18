@@ -6,9 +6,9 @@ out/
 *.rktrace
 .env.*
 packages/riksu/runtime/
-packages/riksu/LICENSE-MIT
-packages/riksu/LICENSE-APACHE
+packages/riksu/LICENSE
+packages/riksu/NOTICE
 packages/riksu/README.md
 packages/npm-platforms/*/bin/
-packages/npm-platforms/*/LICENSE-MIT
-packages/npm-platforms/*/LICENSE-APACHE
+packages/npm-platforms/*/LICENSE
+packages/npm-platforms/*/NOTICE

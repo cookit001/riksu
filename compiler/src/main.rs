@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +14,20 @@ use riksu::replay::parse_and_validate_trace;
 use riksu::{check_source, compile_source_checked, lock_source};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_ARGS_FILE_BYTES: u64 = 1_048_576; // 1 MiB
+const FORBIDDEN_MCP_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "proxy-connection",
+    "content-type",
+    "accept",
+];
 
 struct TempDirGuard {
     path: PathBuf,
@@ -350,23 +365,71 @@ fn validate_mcp_header_arg(raw: &str) -> Result<(), i32> {
         eprintln!("error: `--mcp-header` must not contain CR or LF characters");
         return Err(1);
     }
+    if raw.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        eprintln!("error: `--mcp-header` must not contain NUL or control characters");
+        return Err(1);
+    }
     let Some((name_raw, _val_raw)) = raw.split_once(':') else {
         eprintln!("error: invalid `--mcp-header` format; expected `Name:Value`");
         return Err(1);
     };
     let name = name_raw.trim();
     if name.is_empty() || !name.bytes().all(is_http_header_token_char) {
-        eprintln!("error: invalid HTTP header name `{}` in `--mcp-header`", name);
+        eprintln!("error: invalid HTTP header name in `--mcp-header`; header names must be valid RFC 7230 tokens");
+        return Err(1);
+    }
+    let lower = name.to_ascii_lowercase();
+    if FORBIDDEN_MCP_HEADERS.contains(&lower.as_str()) {
+        eprintln!("error: header `{}` cannot be overridden via `--mcp-header`", name);
         return Err(1);
     }
     Ok(())
 }
 
 fn validate_args_file(path: &Path) -> Result<(), i32> {
-    let raw = match fs::read_to_string(path) {
-        Ok(s) => s,
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
         Err(err) => {
             eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
+            return Err(1);
+        }
+    };
+    if !meta.is_file() {
+        eprintln!("error: `--args-file` `{}` must be a regular file", path.display());
+        return Err(1);
+    }
+    if meta.len() > MAX_ARGS_FILE_BYTES {
+        eprintln!(
+            "error: `--args-file` `{}` exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_ARGS_FILE_BYTES
+        );
+        return Err(1);
+    }
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
+            return Err(1);
+        }
+    };
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_ARGS_FILE_BYTES + 1).read_to_end(&mut buf) {
+        eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
+        return Err(1);
+    }
+    if (buf.len() as u64) > MAX_ARGS_FILE_BYTES {
+        eprintln!(
+            "error: `--args-file` `{}` exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_ARGS_FILE_BYTES
+        );
+        return Err(1);
+    }
+    let raw = match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: `--args-file` `{}` is not valid UTF-8: {}", path.display(), err);
             return Err(1);
         }
     };
@@ -450,11 +513,29 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
         ".gitignore",
     ];
 
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            if !force {
+                eprintln!(
+                    "error: refusing to initialize inside symlink `{}` (pass `--force` to allow)",
+                    dir.display()
+                );
+                return Err(1);
+            }
+        } else if !meta.is_dir() {
+            eprintln!(
+                "error: target path `{}` exists and is not a directory",
+                dir.display()
+            );
+            return Err(1);
+        }
+    }
+
     if !force {
         let existing: Vec<&str> = files
             .iter()
             .copied()
-            .filter(|name| dir.join(name).exists())
+            .filter(|name| fs::symlink_metadata(dir.join(name)).is_ok())
             .collect();
         if !existing.is_empty() {
             eprintln!(
@@ -533,7 +614,52 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
 
     for (name, body) in &contents {
         let dest = dir.join(name);
-        if let Err(err) = fs::write(&dest, body.as_bytes()) {
+        if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if meta.is_dir() {
+                eprintln!(
+                    "error: cannot overwrite directory `{}`",
+                    dest.display()
+                );
+                return Err(1);
+            }
+            if meta.file_type().is_symlink() {
+                if !force {
+                    eprintln!(
+                        "error: refusing to overwrite symlink `{}` (pass `--force` to replace)",
+                        dest.display()
+                    );
+                    return Err(1);
+                }
+                if let Err(err) = fs::remove_file(&dest) {
+                    eprintln!(
+                        "error: failed to remove symlink `{}`: {}",
+                        dest.display(),
+                        err
+                    );
+                    return Err(1);
+                }
+            }
+        }
+        let open_res = if force {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&dest)
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+        };
+        let mut file = match open_res {
+            Ok(f) => f,
+            Err(err) => {
+                eprintln!("error: failed to write `{}`: {}", dest.display(), err);
+                return Err(1);
+            }
+        };
+        if let Err(err) = file.write_all(body.as_bytes()) {
             eprintln!("error: failed to write `{}`: {}", dest.display(), err);
             return Err(1);
         }

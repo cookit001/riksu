@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     name: Rust Compiler, Tests & WASM
@@ -25,8 +28,15 @@ jobs:
       - name: Run Rust test suite
         run: cargo test
 
-      - name: Verify crates.io package manifest
-        run: cargo package --manifest-path compiler/Cargo.toml --allow-dirty --list
+      - name: Verify crates.io package manifest and tarball build
+        run: |
+          set -euo pipefail
+          cargo package --manifest-path compiler/Cargo.toml --allow-dirty
+          LIST=$(cargo package --manifest-path compiler/Cargo.toml --allow-dirty --list)
+          echo "$LIST"
+          for f in LICENSE NOTICE README.md; do
+            echo "$LIST" | grep -qx "$f" || { echo "ERROR: missing $f in crate package"; exit 1; }
+          done
 
       - name: Verify WASM build
         run: cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
@@ -57,6 +67,18 @@ jobs:
       - name: Typecheck, build, and test runtime
         working-directory: runtime
         run: npm run typecheck && npm run build && npm test
+
+      - name: Verify strict LF line endings on entrypoints
+        run: |
+          node -e '
+            const fs = require("fs");
+            for (const f of ["packages/riksu/bin/riksu.mjs", "scripts/stage-npm.mjs"]) {
+              if (fs.readFileSync(f).includes(0x0d)) {
+                console.error("CRLF detected in " + f);
+                process.exit(1);
+              }
+            }
+          '
 
       - name: Stage npm package and verify tarball contents
         run: |

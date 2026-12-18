@@ -144,26 +144,42 @@ rmSync(stagedRuntimeDir, { recursive: true, force: true });
 mkdirSync(stagedRuntimeDir, { recursive: true });
 cpSync(runtimeDistDir, stagedRuntimeDir, { recursive: true });
 
-// 3. Stage licenses and README
-const licenseMit = path.join(repoRoot, "LICENSE-MIT");
-const licenseApache = path.join(repoRoot, "LICENSE-APACHE");
+// 3. Stage license, notice, and README (and enforce strict LF + +x on launcher)
+const licenseFile = path.join(repoRoot, "LICENSE");
+const noticeFile = path.join(repoRoot, "NOTICE");
 const readme = path.join(repoRoot, "README.md");
 
-for (const requiredFile of [licenseMit, licenseApache, readme]) {
+for (const requiredFile of [licenseFile, noticeFile, readme]) {
   if (!existsSync(requiredFile)) {
     throw new Error(`Missing required root file: ${requiredFile}`);
   }
 }
 
 const riksuPkgDir = path.join(repoRoot, "packages", "riksu");
-copyFileSync(licenseMit, path.join(riksuPkgDir, "LICENSE-MIT"));
-copyFileSync(licenseApache, path.join(riksuPkgDir, "LICENSE-APACHE"));
+const launcherPath = path.join(riksuPkgDir, "bin", "riksu.mjs");
+if (!existsSync(launcherPath)) {
+  throw new Error(`Missing launcher entrypoint: ${launcherPath}`);
+}
+const launcherBytes = readFileSync(launcherPath);
+if (launcherBytes.includes(0x0d)) {
+  throw new Error(`Launcher entrypoint ${launcherPath} contains CR (\\r) bytes; LF line endings are required`);
+}
+if (process.platform !== "win32") {
+  chmodSync(launcherPath, 0o755);
+}
+
+rmSync(path.join(riksuPkgDir, "LICENSE-MIT"), { force: true });
+rmSync(path.join(riksuPkgDir, "LICENSE-APACHE"), { force: true });
+copyFileSync(licenseFile, path.join(riksuPkgDir, "LICENSE"));
+copyFileSync(noticeFile, path.join(riksuPkgDir, "NOTICE"));
 copyFileSync(readme, path.join(riksuPkgDir, "README.md"));
 
 for (const platform of PLATFORMS) {
   const platformDir = path.join(repoRoot, "packages", "npm-platforms", platform.id);
-  copyFileSync(licenseMit, path.join(platformDir, "LICENSE-MIT"));
-  copyFileSync(licenseApache, path.join(platformDir, "LICENSE-APACHE"));
+  rmSync(path.join(platformDir, "LICENSE-MIT"), { force: true });
+  rmSync(path.join(platformDir, "LICENSE-APACHE"), { force: true });
+  copyFileSync(licenseFile, path.join(platformDir, "LICENSE"));
+  copyFileSync(noticeFile, path.join(platformDir, "NOTICE"));
 }
 
 // 4. Optional native binary staging

@@ -1763,3 +1763,202 @@ fn wave3_cli_run_args_file_and_mcp_header_validation() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn apache_license_and_notice_parity() {
+    let root = repo_root();
+    let compiler = root.join("compiler");
+
+    assert!(!root.join("LICENSE-MIT").exists(), "LICENSE-MIT must be removed");
+    assert!(!root.join("LICENSE-APACHE").exists(), "LICENSE-APACHE must be renamed to LICENSE");
+
+    let root_license = fs::read(root.join("LICENSE")).expect("read root LICENSE");
+    let compiler_license = fs::read(compiler.join("LICENSE")).expect("read compiler/LICENSE");
+    assert_eq!(root_license, compiler_license, "compiler/LICENSE must match root LICENSE");
+    let license_text = String::from_utf8_lossy(&root_license);
+    assert!(license_text.contains("Apache License"));
+    assert!(license_text.contains("Version 2.0"));
+    assert!(license_text.contains("Copyright 2026 Munachi Uzochukwu Chukwu"));
+
+    let root_notice = fs::read(root.join("NOTICE")).expect("read root NOTICE");
+    let compiler_notice = fs::read(compiler.join("NOTICE")).expect("read compiler/NOTICE");
+    assert_eq!(root_notice, compiler_notice, "compiler/NOTICE must match root NOTICE");
+    let notice_text = String::from_utf8_lossy(&root_notice);
+    assert!(notice_text.contains("Copyright 2026 Munachi Uzochukwu Chukwu"));
+    assert!(notice_text.contains("https://github.com/cookit001/riksu"));
+
+    let cargo_toml = fs::read_to_string(compiler.join("Cargo.toml")).expect("read compiler/Cargo.toml");
+    assert!(cargo_toml.contains("license = \"Apache-2.0\""));
+    assert!(!cargo_toml.contains("MIT OR Apache-2.0"));
+}
+
+#[test]
+fn pre_public_cli_security_regressions() {
+    let riksu_bin = env!("CARGO_BIN_EXE_riksu");
+    let support_rk = repo_root().join("tests/valid/support_agent.rk");
+    let temp_dir = std::env::temp_dir().join(format!("riksu_pre_public_sec_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    // 1. --mcp-header rejects CR/LF, control chars, forbidden headers, and never echoes invalid names
+    //    (NUL bytes cannot be passed via OS argv and are covered directly in runtime/tests/wave3.test.mjs.)
+    for bad_hdr in [
+        "X-Evil: a\r\nb",
+        "X-Evil: a\nb",
+        "X-Evil: a\x07b",
+        "Host: evil.example.com",
+        "Content-Length: 999",
+        "Transfer-Encoding: chunked",
+        "Connection: keep-alive",
+        "Content-Type: text/plain",
+        "Accept: */*",
+    ] {
+        let out = std::process::Command::new(riksu_bin)
+            .arg("run")
+            .arg(&support_rk)
+            .arg("--mcp-header")
+            .arg(bad_hdr)
+            .output()
+            .expect("execute riksu run with forbidden mcp-header");
+        assert!(!out.status.success(), "header `{:?}` must be rejected", bad_hdr);
+    }
+
+    let leak_probe = "Bearer secret_token_xyz_never_echo:123";
+    let leak_out = std::process::Command::new(riksu_bin)
+        .arg("run")
+        .arg(&support_rk)
+        .arg("--mcp-header")
+        .arg(leak_probe)
+        .output()
+        .expect("execute riksu run with invalid header name containing secret");
+    assert!(!leak_out.status.success());
+    let leak_stderr = String::from_utf8_lossy(&leak_out.stderr);
+    assert!(
+        !leak_stderr.contains("secret_token_xyz_never_echo"),
+        "invalid header name must not echo potential secret: {}",
+        leak_stderr
+    );
+
+    // 2. --args-file rejects oversized files (> 1 MiB), directories, and non-object JSON
+    let huge_file = temp_dir.join("huge.json");
+    let huge_body = format!("{{\"msg\":\"{}\"}}", "a".repeat(1_048_576));
+    fs::write(&huge_file, huge_body).expect("write oversized args-file");
+    let huge_out = std::process::Command::new(riksu_bin)
+        .arg("run")
+        .arg(&support_rk)
+        .arg("--args-file")
+        .arg(&huge_file)
+        .output()
+        .expect("execute riksu run with oversized args-file");
+    assert!(!huge_out.status.success());
+    assert!(String::from_utf8_lossy(&huge_out.stderr).contains("exceeds maximum size"));
+
+    let dir_out = std::process::Command::new(riksu_bin)
+        .arg("run")
+        .arg(&support_rk)
+        .arg("--args-file")
+        .arg(&temp_dir)
+        .output()
+        .expect("execute riksu run with directory args-file");
+    assert!(!dir_out.status.success());
+    assert!(String::from_utf8_lossy(&dir_out.stderr).contains("must be a regular file"));
+
+    for (fname, payload) in [
+        ("null.json", "null"),
+        ("num.json", "123"),
+        ("str.json", "\"hello\""),
+        ("arr.json", "[1,2]"),
+    ] {
+        let p = temp_dir.join(fname);
+        fs::write(&p, payload).expect("write non-object json");
+        let out = std::process::Command::new(riksu_bin)
+            .arg("run")
+            .arg(&support_rk)
+            .arg("--args-file")
+            .arg(&p)
+            .output()
+            .expect("execute riksu run with non-object args-file");
+        assert!(!out.status.success(), "{} must fail", fname);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("must contain a JSON object"));
+    }
+
+    // 3. riksu init refuses directory collision & symlinks without --force, and never follows symlinks with --force
+    let init_dir_collision = temp_dir.join("dir_collision");
+    fs::create_dir_all(init_dir_collision.join("agent.rk")).expect("create colliding dir");
+    let col_out = std::process::Command::new(riksu_bin)
+        .arg("init")
+        .arg(&init_dir_collision)
+        .output()
+        .expect("execute riksu init with colliding dir");
+    assert!(!col_out.status.success());
+    let col_force = std::process::Command::new(riksu_bin)
+        .arg("init")
+        .arg(&init_dir_collision)
+        .arg("--force")
+        .output()
+        .expect("execute riksu init --force with colliding dir");
+    assert!(!col_force.status.success());
+    assert!(String::from_utf8_lossy(&col_force.stderr).contains("cannot overwrite directory"));
+
+    let init_sym_dir = temp_dir.join("sym_test");
+    fs::create_dir_all(&init_sym_dir).expect("create sym test dir");
+    let ext_target = temp_dir.join("external_secret.txt");
+    fs::write(&ext_target, "DO_NOT_OVERWRITE").expect("write external target");
+    let sym_path = init_sym_dir.join("agent.rk");
+
+    #[cfg(unix)]
+    let sym_created = std::os::unix::fs::symlink(&ext_target, &sym_path).is_ok();
+    #[cfg(windows)]
+    let sym_created = match std::os::windows::fs::symlink_file(&ext_target, &sym_path) {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => false,
+        Err(e) => panic!("unexpected symlink error: {}", e),
+    };
+
+    if sym_created {
+        let sym_no_force = std::process::Command::new(riksu_bin)
+            .arg("init")
+            .arg(&init_sym_dir)
+            .output()
+            .expect("execute riksu init over symlink");
+        assert!(!sym_no_force.status.success());
+        assert_eq!(fs::read_to_string(&ext_target).expect("read target"), "DO_NOT_OVERWRITE");
+
+        let sym_force = std::process::Command::new(riksu_bin)
+            .arg("init")
+            .arg(&init_sym_dir)
+            .arg("--force")
+            .output()
+            .expect("execute riksu init --force over symlink");
+        assert!(sym_force.status.success(), "{}", String::from_utf8_lossy(&sym_force.stderr));
+        assert_eq!(
+            fs::read_to_string(&ext_target).expect("read external target after --force"),
+            "DO_NOT_OVERWRITE",
+            "riksu init --force must unlink symlink instead of overwriting target"
+        );
+        assert!(
+            !fs::symlink_metadata(&sym_path).expect("lstat agent.rk").file_type().is_symlink(),
+            "agent.rk should now be a regular file"
+        );
+
+        // Dangling symlink check
+        let dangling_dir = temp_dir.join("dangling_test");
+        fs::create_dir_all(&dangling_dir).expect("create dangling dir");
+        let dangling_target = temp_dir.join("does_not_exist_target.txt");
+        let dangling_link = dangling_dir.join("agent.rk");
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&dangling_target, &dangling_link);
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(&dangling_target, &dangling_link);
+
+        let dangling_res = std::process::Command::new(riksu_bin)
+            .arg("init")
+            .arg(&dangling_dir)
+            .output()
+            .expect("execute riksu init over dangling symlink");
+        assert!(!dangling_res.status.success(), "dangling symlink must block init without --force");
+        assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

@@ -2,7 +2,7 @@
   "name": "@riksu-lang/linux-x64",
   "version": "0.1.5",
   "description": "Prebuilt Linux x64 native binary for the Riksu compiler and CLI",
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cookit001/riksu.git"
@@ -18,8 +18,8 @@
   ],
   "files": [
     "bin/",
-    "LICENSE-MIT",
-    "LICENSE-APACHE"
+    "LICENSE",
+    "NOTICE"
   ],
   "publishConfig": {
     "access": "public"

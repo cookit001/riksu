@@ -102,9 +102,6 @@ import { providers } from "riksu/runtime";
 
 ## License
 
-Dual-licensed under either:
-
-- MIT License ([LICENSE-MIT](LICENSE-MIT))
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for attribution details.
 
 Copyright (c) 2026 Munachi Uzochukwu Chukwu.

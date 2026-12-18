@@ -79,6 +79,8 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Build riksu_wasm.wasm
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/riksu"
         run: |
           cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
           mkdir -p dist-wasm
@@ -128,11 +130,19 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
+          node-version: 24
 
-      - name: Upgrade npm CLI for OIDC Trusted Publishing
-        run: npm install -g npm@latest
+      - name: Upgrade npm CLI and verify >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm install -g npm@latest
+          node -e '
+            const { execSync } = require("child_process");
+            const ver = execSync("npm --version", { encoding: "utf8" }).trim();
+            console.log("npm version:", ver);
+            const [maj, min, pat] = ver.split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            if (!ok) { console.error("npm >= 11.5.1 required for OIDC Trusted Publishing, got " + ver); process.exit(1); }
+          '
 
       - uses: actions/download-artifact@v4
         with:
@@ -142,15 +152,34 @@ jobs:
 
       - name: Build runtime and stage npm packages
         run: |
+          set -euo pipefail
           cd runtime && npm ci && npm run build
           cd ..
           node scripts/stage-npm.mjs --bin-dir artifacts --require-bins
 
+      - name: Verify staged binaries, permissions, and LF line endings
+        run: |
+          set -euo pipefail
+          test -s packages/npm-platforms/win32-x64/bin/riksu.exe
+          for p in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            test -s "packages/npm-platforms/${p}/bin/riksu"
+            test -x "packages/npm-platforms/${p}/bin/riksu"
+          done
+          test -x packages/riksu/bin/riksu.mjs
+          node -e '
+            const fs = require("fs");
+            if (fs.readFileSync("packages/riksu/bin/riksu.mjs").includes(0x0d)) {
+              console.error("CRLF detected in packages/riksu/bin/riksu.mjs");
+              process.exit(1);
+            }
+          '
+
       - name: Publish @riksu-lang/* platform packages
         run: |
-          for dir in packages/npm-platforms/*; do
-            echo "Publishing $dir..."
-            (cd "$dir" && npm publish --provenance --access public)
+          set -euo pipefail
+          for p in win32-x64 darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
+            echo "Publishing @riksu-lang/${p}..."
+            (cd "packages/npm-platforms/${p}" && npm publish --provenance --access public)
           done
 
       - name: Publish unscoped riksu package

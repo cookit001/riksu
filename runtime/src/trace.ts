@@ -13,6 +13,7 @@ import {
   type LlmResponse,
 } from "./llm.js";
 import type { McpBeforeCallHook, McpToolHandler, RiskTier } from "./mcp.js";
+import { scrubSecretStrings, scrubSecretsDeep } from "./mcp.js";
 import { promptWithSchema, validateJsonAgainstSchema } from "./prompt.js";
 import { RiksuRuntime, type RiksuRuntimeOptions } from "./runtime.js";
 import { isSecret } from "./security.js";
@@ -129,6 +130,7 @@ export class TraceRecorder {
   readonly model: string;
   readonly recordedAt: string;
   private readonly events: TraceEvent[] = [];
+  #redactedSecrets: string[] = [];
 
   constructor(options: TraceRecorderOptions = {}) {
     this.agentName = options.agentName ?? "RiksuAgent";
@@ -136,7 +138,19 @@ export class TraceRecorder {
     this.recordedAt = new Date().toISOString();
   }
 
+  /** Registers additional sensitive literal strings (e.g. header tokens) to scrub from recorded events. */
+  addRedactedSecrets(values: readonly string[]): void {
+    const merged = new Set(this.#redactedSecrets);
+    for (const v of values) {
+      if (typeof v === "string" && v.length >= 6) {
+        merged.add(v);
+      }
+    }
+    this.#redactedSecrets = Array.from(merged).sort((a, b) => b.length - a.length);
+  }
+
   recordLlm(entry: Omit<LlmTraceEvent, "step" | "kind" | "timestamp">): LlmTraceEvent {
+    const secrets = this.#redactedSecrets;
     const event: LlmTraceEvent = {
       step: this.events.length + 1,
       kind: "llm",
@@ -144,9 +158,12 @@ export class TraceRecorder {
       model: entry.model,
       tier: entry.tier,
       escalatedFrom: entry.escalatedFrom ? [...entry.escalatedFrom] : undefined,
-      prompt: entry.prompt,
-      systemPrompt: entry.systemPrompt,
-      response: entry.response,
+      prompt: scrubSecretStrings(entry.prompt, secrets),
+      systemPrompt:
+        entry.systemPrompt !== undefined
+          ? scrubSecretStrings(entry.systemPrompt, secrets)
+          : undefined,
+      response: scrubSecretStrings(entry.response, secrets),
       costUsd: entry.costUsd,
       budgetAfter: entry.budgetAfter ? { ...entry.budgetAfter } : undefined,
     };
@@ -155,15 +172,16 @@ export class TraceRecorder {
   }
 
   recordMcp(entry: Omit<McpTraceEvent, "step" | "kind" | "timestamp">): McpTraceEvent {
+    const secrets = this.#redactedSecrets;
     const event: McpTraceEvent = {
       step: this.events.length + 1,
       kind: "mcp",
       timestamp: new Date().toISOString(),
-      serverUrl: entry.serverUrl,
+      serverUrl: scrubSecretStrings(entry.serverUrl, secrets),
       toolName: entry.toolName,
       riskTier: entry.riskTier,
-      args: redactTraceValue(entry.args) as Record<string, unknown>,
-      result: redactTraceValue(entry.result),
+      args: scrubSecretsDeep(redactTraceValue(entry.args), secrets) as Record<string, unknown>,
+      result: scrubSecretsDeep(redactTraceValue(entry.result), secrets),
       costUsd: entry.costUsd,
       budgetAfter: entry.budgetAfter ? { ...entry.budgetAfter } : undefined,
     };
