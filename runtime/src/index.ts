@@ -182,4 +182,4 @@ export {
 } from "./security.js";
 
 export { z } from "zod";
-export type { ZodError, ZodSchema, ZodType, ZodTypeAny, ZodTypeDef } from "zod";
+export type { ZodError, ZodSchema, ZodType, ZodTypeAny } from "zod";

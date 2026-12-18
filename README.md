@@ -88,7 +88,7 @@ import { providers } from "riksu/runtime";
 
 ## CLI Reference
 
-- `riksu init [dir] [--force]` — Scaffold a runnable starter project (`agent.rk`, `package.json`, `.env.example`, `.gitignore`).
+- `riksu init [dir] [--force]` — Scaffold a runnable starter project (`agent.rk`, `input.json`, `package.json`, `.env.example`, `.gitignore`).
 - `riksu check <input.rk>` — Run the lexer, parser, typechecker, and 5-law security verifier.
 - `riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]` — Emit `<stem>.ts`, `agent.json`, and optional `<stem>.attest.json`.
 - `riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]` — Verify attestation SHA-256 hashes and optional HMAC-SHA256 signatures.
@@ -99,6 +99,13 @@ import { providers } from "riksu/runtime";
   - `--mock-mcp`: Use a live LLM provider (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_HOST`) while mocking MCP tool calls.
   - `--mcp-header <Name:Value>`: Repeatable custom HTTP header for live MCP requests (supports `$env:VAR` expansion without logging secrets).
 - `riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]` — Deterministically replay or inspect a recorded `.rktrace` cassette.
+
+## Documentation
+
+- [`docs/SPEC.md`](docs/SPEC.md) — Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — 5-layer threat model, `v0.1.5` hardening status, and security roadmap.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Engineering governance rules and verification workflow.
+- [`SECURITY.md`](SECURITY.md) — Private vulnerability reporting policy.
 
 ## License
 

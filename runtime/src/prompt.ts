@@ -14,7 +14,7 @@ export interface PromptCallOptions {
 
 export interface PromptRequest<T> extends PromptCallOptions {
   prompt: string;
-  schema: z.ZodType<T, z.ZodTypeDef, any>;
+  schema: z.ZodType<T>;
 }
 
 export interface PromptExecutionOptions<T> extends PromptRequest<T> {
@@ -39,14 +39,14 @@ export function extractJsonPayload(raw: string): string {
 
 function formatZodError(error: ZodError): string[] {
   return error.issues.map((issue) => {
-    const path = issue.path.length > 0 ? issue.path.join(".") : "<root>";
+    const path = issue.path.length > 0 ? issue.path.map(String).join(".") : "<root>";
     return `${path}: ${issue.message}`;
   });
 }
 
 export function validateJsonAgainstSchema<T>(
   rawContent: string,
-  schema: z.ZodType<T, z.ZodTypeDef, any>,
+  schema: z.ZodType<T>,
 ): SchemaCheckResult<T> {
   let parsed: unknown;
   try {

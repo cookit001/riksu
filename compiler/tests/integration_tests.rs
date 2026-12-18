@@ -1623,10 +1623,12 @@ fn wave3_cli_init_scaffolds_and_refuses_overwrite_without_force() {
     );
 
     let agent_rk = temp_dir.join("agent.rk");
+    let input_json = temp_dir.join("input.json");
     let pkg_json = temp_dir.join("package.json");
     let env_example = temp_dir.join(".env.example");
     let gitignore = temp_dir.join(".gitignore");
     assert!(agent_rk.is_file());
+    assert!(input_json.is_file());
     assert!(pkg_json.is_file());
     assert!(env_example.is_file());
     assert!(gitignore.is_file());
@@ -1636,9 +1638,13 @@ fn wave3_cli_init_scaffolds_and_refuses_overwrite_without_force() {
     assert!(rk_text.contains("Untrusted<string>"));
     assert!(rk_text.contains("sanitize(message, strip_tags)"));
 
+    let input_text = fs::read_to_string(&input_json).expect("read starter input.json");
+    assert!(input_text.contains("\"message\": \"Hello from Riksu!\""));
+
     let pkg_text = fs::read_to_string(&pkg_json).expect("read starter package.json");
     assert!(pkg_text.contains("\"type\": \"module\""));
     assert!(pkg_text.contains("\"riksu\": \"^0.1.5\""));
+    assert!(pkg_text.contains("\"run\": \"riksu run agent.rk --args-file input.json --mock\""));
 
     let check_out = std::process::Command::new(riksu_bin)
         .arg("check")
@@ -1674,6 +1680,22 @@ fn wave3_cli_init_scaffolds_and_refuses_overwrite_without_force() {
         .expect("execute riksu init --force");
     assert!(with_force.status.success(), "riksu init --force must succeed");
     assert_ne!(fs::read_to_string(&agent_rk).expect("read overwritten"), sentinel);
+
+    // Refuses overwrite when only input.json exists (without --force)
+    let input_only_dir = std::env::temp_dir().join(format!("riksu_wave3_init_input_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&input_only_dir);
+    fs::create_dir_all(&input_only_dir).expect("create input_only_dir");
+    let custom_input = input_only_dir.join("input.json");
+    fs::write(&custom_input, "{\"custom\":true}\n").expect("write custom input.json");
+    let input_no_force = std::process::Command::new(riksu_bin)
+        .arg("init")
+        .arg(&input_only_dir)
+        .output()
+        .expect("execute riksu init over existing input.json");
+    assert!(!input_no_force.status.success(), "riksu init must refuse to overwrite input.json");
+    assert!(String::from_utf8_lossy(&input_no_force.stderr).contains("input.json"));
+    assert_eq!(fs::read_to_string(&custom_input).expect("read custom input.json"), "{\"custom\":true}\n");
+    let _ = fs::remove_dir_all(&input_only_dir);
 
     let _ = fs::remove_dir_all(&temp_dir);
 }

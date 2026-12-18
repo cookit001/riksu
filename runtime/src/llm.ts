@@ -7,7 +7,7 @@ export interface LlmRequest {
   systemPrompt?: string;
   attempt: number;
   previousErrors?: string[];
-  schema?: z.ZodTypeAny;
+  schema?: z.ZodType;
   maxOutputTokens?: number;
 }
 
@@ -30,7 +30,7 @@ export interface LlmProvider {
 
 export interface CascadeExecutionOptions<T> {
   prompt: string;
-  schema: z.ZodType<T, z.ZodTypeDef, any>;
+  schema: z.ZodType<T>;
   systemPrompt?: string;
   budget?: BudgetGuard;
   maxRetriesPerTier?: number;
@@ -89,97 +89,211 @@ interface PromptRule {
   responder: MockLlmResponder;
 }
 
+function getZodDef(schema: unknown): Record<string, any> | undefined {
+  if (typeof schema !== "object" || schema === null) {
+    return undefined;
+  }
+  const anySchema = schema as Record<string, any>;
+  return (anySchema._zod?.def ?? anySchema.def ?? anySchema._def) as
+    | Record<string, any>
+    | undefined;
+}
+
 /**
- * Recursively synthesizes a deterministic valid value matching a Zod v3 schema.
+ * Recursively synthesizes a deterministic valid value matching a Zod schema.
+ * Supports Zod v4 (`_zod.def` / `.def` / `.type`) and legacy Zod v3 shapes for dual-ESM resilience.
  * Used as the zero-config fallback for `MockLlmProvider` and stub `McpClient` calls.
  */
-export function synthesizeFromSchema(schema: z.ZodTypeAny, fieldHint?: string): unknown {
-  if (schema instanceof z.ZodDefault) {
-    return schema._def.defaultValue();
+export function synthesizeFromSchema(schema: z.ZodType, fieldHint?: string): unknown {
+  const anySchema = schema as unknown as Record<string, any>;
+  const def = getZodDef(anySchema);
+  const defType =
+    typeof def?.type === "string"
+      ? def.type
+      : typeof anySchema?.type === "string"
+        ? anySchema.type
+        : undefined;
+  const typeName = typeof def?.typeName === "string" ? def.typeName : undefined;
+
+  if (
+    schema instanceof z.ZodDefault ||
+    schema instanceof z.ZodPrefault ||
+    defType === "default" ||
+    defType === "prefault" ||
+    typeName === "ZodDefault"
+  ) {
+    if (def && "defaultValue" in def) {
+      return typeof def.defaultValue === "function" ? def.defaultValue() : def.defaultValue;
+    }
+    return undefined;
   }
-  if (schema instanceof z.ZodOptional) {
-    return synthesizeFromSchema(schema.unwrap(), fieldHint);
+  if (
+    schema instanceof z.ZodOptional ||
+    defType === "optional" ||
+    defType === "exact_optional" ||
+    typeName === "ZodOptional"
+  ) {
+    const inner = typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType;
+    return inner ? synthesizeFromSchema(inner, fieldHint) : undefined;
   }
-  if (schema instanceof z.ZodNullable) {
-    return synthesizeFromSchema(schema.unwrap(), fieldHint);
+  if (defType === "nonoptional") {
+    const inner = typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType;
+    return inner ? synthesizeFromSchema(inner, fieldHint) : {};
   }
-  if (schema instanceof z.ZodEffects) {
-    return synthesizeFromSchema(schema.innerType(), fieldHint);
+  if (schema instanceof z.ZodNullable || defType === "nullable" || typeName === "ZodNullable") {
+    const inner = typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType;
+    return inner ? synthesizeFromSchema(inner, fieldHint) : null;
   }
-  if (schema instanceof z.ZodCatch) {
-    return synthesizeFromSchema(schema._def.innerType, fieldHint);
+  if (schema instanceof z.ZodPipe || defType === "pipe" || typeName === "ZodEffects") {
+    const inSchema = def?.in;
+    const inner =
+      inSchema !== undefined && getZodDef(inSchema)?.type === "transform"
+        ? def?.out
+        : (inSchema ??
+          (typeof anySchema.innerType === "function" ? anySchema.innerType() : def?.schema));
+    return inner ? synthesizeFromSchema(inner, fieldHint) : {};
   }
-  if (schema instanceof z.ZodReadonly) {
-    return synthesizeFromSchema(schema._def.innerType, fieldHint);
+  if (schema instanceof z.ZodCatch || defType === "catch" || typeName === "ZodCatch") {
+    const inner = typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType;
+    return inner ? synthesizeFromSchema(inner, fieldHint) : {};
   }
-  if (schema instanceof z.ZodObject) {
-    const shape = schema.shape as Record<string, z.ZodTypeAny>;
+  if (schema instanceof z.ZodReadonly || defType === "readonly" || typeName === "ZodReadonly") {
+    const inner = typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType;
+    return inner ? synthesizeFromSchema(inner, fieldHint) : {};
+  }
+  if (schema instanceof z.ZodObject || defType === "object" || typeName === "ZodObject") {
+    const rawShape =
+      typeof anySchema.shape === "object" && anySchema.shape !== null
+        ? (anySchema.shape as Record<string, z.ZodType>)
+        : typeof def?.shape === "function"
+          ? (def.shape() as Record<string, z.ZodType>)
+          : typeof def?.shape === "object" && def.shape !== null
+            ? (def.shape as Record<string, z.ZodType>)
+            : {};
     const result: Record<string, unknown> = {};
-    for (const [key, fieldSchema] of Object.entries(shape)) {
+    for (const [key, fieldSchema] of Object.entries(rawShape)) {
       result[key] = synthesizeFromSchema(fieldSchema, key);
     }
     return result;
   }
-  if (schema instanceof z.ZodString) {
+  if (schema instanceof z.ZodString || defType === "string" || typeName === "ZodString") {
+    if (def?.format === "email") return "mock@example.com";
+    if (def?.format === "url") return "https://example.com";
+    if (def?.format === "uuid") return "00000000-0000-4000-8000-000000000000";
     const base = fieldHint ? `mock_${fieldHint}` : "mock_string";
-    const checks = schema._def.checks;
+    let minLen = 0;
+    const checks = Array.isArray(def?.checks) ? def.checks : [];
     for (const check of checks) {
-      if (check.kind === "email") return "mock@example.com";
-      if (check.kind === "url") return "https://example.com";
-      if (check.kind === "uuid") return "00000000-0000-4000-8000-000000000000";
-      if (check.kind === "min" && base.length < check.value) {
-        return base.padEnd(check.value, "_");
+      const cdef = getZodDef(check) ?? check;
+      if (cdef?.format === "email" || cdef?.kind === "email") return "mock@example.com";
+      if (cdef?.format === "url" || cdef?.kind === "url") return "https://example.com";
+      if (cdef?.format === "uuid" || cdef?.kind === "uuid") {
+        return "00000000-0000-4000-8000-000000000000";
+      }
+      if (cdef?.check === "min_length" && typeof cdef?.minimum === "number") {
+        minLen = Math.max(minLen, cdef.minimum);
+      } else if (cdef?.kind === "min" && typeof cdef?.value === "number") {
+        minLen = Math.max(minLen, cdef.value);
       }
     }
-    return base;
+    return base.length < minLen ? base.padEnd(minLen, "_") : base;
   }
-  if (schema instanceof z.ZodNumber) {
+  if (schema instanceof z.ZodNumber || defType === "number" || typeName === "ZodNumber") {
     let value = 0;
-    for (const check of schema._def.checks) {
-      if (check.kind === "min") {
-        value = check.inclusive ? Math.max(value, check.value) : Math.max(value, check.value + 1);
+    const checks = Array.isArray(def?.checks) ? def.checks : [];
+    for (const check of checks) {
+      const cdef = getZodDef(check) ?? check;
+      if (
+        (cdef?.check === "greater_than" && typeof cdef?.value === "number") ||
+        (cdef?.kind === "min" && typeof cdef?.value === "number")
+      ) {
+        value = cdef.inclusive ? Math.max(value, cdef.value) : Math.max(value, cdef.value + 1);
       }
     }
     return value;
   }
-  if (schema instanceof z.ZodBoolean) {
+  if (schema instanceof z.ZodBoolean || defType === "boolean" || typeName === "ZodBoolean") {
     return false;
   }
-  if (schema instanceof z.ZodLiteral) {
-    return schema.value;
+  if (schema instanceof z.ZodLiteral || defType === "literal" || typeName === "ZodLiteral") {
+    if (Array.isArray(def?.values) && def.values.length > 0) {
+      return def.values[0];
+    }
+    if (anySchema.values instanceof Set && anySchema.values.size > 0) {
+      return anySchema.values.values().next().value;
+    }
+    if (def && "value" in def) {
+      return def.value;
+    }
+    return "value" in anySchema ? anySchema.value : undefined;
   }
-  if (schema instanceof z.ZodEnum) {
-    const options = schema.options as readonly string[];
-    return options[0] ?? "";
+  if (
+    schema instanceof z.ZodEnum ||
+    defType === "enum" ||
+    typeName === "ZodEnum" ||
+    typeName === "ZodNativeEnum"
+  ) {
+    if (Array.isArray(anySchema.options)) {
+      return anySchema.options[0] ?? "";
+    }
+    if (def?.entries && typeof def.entries === "object") {
+      return Object.values(def.entries as Record<string, string | number>)[0] ?? "";
+    }
+    if (Array.isArray(def?.values)) {
+      return def.values[0] ?? "";
+    }
+    const enumObj =
+      (anySchema.enum as Record<string, string | number> | undefined) ??
+      (def?.values as Record<string, string | number> | undefined) ??
+      {};
+    return Object.values(enumObj)[0] ?? "";
   }
-  if (schema instanceof z.ZodNativeEnum) {
-    const values = Object.values(schema.enum as Record<string, string | number>);
-    return values[0] ?? "";
+  if (schema instanceof z.ZodArray || defType === "array" || typeName === "ZodArray") {
+    const element = (anySchema.element ??
+      def?.element ??
+      (typeof def?.type === "object" && def.type !== null ? def.type : undefined)) as
+      | z.ZodType
+      | undefined;
+    return element ? [synthesizeFromSchema(element, fieldHint)] : [];
   }
-  if (schema instanceof z.ZodArray) {
-    return [synthesizeFromSchema(schema.element, fieldHint)];
+  if (schema instanceof z.ZodRecord || defType === "record" || typeName === "ZodRecord") {
+    const valueSchema = (anySchema.valueType ?? anySchema.valueSchema ?? def?.valueType) as
+      | z.ZodType
+      | undefined;
+    return valueSchema ? { key: synthesizeFromSchema(valueSchema, fieldHint) } : {};
   }
-  if (schema instanceof z.ZodRecord) {
-    return { key: synthesizeFromSchema(schema.valueSchema, fieldHint) };
-  }
-  if (schema instanceof z.ZodTuple) {
-    const items = schema.items as readonly z.ZodTypeAny[];
+  if (schema instanceof z.ZodTuple || defType === "tuple" || typeName === "ZodTuple") {
+    const items = Array.isArray(anySchema.items)
+      ? (anySchema.items as readonly z.ZodType[])
+      : Array.isArray(def?.items)
+        ? (def.items as readonly z.ZodType[])
+        : [];
     return items.map((item, idx) => synthesizeFromSchema(item, `${fieldHint ?? "item"}_${idx}`));
   }
-  if (schema instanceof z.ZodUnion) {
-    const options = schema.options as readonly z.ZodTypeAny[];
-    const first = options[0];
+  if (
+    schema instanceof z.ZodUnion ||
+    schema instanceof z.ZodDiscriminatedUnion ||
+    defType === "union" ||
+    typeName === "ZodUnion" ||
+    typeName === "ZodDiscriminatedUnion"
+  ) {
+    const options = Array.isArray(anySchema.options)
+      ? (anySchema.options as readonly z.ZodType[])
+      : Array.isArray(def?.options)
+        ? (def.options as readonly z.ZodType[])
+        : [];
+    if (options.length > 0 && options[0]) {
+      return synthesizeFromSchema(options[0], fieldHint);
+    }
+    const map = anySchema.optionsMap ?? def?.optionsMap;
+    const mapOptions = map instanceof Map ? Array.from(map.values()) : [];
+    const first = mapOptions[0] as z.ZodType | undefined;
     return first ? synthesizeFromSchema(first, fieldHint) : null;
   }
-  if (schema instanceof z.ZodDiscriminatedUnion) {
-    const options = Array.from(schema.optionsMap.values()) as z.ZodTypeAny[];
-    const first = options[0];
-    return first ? synthesizeFromSchema(first, fieldHint) : null;
-  }
-  if (schema instanceof z.ZodDate) {
+  if (schema instanceof z.ZodDate || defType === "date" || typeName === "ZodDate") {
     return new Date("2026-01-01T00:00:00.000Z");
   }
-  if (schema instanceof z.ZodNull) {
+  if (schema instanceof z.ZodNull || defType === "null" || typeName === "ZodNull") {
     return null;
   }
   return {};

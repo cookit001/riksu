@@ -1,4 +1,5 @@
 import dns from "node:dns";
+import { realpathSync } from "node:fs";
 import { access, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -580,6 +581,18 @@ async function loadManifest(
   return JSON.parse(raw) as AgentManifest;
 }
 
+function safeRealpath(target: string): string {
+  try {
+    return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function normalizeComparePath(target: string): string {
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
 let activeRedactedSecrets: string[] = [];
 
 async function main(): Promise<void> {
@@ -596,7 +609,7 @@ async function main(): Promise<void> {
     process.env,
   );
   activeRedactedSecrets = expandedSecrets;
-  const absPath = path.resolve(cli.agentPath);
+  const absPath = safeRealpath(cli.agentPath);
   const agentDir = path.dirname(absPath);
 
   const mod = (await import(pathToFileURL(absPath).href)) as Record<string, unknown>;
@@ -679,7 +692,8 @@ async function main(): Promise<void> {
 
 const isDirectExecution =
   typeof process.argv[1] === "string" &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  normalizeComparePath(safeRealpath(process.argv[1])) ===
+    normalizeComparePath(safeRealpath(fileURLToPath(import.meta.url)));
 
 if (isDirectExecution) {
   main().catch((err: unknown) => {

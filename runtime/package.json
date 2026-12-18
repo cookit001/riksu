@@ -22,7 +22,7 @@
     "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs && node tests/wave2.test.mjs && node tests/wave3.test.mjs"
   },
   "dependencies": {
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20.17.0",

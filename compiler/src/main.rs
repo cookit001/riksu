@@ -95,7 +95,34 @@ fn read_signing_key_env(env_var: &str) -> Result<Vec<u8>, i32> {
 
 struct RuntimeLayout {
     dist_dir: PathBuf,
-    search_root: PathBuf,
+    logical_search_root: PathBuf,
+    canonical_search_root: PathBuf,
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{}", unc))
+    } else if let Some(local) = raw.strip_prefix("\\\\?\\") {
+        PathBuf::from(local)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn canonical_path_clean(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(&resolved)
+}
+
+fn absolutize_logical(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn has_flat_runtime(dir: &Path) -> bool {
@@ -107,27 +134,37 @@ fn has_built_runtime(dir: &Path) -> bool {
 }
 
 fn layout_from_dir(dir: &Path) -> Option<RuntimeLayout> {
-    if has_flat_runtime(dir) {
-        let search_root = dir
+    let logical_dir = absolutize_logical(dir);
+    let canonical_dir = canonical_path_clean(&logical_dir);
+    if has_flat_runtime(&logical_dir) {
+        let logical_search_root = logical_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| dir.to_path_buf());
+            .unwrap_or_else(|| logical_dir.clone());
+        let canonical_search_root = canonical_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| canonical_dir.clone());
         Some(RuntimeLayout {
-            dist_dir: dir.to_path_buf(),
-            search_root,
+            dist_dir: canonical_dir,
+            logical_search_root,
+            canonical_search_root,
         })
-    } else if has_built_runtime(dir) {
+    } else if has_built_runtime(&logical_dir) {
         Some(RuntimeLayout {
-            dist_dir: dir.join("dist"),
-            search_root: dir.to_path_buf(),
+            dist_dir: canonical_path_clean(&logical_dir.join("dist")),
+            logical_search_root: logical_dir,
+            canonical_search_root: canonical_dir,
         })
     } else {
         None
     }
 }
 
-fn find_runtime_layout() -> Option<RuntimeLayout> {
+fn find_runtime_layout(source_dir: Option<&Path>) -> Option<RuntimeLayout> {
+    // 1. Explicit env override
     if let Ok(env_dir) = env::var("RIKSU_RUNTIME_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
@@ -137,32 +174,71 @@ fn find_runtime_layout() -> Option<RuntimeLayout> {
         }
     }
 
-    for direct in [Path::new("runtime"), Path::new("node_modules/riksu/runtime")] {
-        if let Some(layout) = layout_from_dir(direct) {
-            return Some(layout);
+    // 2. Direct `runtime/` in cwd
+    if let Some(layout) = layout_from_dir(Path::new("runtime")) {
+        return Some(layout);
+    }
+
+    // 3. Ancestor walk from cwd for installed `node_modules/riksu/runtime` or `@riksu/runtime`
+    if let Ok(cwd) = env::current_dir() {
+        let mut cur = Some(cwd);
+        for _ in 0..64 {
+            let Some(dir) = cur else {
+                break;
+            };
+            for candidate in [
+                dir.join("node_modules").join("riksu").join("runtime"),
+                dir.join("node_modules").join("@riksu").join("runtime"),
+            ] {
+                if let Some(layout) = layout_from_dir(&candidate) {
+                    return Some(layout);
+                }
+            }
+            cur = dir.parent().map(Path::to_path_buf);
         }
     }
 
+    // 4. Ancestor walk from source_dir
+    if let Some(src) = source_dir {
+        let mut cur = Some(absolutize_logical(src));
+        for _ in 0..64 {
+            let Some(dir) = cur else {
+                break;
+            };
+            for candidate in [
+                dir.join("node_modules").join("riksu").join("runtime"),
+                dir.join("node_modules").join("@riksu").join("runtime"),
+                dir.join("runtime"),
+            ] {
+                if let Some(layout) = layout_from_dir(&candidate) {
+                    return Some(layout);
+                }
+            }
+            cur = dir.parent().map(Path::to_path_buf);
+        }
+    }
+
+    // 5. Ancestor walk from executable parent
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent().map(Path::to_path_buf);
-        for _ in 0..6 {
-            if let Some(dir) = cur {
-                for candidate in [
-                    dir.join("runtime"),
-                    dir.join("node_modules").join("riksu").join("runtime"),
-                    dir.join("riksu").join("runtime"),
-                ] {
-                    if let Some(layout) = layout_from_dir(&candidate) {
-                        return Some(layout);
-                    }
-                }
-                cur = dir.parent().map(Path::to_path_buf);
-            } else {
+        for _ in 0..64 {
+            let Some(dir) = cur else {
                 break;
+            };
+            for candidate in [
+                dir.join("runtime"),
+                dir.join("node_modules").join("riksu").join("runtime"),
+                dir.join("riksu").join("runtime"),
+            ] {
+                if let Some(layout) = layout_from_dir(&candidate) {
+                    return Some(layout);
+                }
             }
+            cur = dir.parent().map(Path::to_path_buf);
         }
     }
 
+    // 6. Compile-time workspace fallback (last resort for repo dev builds)
     if let Some(manifest_parent) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         let candidate = manifest_parent.join("runtime");
         if let Some(layout) = layout_from_dir(&candidate) {
@@ -173,9 +249,9 @@ fn find_runtime_layout() -> Option<RuntimeLayout> {
     None
 }
 
-fn find_replay_cli() -> Option<PathBuf> {
-    if let Some(layout) = find_runtime_layout() {
-        let p = layout.dist_dir.join("replay-cli.js");
+fn find_replay_cli(trace_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(layout) = find_runtime_layout(trace_dir) {
+        let p = canonical_path_clean(&layout.dist_dir.join("replay-cli.js"));
         if p.is_file() {
             return Some(p);
         }
@@ -184,16 +260,8 @@ fn find_replay_cli() -> Option<PathBuf> {
 }
 
 fn normalize_fs_path_for_ts(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = resolved.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix("\\\\?\\UNC\\") {
-        format!("//{}", unc)
-    } else if let Some(local) = raw.strip_prefix("\\\\?\\") {
-        local.to_string()
-    } else {
-        raw.into_owned()
-    };
-    stripped.replace('\\', "/")
+    let cleaned = canonical_path_clean(path);
+    cleaned.to_string_lossy().replace('\\', "/")
 }
 
 fn percent_encode_file_url_path(norm: &str) -> String {
@@ -281,60 +349,263 @@ fn search_ancestors_for_node_module<F>(start: &Path, mut probe: F) -> Option<Pat
 where
     F: FnMut(&Path) -> Option<PathBuf>,
 {
-    let mut cur = Some(start.to_path_buf());
-    for _ in 0..6 {
-        if let Some(dir) = cur {
-            if let Some(found) = probe(&dir) {
+    let mut cur = Some(absolutize_logical(start));
+    for _ in 0..64 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if let Some(found) = probe(&dir) {
+            return Some(found);
+        }
+        cur = dir.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn push_unique_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !roots.iter().any(|existing| existing == &candidate) {
+        roots.push(candidate);
+    }
+}
+
+fn collect_search_roots(layout: &RuntimeLayout, source_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = env::current_dir() {
+        let logical = absolutize_logical(&cwd);
+        let canonical = canonical_path_clean(&logical);
+        push_unique_root(&mut roots, logical);
+        push_unique_root(&mut roots, canonical);
+    }
+    if let Some(src) = source_dir {
+        let logical = absolutize_logical(src);
+        let canonical = canonical_path_clean(&logical);
+        push_unique_root(&mut roots, logical);
+        push_unique_root(&mut roots, canonical);
+    }
+    push_unique_root(&mut roots, layout.logical_search_root.clone());
+    push_unique_root(&mut roots, layout.canonical_search_root.clone());
+    push_unique_root(&mut roots, layout.dist_dir.clone());
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let logical = absolutize_logical(parent);
+            let canonical = canonical_path_clean(&logical);
+            push_unique_root(&mut roots, logical);
+            push_unique_root(&mut roots, canonical);
+        }
+    }
+    roots
+}
+
+fn resolve_pkg_rel_file(pkg_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let rel_path = Path::new(stripped);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return None;
+        }
+    }
+    let candidate = pkg_dir.join(rel_path);
+    if candidate.is_file() {
+        Some(canonical_path_clean(&candidate))
+    } else {
+        None
+    }
+}
+
+fn json_get<'a>(val: &'a JsonVal, key: &str) -> Option<&'a JsonVal> {
+    match val {
+        JsonVal::Object(map) => map.get(key).map(|(v, _)| v),
+        _ => None,
+    }
+}
+
+fn json_str(val: &JsonVal) -> Option<&str> {
+    match val {
+        JsonVal::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn read_pkg_json(pkg_dir: &Path) -> Option<JsonVal> {
+    let pkg_json_path = pkg_dir.join("package.json");
+    let raw = fs::read_to_string(&pkg_json_path).ok()?;
+    let path_str = pkg_json_path.to_string_lossy();
+    let (val, _) = parse_json(&path_str, &raw, ERR_PARSER).ok()?;
+    Some(val)
+}
+
+fn find_zod_dts_in_pkg(zod_dir: &Path) -> Option<PathBuf> {
+    if let Some(pkg) = read_pkg_json(zod_dir) {
+        let exports = json_get(&pkg, "exports");
+        let root_export = exports.and_then(|e| json_get(e, "."));
+        let candidates: [Option<&str>; 6] = [
+            root_export
+                .and_then(|r| json_get(r, "import"))
+                .and_then(|i| json_get(i, "types"))
+                .and_then(json_str),
+            root_export
+                .and_then(|r| json_get(r, "types"))
+                .and_then(json_str),
+            root_export
+                .and_then(|r| json_get(r, "default"))
+                .and_then(|d| json_get(d, "types"))
+                .and_then(json_str),
+            exports
+                .and_then(|e| json_get(e, "types"))
+                .and_then(json_str),
+            json_get(&pkg, "types").and_then(json_str),
+            json_get(&pkg, "typings").and_then(json_str),
+        ];
+        for rel in candidates.into_iter().flatten() {
+            if let Some(found) = resolve_pkg_rel_file(zod_dir, rel) {
                 return Some(found);
             }
-            cur = dir.parent().map(Path::to_path_buf);
-        } else {
-            break;
+        }
+    }
+
+    for fallback in [
+        "index.d.ts",
+        "index.d.mts",
+        "index.d.cts",
+        "lib/index.d.ts",
+        "dist/index.d.ts",
+    ] {
+        if let Some(found) = resolve_pkg_rel_file(zod_dir, fallback) {
+            return Some(found);
         }
     }
     None
 }
 
-fn find_zod_dts(layout: &RuntimeLayout) -> Option<PathBuf> {
-    let probe = |dir: &Path| -> Option<PathBuf> {
-        let zod_dir = dir.join("node_modules").join("zod");
-        for candidate in ["index.d.ts", "index.d.cts"] {
-            let p = zod_dir.join(candidate);
-            if p.is_file() {
-                return Some(p);
+fn find_zod_esm_in_pkg(zod_dir: &Path) -> Option<PathBuf> {
+    if let Some(pkg) = read_pkg_json(zod_dir) {
+        let exports = json_get(&pkg, "exports");
+        let root_export = exports.and_then(|e| json_get(e, "."));
+        let import_entry = root_export.and_then(|r| json_get(r, "import"));
+        let candidates: [Option<&str>; 6] = [
+            import_entry.and_then(json_str),
+            import_entry
+                .and_then(|i| json_get(i, "default"))
+                .and_then(json_str),
+            root_export
+                .and_then(|r| json_get(r, "default"))
+                .and_then(json_str),
+            exports
+                .and_then(|e| json_get(e, "import"))
+                .and_then(json_str),
+            json_get(&pkg, "module").and_then(json_str),
+            json_get(&pkg, "main").and_then(json_str),
+        ];
+        for rel in candidates.into_iter().flatten() {
+            if let Some(found) = resolve_pkg_rel_file(zod_dir, rel) {
+                return Some(found);
             }
         }
-        None
-    };
-
-    if let Some(found) = search_ancestors_for_node_module(&layout.search_root, probe) {
-        return Some(found);
     }
-    if let Ok(cwd) = env::current_dir() {
-        return search_ancestors_for_node_module(&cwd, probe);
+
+    for fallback in ["index.js", "index.mjs", "lib/index.mjs", "index.cjs"] {
+        if let Some(found) = resolve_pkg_rel_file(zod_dir, fallback) {
+            return Some(found);
+        }
     }
     None
 }
 
-fn find_tsc_bin(layout: &RuntimeLayout) -> Option<PathBuf> {
-    let probe = |dir: &Path| -> Option<PathBuf> {
-        let p = dir
+fn probe_zod_dirs<F>(dir: &Path, mut inspect: F) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    for candidate in [
+        dir.join("node_modules").join("zod"),
+        dir.join("node_modules")
+            .join("riksu")
             .join("node_modules")
-            .join("typescript")
-            .join("bin")
-            .join("tsc");
-        if p.is_file() {
-            Some(p)
-        } else {
-            None
+            .join("zod"),
+    ] {
+        if let Some(found) = inspect(&candidate) {
+            return Some(found);
         }
-    };
-
-    if let Some(found) = search_ancestors_for_node_module(&layout.search_root, probe) {
-        return Some(found);
     }
-    if let Ok(cwd) = env::current_dir() {
-        return search_ancestors_for_node_module(&cwd, probe);
+    None
+}
+
+fn find_zod_dts(layout: &RuntimeLayout, source_dir: Option<&Path>) -> Option<PathBuf> {
+    let roots = collect_search_roots(layout, source_dir);
+    for root in &roots {
+        if let Some(found) =
+            search_ancestors_for_node_module(root, |dir| probe_zod_dirs(dir, find_zod_dts_in_pkg))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_zod_esm_from_dir(start: &Path) -> Option<PathBuf> {
+    search_ancestors_for_node_module(start, |dir| {
+        let zod_dir = dir.join("node_modules").join("zod");
+        find_zod_esm_in_pkg(&zod_dir)
+    })
+}
+
+fn find_zod_esm(layout: &RuntimeLayout, source_dir: Option<&Path>) -> Option<PathBuf> {
+    let roots = collect_search_roots(layout, source_dir);
+    for root in &roots {
+        if let Some(found) =
+            search_ancestors_for_node_module(root, |dir| probe_zod_dirs(dir, find_zod_esm_in_pkg))
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_tsc_in_pkg(ts_dir: &Path) -> Option<PathBuf> {
+    if let Some(pkg) = read_pkg_json(ts_dir) {
+        if let Some(bin_val) = json_get(&pkg, "bin") {
+            let bin_rel = json_str(bin_val)
+                .or_else(|| json_get(bin_val, "tsc").and_then(json_str));
+            if let Some(rel) = bin_rel {
+                if let Some(found) = resolve_pkg_rel_file(ts_dir, rel) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    resolve_pkg_rel_file(ts_dir, "bin/tsc")
+}
+
+fn find_tsc_bin(layout: &RuntimeLayout, source_dir: Option<&Path>) -> Option<PathBuf> {
+    let roots = collect_search_roots(layout, source_dir);
+    for root in &roots {
+        if let Some(found) = search_ancestors_for_node_module(root, |dir| {
+            for candidate in [
+                dir.join("node_modules").join("typescript"),
+                dir.join("node_modules")
+                    .join("riksu")
+                    .join("node_modules")
+                    .join("typescript"),
+            ] {
+                if let Some(p) = find_tsc_in_pkg(&candidate) {
+                    return Some(p);
+                }
+            }
+            None
+        }) {
+            return Some(found);
+        }
     }
     None
 }
@@ -508,6 +779,7 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
     let dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
     let files = [
         "agent.rk",
+        "input.json",
         "package.json",
         ".env.example",
         ".gitignore",
@@ -583,7 +855,8 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
         "}\n"
     );
 
-    let run_script = r#"riksu run agent.rk --args "{\"message\":\"Hello from Riksu!\"}" --mock"#;
+    let input_json = "{\n  \"message\": \"Hello from Riksu!\"\n}\n";
+    let run_script = "riksu run agent.rk --args-file input.json --mock";
     let package_json = format!(
         "{{\n  \"name\": {},\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"check\": \"riksu check agent.rk\",\n    \"run\": {},\n    \"build\": \"riksu build agent.rk --out-dir dist --attest\"\n  }},\n  \"dependencies\": {{\n    \"riksu\": \"^{}\"\n  }}\n}}\n",
         json_quote(&pkg_name),
@@ -607,6 +880,7 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
 
     let contents = [
         ("agent.rk", agent_rk.to_string()),
+        ("input.json", input_json.to_string()),
         ("package.json", package_json),
         (".env.example", env_example.to_string()),
         (".gitignore", gitignore.to_string()),
@@ -1082,7 +1356,7 @@ fn run() -> Result<(), i32> {
                 return Ok(());
             }
 
-            let layout = match find_runtime_layout() {
+            let layout = match find_runtime_layout(Path::new(input_path).parent()) {
                 Some(l) => l,
                 None => {
                     eprintln!("error: could not locate built `riksu/runtime` (`index.js` / `runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
@@ -1278,46 +1552,6 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let layout = match find_runtime_layout() {
-                Some(l) => l,
-                None => {
-                    eprintln!("error: could not locate built `riksu/runtime` (`index.js` / `runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
-                    return Err(1);
-                }
-            };
-
-            let tsc_bin = match find_tsc_bin(&layout) {
-                Some(p) => p,
-                None => {
-                    eprintln!(
-                        "error: missing TypeScript compiler (`node_modules/typescript/bin/tsc`); run `npm install` in `runtime/` or project root"
-                    );
-                    return Err(1);
-                }
-            };
-
-            let runtime_dts = layout.dist_dir.join("index.d.ts");
-            let runtime_js = layout.dist_dir.join("index.js");
-            let run_cli = layout.dist_dir.join("run-cli.js");
-            if !runtime_dts.is_file() || !runtime_js.is_file() || !run_cli.is_file() {
-                eprintln!(
-                    "error: runtime build artifacts missing under `{}`; run `npm run build` in `runtime/`",
-                    layout.dist_dir.display()
-                );
-                return Err(1);
-            }
-
-            let zod_dts = match find_zod_dts(&layout) {
-                Some(p) => p,
-                None => {
-                    eprintln!(
-                        "error: could not locate zod `.d.ts` entry under `{}` or current project",
-                        layout.search_root.join("node_modules").join("zod").display()
-                    );
-                    return Err(1);
-                }
-            };
-
             let in_path = Path::new(input_path);
             let stem = in_path
                 .file_stem()
@@ -1328,6 +1562,46 @@ fn run() -> Result<(), i32> {
                 .filter(|p| !p.as_os_str().is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."));
+
+            let layout = match find_runtime_layout(Some(&source_parent)) {
+                Some(l) => l,
+                None => {
+                    eprintln!("error: could not locate built `riksu/runtime` (`index.js` / `runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
+                    return Err(1);
+                }
+            };
+
+            let tsc_bin = match find_tsc_bin(&layout, Some(&source_parent)) {
+                Some(p) => p,
+                None => {
+                    eprintln!(
+                        "error: missing TypeScript compiler (`node_modules/typescript/bin/tsc`); run `npm install` in `runtime/` or project root"
+                    );
+                    return Err(1);
+                }
+            };
+
+            let runtime_dts = canonical_path_clean(&layout.dist_dir.join("index.d.ts"));
+            let runtime_js = canonical_path_clean(&layout.dist_dir.join("index.js"));
+            let run_cli = canonical_path_clean(&layout.dist_dir.join("run-cli.js"));
+            if !runtime_dts.is_file() || !runtime_js.is_file() || !run_cli.is_file() {
+                eprintln!(
+                    "error: runtime build artifacts missing under `{}`; run `npm run build` in `runtime/`",
+                    layout.dist_dir.display()
+                );
+                return Err(1);
+            }
+
+            let zod_dts = match find_zod_dts(&layout, Some(&source_parent)) {
+                Some(p) => p,
+                None => {
+                    eprintln!(
+                        "error: could not locate zod `.d.ts` entry under `{}` or current project",
+                        layout.logical_search_root.join("node_modules").join("zod").display()
+                    );
+                    return Err(1);
+                }
+            };
 
             let temp_dir = TempDirGuard::create("riksu_run")?;
             let ts_path = temp_dir.path().join(format!("{}.ts", stem));
@@ -1419,9 +1693,39 @@ fn run() -> Result<(), i32> {
                 return Err(1);
             }
 
+            let canonical_js_path = canonical_path_clean(&js_path);
             let mut cmd = Command::new("node");
+            if find_zod_esm_from_dir(&layout.dist_dir).is_none() {
+                if let Some(zod_esm) = find_zod_esm(&layout, Some(&source_parent)) {
+                    let zod_esm_url = path_to_file_url(&zod_esm);
+                    let loader_path = temp_dir.path().join("riksu_zod_loader.mjs");
+                    let register_path = temp_dir.path().join("riksu_zod_register.mjs");
+                    let loader_src = format!(
+                        "export async function resolve(specifier, context, nextResolve) {{\n  if (specifier === \"zod\") {{\n    return {{ url: {}, shortCircuit: true }};\n  }}\n  return nextResolve(specifier, context);\n}}\n",
+                        json_quote(&zod_esm_url)
+                    );
+                    let register_src = "import { register } from \"node:module\";\nregister(\"./riksu_zod_loader.mjs\", import.meta.url);\n";
+                    if let Err(err) = fs::write(&loader_path, loader_src) {
+                        eprintln!(
+                            "error: failed to write `{}`: {}",
+                            loader_path.display(),
+                            err
+                        );
+                        return Err(1);
+                    }
+                    if let Err(err) = fs::write(&register_path, register_src) {
+                        eprintln!(
+                            "error: failed to write `{}`: {}",
+                            register_path.display(),
+                            err
+                        );
+                        return Err(1);
+                    }
+                    cmd.arg("--import").arg(path_to_file_url(&register_path));
+                }
+            }
             cmd.arg(&run_cli)
-                .arg(&js_path)
+                .arg(&canonical_js_path)
                 .arg("--manifest")
                 .arg(&manifest_path)
                 .arg("--source-dir")
@@ -1547,7 +1851,7 @@ fn run() -> Result<(), i32> {
                 return Ok(());
             }
 
-            match find_replay_cli() {
+            match find_replay_cli(Path::new(trace_path).parent()) {
                 Some(cli_path) => {
                     let mut cmd = Command::new("node");
                     cmd.arg(&cli_path)

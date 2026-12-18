@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { RiksuError, RiksuRuntime, postMcpJsonRpc } from "../dist/index.js";
+import {
+  RiksuError,
+  RiksuRuntime,
+  postMcpJsonRpc,
+  synthesizeFromSchema,
+  z,
+} from "../dist/index.js";
 import { MAX_ARGS_FILE_BYTES, loadArgsFile, parseMcpHeaders } from "../dist/run-cli.js";
 import { loadRiksuWasm } from "../../playground/riksu-wasm.js";
 
@@ -702,6 +708,305 @@ agent EchoOk(model: "gemini-3.5-flash-lite") {
     assert.equal(/C:\\Users|HP ZBook|Desktop\\riksu/i.test(wasmAscii), false, "WASM must not embed local Windows paths");
 
     console.log("[Wave 3 - 6] Verified pre-public security regressions (headers, redirects, redaction, args-file, launcher, LF, WASM)");
+  }
+
+  // =========================================================================
+  // 7. True external-project E2E: stage -> pack -> init -> npm install ->
+  //    check -> run -> build -> replay (isolated temp dir outside repo)
+  // =========================================================================
+  {
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const npmShell = process.platform === "win32";
+    const stageRes = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "stage-npm.mjs")], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    assert.equal(stageRes.status, 0, stageRes.stderr || stageRes.stdout);
+
+    const extRoot = mkdtempSync(path.join(os.tmpdir(), "riksu-ext-e2e-"));
+    try {
+      const packDir = path.join(extRoot, "pack");
+      const projDir = path.join(extRoot, "my-agent");
+      mkdirSync(packDir, { recursive: true });
+      mkdirSync(projDir, { recursive: true });
+
+      const packRes = spawnSync(npmCmd, ["pack", "--pack-destination", packDir], {
+        cwd: path.join(repoRoot, "packages", "riksu"),
+        encoding: "utf8",
+        shell: npmShell,
+      });
+      assert.equal(packRes.status, 0, packRes.stderr || packRes.stdout);
+      const tgzName = packRes.stdout.trim().split(/\r?\n/).pop()?.trim();
+      assert.ok(tgzName && tgzName.endsWith(".tgz"), `unexpected npm pack output: ${packRes.stdout}`);
+      const tgzPath = path.join(packDir, tgzName);
+
+      // Scaffold external project
+      const initRes = spawnSync(riksuBin, ["init", "."], { cwd: projDir, encoding: "utf8" });
+      assert.equal(initRes.status, 0, initRes.stderr);
+
+      for (const expected of ["agent.rk", "input.json", "package.json", ".env.example", ".gitignore"]) {
+        assert.equal(existsSync(path.join(projDir, expected)), true, `missing scaffolded ${expected}`);
+      }
+      const starterInput = JSON.parse(await readFile(path.join(projDir, "input.json"), "utf8"));
+      assert.deepEqual(starterInput, { message: "Hello from Riksu!" });
+
+      const pkgPath = path.join(projDir, "package.json");
+      const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+      assert.equal(pkg.scripts?.run, "riksu run agent.rk --args-file input.json --mock");
+      pkg.dependencies.riksu = `file:${tgzPath.replace(/\\/g, "/")}`;
+      await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+
+      // Clean install from local tarball (omit optional platform pkgs since CI/local hasn't published them yet)
+      const installRes = spawnSync(
+        npmCmd,
+        ["install", "--prefer-offline", "--no-audit", "--no-fund", "--omit=optional"],
+        { cwd: projDir, encoding: "utf8", shell: npmShell },
+      );
+      assert.equal(installRes.status, 0, installRes.stderr || installRes.stdout);
+
+      assert.equal(existsSync(path.join(projDir, "node_modules", "riksu", "runtime", "index.js")), true);
+      assert.equal(existsSync(path.join(projDir, "node_modules", "typescript", "bin", "tsc")), true);
+      const installedZodPkgPath = path.join(projDir, "node_modules", "zod", "package.json");
+      assert.equal(existsSync(installedZodPkgPath), true);
+      const installedZodPkg = JSON.parse(await readFile(installedZodPkgPath, "utf8"));
+      const zodVerParts = String(installedZodPkg.version ?? "").split(".").map(Number);
+      assert.ok(
+        zodVerParts[0] >= 4 &&
+          (zodVerParts[0] > 4 ||
+            zodVerParts[1] > 6 ||
+            (zodVerParts[1] === 6 && zodVerParts[2] >= 6)),
+        `expected installed zod >= 4.6.6, got ${installedZodPkg.version}`,
+      );
+
+      const auditRes = spawnSync(npmCmd, ["audit", "--omit=optional", "--json"], {
+        cwd: projDir,
+        encoding: "utf8",
+        shell: npmShell,
+      });
+      assert.equal(auditRes.status, 0, auditRes.stderr || auditRes.stdout);
+      const auditJson = JSON.parse(auditRes.stdout);
+      assert.equal(
+        auditJson.metadata?.vulnerabilities?.total,
+        0,
+        `expected 0 npm audit vulnerabilities, got: ${JSON.stringify(auditJson.metadata?.vulnerabilities)}`,
+      );
+
+      const cleanEnv = { ...process.env, RIKSU_BIN: riksuBin };
+      delete cleanEnv.RIKSU_RUNTIME_DIR;
+
+      const parseJsonPayload = (stdout) => {
+        const idx = stdout.indexOf("{");
+        assert.ok(idx >= 0, `expected JSON object in stdout, got: ${stdout}`);
+        return JSON.parse(stdout.slice(idx));
+      };
+
+      const checkScriptRes = spawnSync(npmCmd, ["run", "check"], {
+        cwd: projDir,
+        env: cleanEnv,
+        encoding: "utf8",
+        shell: npmShell,
+      });
+      assert.equal(checkScriptRes.status, 0, checkScriptRes.stderr || checkScriptRes.stdout);
+
+      const runScriptRes = spawnSync(npmCmd, ["run", "run"], {
+        cwd: projDir,
+        env: cleanEnv,
+        encoding: "utf8",
+        shell: npmShell,
+      });
+      assert.equal(runScriptRes.status, 0, runScriptRes.stderr || runScriptRes.stdout);
+      assert.equal(/missing TypeScript compiler|could not locate zod \.d\.ts/i.test(runScriptRes.stderr), false);
+      const runScriptJson = parseJsonPayload(runScriptRes.stdout);
+      assert.equal(runScriptJson.ok, true);
+      assert.equal(runScriptJson.agent, "StarterAgent");
+      assert.equal(runScriptJson.method, "triage");
+
+      const buildScriptRes = spawnSync(npmCmd, ["run", "build"], {
+        cwd: projDir,
+        env: cleanEnv,
+        encoding: "utf8",
+        shell: npmShell,
+      });
+      assert.equal(buildScriptRes.status, 0, buildScriptRes.stderr || buildScriptRes.stdout);
+      assert.equal(existsSync(path.join(projDir, "dist", "agent.ts")), true);
+      assert.equal(existsSync(path.join(projDir, "dist", "agent.json")), true);
+      assert.equal(existsSync(path.join(projDir, "dist", "agent.attest.json")), true);
+
+      // Direct installed bin launcher: check -> run --record -> replay --dry-run
+      const installedBin = path.join(projDir, "node_modules", "riksu", "bin", "riksu.mjs");
+      const binCheckRes = spawnSync(process.execPath, [installedBin, "check", "agent.rk"], {
+        cwd: projDir,
+        env: cleanEnv,
+        encoding: "utf8",
+      });
+      assert.equal(binCheckRes.status, 0, binCheckRes.stderr || binCheckRes.stdout);
+
+      const binRunRes = spawnSync(
+        process.execPath,
+        [installedBin, "run", "agent.rk", "--args-file", "input.json", "--mock", "--record", "mock.rktrace"],
+        { cwd: projDir, env: cleanEnv, encoding: "utf8" },
+      );
+      assert.equal(binRunRes.status, 0, binRunRes.stderr || binRunRes.stdout);
+      assert.equal(/missing TypeScript compiler|could not locate zod \.d\.ts/i.test(binRunRes.stderr), false);
+      const binRunJson = JSON.parse(binRunRes.stdout);
+      assert.equal(binRunJson.ok, true);
+      assert.equal(binRunJson.agent, "StarterAgent");
+      assert.equal(binRunJson.method, "triage");
+      assert.equal(existsSync(path.join(projDir, "mock.rktrace")), true);
+
+      const replayRes = spawnSync(process.execPath, [installedBin, "replay", "mock.rktrace", "--dry-run"], {
+        cwd: projDir,
+        env: cleanEnv,
+        encoding: "utf8",
+      });
+      assert.equal(replayRes.status, 0, replayRes.stderr || replayRes.stdout);
+      assert.match(replayRes.stdout, /Replay complete:/);
+
+      // Direct native binary (no launcher, no RIKSU_RUNTIME_DIR) from projDir and nested subdir
+      const directRunRes = spawnSync(
+        riksuBin,
+        ["run", "agent.rk", "--args-file", "input.json", "--mock"],
+        { cwd: projDir, env: cleanEnv, encoding: "utf8" },
+      );
+      assert.equal(directRunRes.status, 0, directRunRes.stderr || directRunRes.stdout);
+      assert.equal(JSON.parse(directRunRes.stdout).ok, true);
+
+      const nestedDir = path.join(projDir, "sub", "nested");
+      mkdirSync(nestedDir, { recursive: true });
+      const nestedRunRes = spawnSync(
+        riksuBin,
+        ["run", "../../agent.rk", "--args-file", "../../input.json", "--mock"],
+        { cwd: nestedDir, env: cleanEnv, encoding: "utf8" },
+      );
+      assert.equal(nestedRunRes.status, 0, nestedRunRes.stderr || nestedRunRes.stdout);
+      assert.equal(JSON.parse(nestedRunRes.stdout).ok, true);
+
+      // Simulate `file:` symlink install where RIKSU_RUNTIME_DIR has no ancestor node_modules
+      const symlinkSimEnv = {
+        ...cleanEnv,
+        RIKSU_RUNTIME_DIR: path.join(repoRoot, "packages", "riksu", "runtime"),
+      };
+      const symlinkSimRes = spawnSync(
+        riksuBin,
+        ["run", "agent.rk", "--args-file", "input.json", "--mock"],
+        { cwd: projDir, env: symlinkSimEnv, encoding: "utf8" },
+      );
+      assert.equal(symlinkSimRes.status, 0, symlinkSimRes.stderr || symlinkSimRes.stdout);
+      assert.equal(JSON.parse(symlinkSimRes.stdout).ok, true);
+    } finally {
+      rmSync(extRoot, { recursive: true, force: true });
+    }
+
+    console.log("[Wave 3 - 7] Verified isolated external-project E2E (stage -> pack -> init -> install -> audit(0) -> check -> run -> build -> replay)");
+  }
+
+  // =========================================================================
+  // 8. Zod v4 synthesizeFromSchema() & dual-ESM duck-type resilience
+  // =========================================================================
+  {
+    const zodV4Cases = [
+      ["object-complex", z.object({
+        plain: z.string(),
+        minStr: z.string().min(12),
+        chainedEmail: z.string().email(),
+        topEmail: z.email(),
+        topUrl: z.url(),
+        topUuid: z.uuid(),
+        num: z.number(),
+        intNum: z.number().int(),
+        minNum: z.number().min(5),
+        gtNum: z.number().gt(5),
+        flag: z.boolean(),
+        lit: z.literal("ok"),
+        litMulti: z.literal(["a", "b"]),
+        enumArr: z.enum(["x", "y"]),
+        enumObj: z.enum({ A: "a", B: "b" }),
+        list: z.array(z.string()),
+        dict: z.record(z.string(), z.number()),
+        pair: z.tuple([z.string(), z.number()]),
+        uni: z.union([z.string(), z.number()]),
+        disc: z.discriminatedUnion("kind", [
+          z.object({ kind: z.literal("alpha"), count: z.number().int() }),
+          z.object({ kind: z.literal("beta"), label: z.string() }),
+        ]),
+        defVal: z.string().default("hi"),
+        defFn: z.string().default(() => "fn_hi"),
+        prefaultVal: z.string().prefault("pre"),
+        opt: z.string().optional(),
+        nilable: z.string().nullable(),
+        caught: z.string().catch("fb"),
+        ro: z.object({ a: z.string() }).readonly(),
+        dt: z.date(),
+        nil: z.null(),
+      })],
+      ["pipe-transform", z.string().transform((s) => s.length)],
+    ];
+
+    for (const [label, schema] of zodV4Cases) {
+      const value = synthesizeFromSchema(schema);
+      const parsed = schema.safeParse(value);
+      assert.equal(
+        parsed.success,
+        true,
+        `synthesizeFromSchema(${label}) failed validation: ${JSON.stringify(parsed.error?.issues)}`,
+      );
+    }
+
+    // Dual-ESM resilience: plain duck-typed Zod v4 `_zod.def` objects (not `instanceof` z.Zod*)
+    const duckSchema = {
+      _zod: {
+        def: {
+          type: "object",
+          shape: {
+            email: { _zod: { def: { type: "string", format: "email" } } },
+            padded: {
+              _zod: {
+                def: {
+                  type: "string",
+                  checks: [{ _zod: { def: { check: "min_length", minimum: 16 } } }],
+                },
+              },
+            },
+            score: {
+              _zod: {
+                def: {
+                  type: "number",
+                  checks: [{ _zod: { def: { check: "greater_than", value: 10, inclusive: false } } }],
+                },
+              },
+            },
+            tags: { _zod: { def: { type: "array", element: { _zod: { def: { type: "string" } } } } } },
+            counts: { _zod: { def: { type: "record", valueType: { _zod: { def: { type: "number" } } } } } },
+            role: { _zod: { def: { type: "enum", entries: { ADMIN: "admin", USER: "user" } } } },
+            kind: { _zod: { def: { type: "literal", values: ["v4", "v3"] } } },
+            preset: { _zod: { def: { type: "default", defaultValue: "ready" } } },
+            piped: {
+              _zod: {
+                def: {
+                  type: "pipe",
+                  in: { _zod: { def: { type: "string" } } },
+                  out: { _zod: { def: { type: "number" } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const duckResult = synthesizeFromSchema(duckSchema);
+    assert.deepEqual(duckResult, {
+      email: "mock@example.com",
+      padded: "mock_padded_____",
+      score: 11,
+      tags: ["mock_tags"],
+      counts: { key: 0 },
+      role: "admin",
+      kind: "v4",
+      preset: "ready",
+      piped: "mock_piped",
+    });
+
+    console.log("[Wave 3 - 8] Verified Zod v4 synthesizeFromSchema() & dual-ESM duck-type resilience");
   }
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });

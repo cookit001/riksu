@@ -146,14 +146,14 @@ export class RiksuRuntime {
   /** Executes a structured LLM prompt validated against `schema` with automatic retries. */
   prompt<T>(
     promptText: string,
-    schema: z.ZodType<T, z.ZodTypeDef, any>,
+    schema: z.ZodType<T>,
     options?: PromptCallOptions,
   ): Promise<T>;
   /** Executes a structured LLM prompt from an options object with automatic retries. */
   prompt<T>(request: PromptRequest<T>): Promise<T>;
   async prompt<T>(
     promptOrRequest: string | PromptRequest<T>,
-    schema?: z.ZodType<T, z.ZodTypeDef, any>,
+    schema?: z.ZodType<T>,
     options: PromptCallOptions = {},
   ): Promise<T> {
     if (typeof promptOrRequest === "string") {

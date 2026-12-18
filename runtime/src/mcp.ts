@@ -212,8 +212,8 @@ export interface McpToolDefinition {
   description?: string;
   paramsSignature?: string;
   returnType?: string;
-  inputSchema?: z.ZodTypeAny;
-  outputSchema?: z.ZodTypeAny;
+  inputSchema?: z.ZodType;
+  outputSchema?: z.ZodType;
 }
 
 export interface McpLockedFunction {
@@ -740,7 +740,7 @@ export interface McpClientOptions {
 
 export interface McpCallOptions<TResult = unknown> {
   riskTier?: RiskTier;
-  outputSchema?: z.ZodType<TResult, z.ZodTypeDef, any>;
+  outputSchema?: z.ZodType<TResult>;
   costUsd?: number;
 }
 
