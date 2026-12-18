@@ -22,12 +22,12 @@ jobs:
             artifact_name: riksu-win32-x64.exe
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             bin_name: riksu
             artifact_name: riksu-darwin-arm64
           - platform: darwin-x64
             target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             bin_name: riksu
             artifact_name: riksu-darwin-x64
           - platform: linux-x64
