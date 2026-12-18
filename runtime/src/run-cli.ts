@@ -44,11 +44,129 @@ interface CliArgs {
   agentClass?: string;
   methodName?: string;
   rawArgs?: unknown;
+  hasInlineArgs: boolean;
+  argsFile?: string;
   mock: boolean;
+  mockMcp: boolean;
+  mcpHeaders: string[];
   tracePath?: string;
   lockfilePath?: string;
   manifestPath?: string;
   sourceDir?: string;
+}
+
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Loads JSON object arguments from disk (stripping UTF-8 BOM if present).
+ */
+export async function loadArgsFile(filePath: string): Promise<Record<string, unknown>> {
+  let raw: string;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RiksuError("INVALID_CLI_ARGS", `Failed to read --args-file "${filePath}": ${msg}`, err);
+  }
+
+  const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(clean) as unknown;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RiksuError("INVALID_CLI_ARGS", `Invalid JSON in --args-file "${filePath}": ${msg}`, err);
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RiksuError(
+      "INVALID_CLI_ARGS",
+      `--args-file "${filePath}" must contain a JSON object at top level`,
+    );
+  }
+
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Parses repeatable `--mcp-header <Name:Value>` flags, validating HTTP header names,
+ * rejecting CR/LF injection, and expanding `$env:VAR` references without leaking values.
+ */
+export function parseMcpHeaders(
+  rawHeaders: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+
+  for (const entry of rawHeaders) {
+    if (entry.includes("\r") || entry.includes("\n")) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        "--mcp-header must not contain CR or LF characters",
+      );
+    }
+
+    const colonIdx = entry.indexOf(":");
+    if (colonIdx < 0) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        "Invalid --mcp-header format; expected Name:Value",
+      );
+    }
+
+    const name = entry.slice(0, colonIdx).trim();
+    if (!name || !HTTP_HEADER_NAME_RE.test(name)) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        `Invalid HTTP header name "${name}" in --mcp-header`,
+      );
+    }
+
+    const rawValue = entry.slice(colonIdx + 1).trim();
+    let expandedValue = "";
+    let cursor = 0;
+
+    while (cursor < rawValue.length) {
+      const refIdx = rawValue.indexOf("$env:", cursor);
+      if (refIdx < 0) {
+        expandedValue += rawValue.slice(cursor);
+        break;
+      }
+
+      expandedValue += rawValue.slice(cursor, refIdx);
+      const afterPrefix = rawValue.slice(refIdx + 5);
+      const match = /^([A-Za-z_][A-Za-z0-9_]*)/.exec(afterPrefix);
+      if (!match || !match[1]) {
+        throw new RiksuError(
+          "INVALID_MCP_HEADER_ENV_REF",
+          `Invalid empty or malformed $env: reference in --mcp-header "${name}"`,
+        );
+      }
+
+      const varName = match[1];
+      const envVal = env[varName];
+      if (envVal === undefined) {
+        throw new RiksuError(
+          "UNSET_MCP_HEADER_ENV_VAR",
+          `--mcp-header "${name}" references unset environment variable "${varName}"`,
+        );
+      }
+
+      expandedValue += envVal;
+      cursor = refIdx + 5 + varName.length;
+    }
+
+    if (expandedValue.includes("\r") || expandedValue.includes("\n")) {
+      throw new RiksuError(
+        "INVALID_MCP_HEADER",
+        `Expanded value for --mcp-header "${name}" contains forbidden CR or LF characters`,
+      );
+    }
+
+    out[name] = expandedValue;
+  }
+
+  return out;
 }
 
 /**
@@ -185,14 +303,18 @@ function parseCliArgs(argv: string[]): CliArgs {
   const agentPath = argv[0];
   if (!agentPath) {
     throw new Error(
-      "Usage: run-cli <agent.js> [--agent <ClassName>] [--fn <method>] [--args <json>] [--mock] [--record <out.rktrace>] [--lock <riksu.lock>] [--manifest <agent.json>] [--source-dir <dir>]",
+      "Usage: run-cli <agent.js> [--agent <ClassName>] [--fn <method>] [--args <json> | --args-file <path.json>] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--record <out.rktrace>] [--lock <riksu.lock>] [--manifest <agent.json>] [--source-dir <dir>]",
     );
   }
 
   let agentClass: string | undefined;
   let methodName: string | undefined;
   let rawArgs: unknown = undefined;
+  let hasInlineArgs = false;
+  let argsFile: string | undefined;
   let mock = false;
+  let mockMcp = false;
+  const mcpHeaders: string[] = [];
   let tracePath: string | undefined;
   let lockfilePath: string | undefined;
   let manifestPath: string | undefined;
@@ -205,10 +327,31 @@ function parseCliArgs(argv: string[]): CliArgs {
     } else if (flag === "--fn" || flag === "--method") {
       methodName = argv[++i];
     } else if (flag === "--args") {
-      const raw = argv[++i] ?? "{}";
+      const raw = argv[++i];
+      if (raw === undefined) {
+        throw new RiksuError("INVALID_CLI_ARGS", "--args requires a JSON payload");
+      }
+      hasInlineArgs = true;
       rawArgs = JSON.parse(raw) as unknown;
+    } else if (flag === "--args-file") {
+      const fileArg = argv[++i];
+      if (!fileArg) {
+        throw new RiksuError("INVALID_CLI_ARGS", "--args-file requires a JSON file path");
+      }
+      if (argsFile !== undefined) {
+        throw new RiksuError("INVALID_CLI_ARGS", "--args-file cannot be specified more than once");
+      }
+      argsFile = fileArg;
     } else if (flag === "--mock") {
       mock = true;
+    } else if (flag === "--mock-mcp") {
+      mockMcp = true;
+    } else if (flag === "--mcp-header") {
+      const headerArg = argv[++i];
+      if (headerArg === undefined) {
+        throw new RiksuError("INVALID_MCP_HEADER", "--mcp-header requires a Name:Value argument");
+      }
+      mcpHeaders.push(headerArg);
     } else if (flag === "--record" || flag === "--trace") {
       tracePath = argv[++i];
     } else if (flag === "--lock" || flag === "--lockfile") {
@@ -222,12 +365,20 @@ function parseCliArgs(argv: string[]): CliArgs {
     }
   }
 
+  if (hasInlineArgs && argsFile !== undefined) {
+    throw new RiksuError("INVALID_CLI_ARGS", "--args and --args-file are mutually exclusive");
+  }
+
   return {
     agentPath,
     agentClass,
     methodName,
     rawArgs,
+    hasInlineArgs,
+    argsFile,
     mock,
+    mockMcp,
+    mcpHeaders,
     tracePath,
     lockfilePath,
     manifestPath,
@@ -339,6 +490,8 @@ async function main(): Promise<void> {
   }
   await loadDotEnv();
   const cli = parseCliArgs(process.argv.slice(2));
+  const rawArgs = cli.argsFile ? await loadArgsFile(cli.argsFile) : cli.rawArgs;
+  const mcpHeaders = parseMcpHeaders(cli.mcpHeaders, process.env);
   const absPath = path.resolve(cli.agentPath);
   const agentDir = path.dirname(absPath);
 
@@ -379,7 +532,8 @@ async function main(): Promise<void> {
     model: cli.mock ? "mock" : (agentMeta?.model ?? "default"),
     budget,
     llm,
-    mockMode: cli.mock,
+    headers: Object.keys(mcpHeaders).length > 0 ? mcpHeaders : undefined,
+    mockMode: cli.mock || cli.mockMcp,
     traceRecorder,
     lockfile,
     onApprovalRequired: cli.mock
@@ -393,13 +547,13 @@ async function main(): Promise<void> {
 
   let resolvedArgs: unknown[];
   if (methodMeta) {
-    resolvedArgs = resolveMethodArgs(methodMeta.params, cli.rawArgs, process.env);
-  } else if (cli.rawArgs !== undefined && (cli.rawArgs === null || typeof cli.rawArgs !== "object")) {
+    resolvedArgs = resolveMethodArgs(methodMeta.params, rawArgs, process.env);
+  } else if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object")) {
     throw new RiksuError("INVALID_CLI_ARGS", "--args must be a JSON object or JSON array");
-  } else if (Array.isArray(cli.rawArgs)) {
-    resolvedArgs = cli.rawArgs;
-  } else if (cli.rawArgs && typeof cli.rawArgs === "object") {
-    resolvedArgs = Object.values(cli.rawArgs as Record<string, unknown>);
+  } else if (Array.isArray(rawArgs)) {
+    resolvedArgs = rawArgs;
+  } else if (rawArgs && typeof rawArgs === "object") {
+    resolvedArgs = Object.values(rawArgs as Record<string, unknown>);
   } else {
     resolvedArgs = [];
   }

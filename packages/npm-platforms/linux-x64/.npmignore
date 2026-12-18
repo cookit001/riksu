@@ -1,0 +1,1 @@
+# Intentionally empty so npm pack uses package.json "files" instead of root .gitignore

@@ -5,3 +5,10 @@ out/
 .env
 *.rktrace
 .env.*
+packages/riksu/runtime/
+packages/riksu/LICENSE-MIT
+packages/riksu/LICENSE-APACHE
+packages/riksu/README.md
+packages/npm-platforms/*/bin/
+packages/npm-platforms/*/LICENSE-MIT
+packages/npm-platforms/*/LICENSE-APACHE

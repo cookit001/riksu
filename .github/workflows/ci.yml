@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust:
+    name: Rust Compiler, Tests & WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check all Rust targets
+        run: cargo check --all-targets
+
+      - name: Run Rust test suite
+        run: cargo test
+
+      - name: Verify crates.io package manifest
+        run: cargo package --manifest-path compiler/Cargo.toml --allow-dirty --list
+
+      - name: Verify WASM build
+        run: cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
+
+  runtime:
+    name: TypeScript Runtime & npm Staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: runtime/package-lock.json
+
+      - name: Build Rust riksu CLI binary
+        run: cargo build --bin riksu
+
+      - name: Install runtime dependencies
+        working-directory: runtime
+        run: npm ci
+
+      - name: Typecheck, build, and test runtime
+        working-directory: runtime
+        run: npm run typecheck && npm run build && npm test
+
+      - name: Stage npm package and verify tarball contents
+        run: |
+          node scripts/stage-npm.mjs
+          cd packages/riksu
+          npm pack --dry-run

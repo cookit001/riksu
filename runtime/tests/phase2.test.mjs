@@ -282,11 +282,11 @@ try {
   assert.match(verifyOut, /VERIFIED:/);
   assert.match(verifyOut, /mode=hmac-sha256-symmetric/);
 
-  // Map @riksu/runtime import to dist/index.js for run-cli --mock verification
+  // Map riksu/runtime (or legacy @riksu/runtime) import to dist/index.js for run-cli --mock verification
   const compiledTsPath = path.join(buildDir, "cascade_agent.ts");
   const tsText = await readFile(compiledTsPath, "utf8");
   const mappedTs = tsText.replace(
-    /from "@riksu\/runtime";/g,
+    /from "(?:riksu\/runtime|@riksu\/runtime)";/g,
     `from ${JSON.stringify(path.join(runtimeRoot, "dist", "index.js").replace(/\\/g, "/"))};`,
   );
   await writeFile(compiledTsPath, mappedTs, "utf8");

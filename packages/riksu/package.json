@@ -1,0 +1,52 @@
+{
+  "name": "riksu",
+  "version": "0.1.5",
+  "description": "Statically-checked, security-first compiler and runtime for autonomous AI agents",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cookit001/riksu.git"
+  },
+  "homepage": "https://github.com/cookit001/riksu",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "riksu": "./bin/riksu.mjs"
+  },
+  "main": "./runtime/index.js",
+  "types": "./runtime/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./runtime/index.d.ts",
+      "import": "./runtime/index.js"
+    },
+    "./runtime": {
+      "types": "./runtime/index.d.ts",
+      "import": "./runtime/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin/",
+    "runtime/",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md"
+  ],
+  "dependencies": {
+    "typescript": "^5.7.3",
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "@riksu-lang/win32-x64": "0.1.5",
+    "@riksu-lang/darwin-arm64": "0.1.5",
+    "@riksu-lang/darwin-x64": "0.1.5",
+    "@riksu-lang/linux-x64": "0.1.5",
+    "@riksu-lang/linux-arm64": "0.1.5"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -44,6 +44,7 @@ export interface RiksuRuntimeOptions {
   timeoutMs?: number;
   headers?: Record<string, string>;
   mockMode?: boolean;
+  mockMcp?: boolean;
   traceRecorder?: TraceRecorder;
   mcpBeforeCall?: McpBeforeCallHook;
 }
@@ -83,7 +84,7 @@ export class RiksuRuntime {
     this.lockfile = options.lockfile;
     this.timeoutMs = options.timeoutMs;
     this.headers = options.headers ? { ...options.headers } : undefined;
-    this.mockMode = options.mockMode;
+    this.mockMode = options.mockMode ?? options.mockMcp;
     this.traceRecorder = options.traceRecorder;
     this.mcpBeforeCall = options.mcpBeforeCall;
     if (isCascadeLlmProvider(baseLlm)) {

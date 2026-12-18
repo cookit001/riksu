@@ -2,7 +2,7 @@ import type { ZodError } from "zod";
 import type { ApprovalCheckpoint } from "./approval.js";
 import type { RiskTier } from "./mcp.js";
 
-/** Base error class for all runtime failures in `@riksu/runtime`. */
+/** Base error class for all runtime failures in `riksu/runtime`. */
 export class RiksuError extends Error {
   readonly code: string;
 

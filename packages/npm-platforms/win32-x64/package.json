@@ -1,0 +1,24 @@
+{
+  "name": "@riksu-lang/win32-x64",
+  "version": "0.1.5",
+  "description": "Prebuilt Windows x64 native binary for the Riksu compiler and CLI",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cookit001/riksu.git"
+  },
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

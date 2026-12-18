@@ -1,0 +1,13 @@
+.git
+target
+node_modules
+runtime/dist
+runtime/node_modules
+packages/riksu/node_modules
+packages/riksu/runtime
+packages/npm-platforms/*/bin
+out
+*.rktrace
+.env
+.env.*
+playground/wasm/target

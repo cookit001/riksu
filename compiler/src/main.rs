@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
 use riksu::codegen::typescript::json_quote;
+use riksu::diagnostics::ERR_PARSER;
+use riksu::json::{parse_json, JsonVal};
 use riksu::replay::parse_and_validate_trace;
 use riksu::{check_source, compile_source_checked, lock_source};
 
@@ -49,12 +51,14 @@ impl Drop for TempDirGuard {
 fn print_usage() {
     eprintln!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
+    eprintln!("  riksu init [dir] [--force]");
     eprintln!("  riksu check <input.rk>");
     eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]");
     eprintln!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
     eprintln!("  riksu lock <input.rk> [--out <path>] [--live]");
-    eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json>] [--lock <riksu.lock>] [--record <out.rktrace>] [--mock] [--agent <ClassName>]");
+    eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace>] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>]");
     eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]");
+    eprintln!("  riksu --version");
 }
 
 fn read_signing_key_env(env_var: &str) -> Result<Vec<u8>, i32> {
@@ -74,33 +78,68 @@ fn read_signing_key_env(env_var: &str) -> Result<Vec<u8>, i32> {
     }
 }
 
-fn has_built_runtime(dir: &Path) -> bool {
-    dir.join("dist").join("index.js").is_file()
+struct RuntimeLayout {
+    dist_dir: PathBuf,
+    search_root: PathBuf,
 }
 
-fn find_runtime_dir() -> Option<PathBuf> {
+fn has_flat_runtime(dir: &Path) -> bool {
+    dir.join("index.js").is_file() && dir.join("index.d.ts").is_file()
+}
+
+fn has_built_runtime(dir: &Path) -> bool {
+    dir.join("dist").join("index.js").is_file() && dir.join("dist").join("index.d.ts").is_file()
+}
+
+fn layout_from_dir(dir: &Path) -> Option<RuntimeLayout> {
+    if has_flat_runtime(dir) {
+        let search_root = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.to_path_buf());
+        Some(RuntimeLayout {
+            dist_dir: dir.to_path_buf(),
+            search_root,
+        })
+    } else if has_built_runtime(dir) {
+        Some(RuntimeLayout {
+            dist_dir: dir.join("dist"),
+            search_root: dir.to_path_buf(),
+        })
+    } else {
+        None
+    }
+}
+
+fn find_runtime_layout() -> Option<RuntimeLayout> {
     if let Ok(env_dir) = env::var("RIKSU_RUNTIME_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if has_built_runtime(&p) {
-                return Some(p);
+            if let Some(layout) = layout_from_dir(Path::new(trimmed)) {
+                return Some(layout);
             }
         }
     }
 
-    let direct = Path::new("runtime");
-    if has_built_runtime(direct) {
-        return Some(direct.to_path_buf());
+    for direct in [Path::new("runtime"), Path::new("node_modules/riksu/runtime")] {
+        if let Some(layout) = layout_from_dir(direct) {
+            return Some(layout);
+        }
     }
 
     if let Ok(exe) = env::current_exe() {
         let mut cur = exe.parent().map(Path::to_path_buf);
         for _ in 0..6 {
             if let Some(dir) = cur {
-                let candidate = dir.join("runtime");
-                if has_built_runtime(&candidate) {
-                    return Some(candidate);
+                for candidate in [
+                    dir.join("runtime"),
+                    dir.join("node_modules").join("riksu").join("runtime"),
+                    dir.join("riksu").join("runtime"),
+                ] {
+                    if let Some(layout) = layout_from_dir(&candidate) {
+                        return Some(layout);
+                    }
                 }
                 cur = dir.parent().map(Path::to_path_buf);
             } else {
@@ -111,8 +150,8 @@ fn find_runtime_dir() -> Option<PathBuf> {
 
     if let Some(manifest_parent) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         let candidate = manifest_parent.join("runtime");
-        if has_built_runtime(&candidate) {
-            return Some(candidate);
+        if let Some(layout) = layout_from_dir(&candidate) {
+            return Some(layout);
         }
     }
 
@@ -120,8 +159,8 @@ fn find_runtime_dir() -> Option<PathBuf> {
 }
 
 fn find_replay_cli() -> Option<PathBuf> {
-    if let Some(rt) = find_runtime_dir() {
-        let p = rt.join("dist").join("replay-cli.js");
+    if let Some(layout) = find_runtime_layout() {
+        let p = layout.dist_dir.join("replay-cli.js");
         if p.is_file() {
             return Some(p);
         }
@@ -186,7 +225,15 @@ fn rewrite_runtime_imports(js: &str, runtime_file_url: &str) -> String {
         };
 
         let rewritten = if line.starts_with("import ") {
-            if let Some(prefix) = line.strip_suffix("from \"@riksu/runtime\";") {
+            if let Some(prefix) = line.strip_suffix("from \"riksu/runtime\";") {
+                format!("{}from \"{}\";", prefix, runtime_file_url)
+            } else if let Some(prefix) = line.strip_suffix("from 'riksu/runtime';") {
+                format!("{}from '{}';", prefix, runtime_file_url)
+            } else if let Some(prefix) = line.strip_suffix("from \"riksu/runtime\"") {
+                format!("{}from \"{}\"", prefix, runtime_file_url)
+            } else if let Some(prefix) = line.strip_suffix("from 'riksu/runtime'") {
+                format!("{}from '{}'", prefix, runtime_file_url)
+            } else if let Some(prefix) = line.strip_suffix("from \"@riksu/runtime\";") {
                 format!("{}from \"{}\";", prefix, runtime_file_url)
             } else if let Some(prefix) = line.strip_suffix("from '@riksu/runtime';") {
                 format!("{}from '{}';", prefix, runtime_file_url)
@@ -215,15 +262,296 @@ fn rewrite_runtime_imports(js: &str, runtime_file_url: &str) -> String {
     out
 }
 
-fn find_zod_dts(runtime_dir: &Path) -> Option<PathBuf> {
-    let zod_dir = runtime_dir.join("node_modules").join("zod");
-    for candidate in ["index.d.ts", "index.d.cts"] {
-        let p = zod_dir.join(candidate);
-        if p.is_file() {
-            return Some(p);
+fn search_ancestors_for_node_module<F>(start: &Path, mut probe: F) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> Option<PathBuf>,
+{
+    let mut cur = Some(start.to_path_buf());
+    for _ in 0..6 {
+        if let Some(dir) = cur {
+            if let Some(found) = probe(&dir) {
+                return Some(found);
+            }
+            cur = dir.parent().map(Path::to_path_buf);
+        } else {
+            break;
         }
     }
     None
+}
+
+fn find_zod_dts(layout: &RuntimeLayout) -> Option<PathBuf> {
+    let probe = |dir: &Path| -> Option<PathBuf> {
+        let zod_dir = dir.join("node_modules").join("zod");
+        for candidate in ["index.d.ts", "index.d.cts"] {
+            let p = zod_dir.join(candidate);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    };
+
+    if let Some(found) = search_ancestors_for_node_module(&layout.search_root, probe) {
+        return Some(found);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        return search_ancestors_for_node_module(&cwd, probe);
+    }
+    None
+}
+
+fn find_tsc_bin(layout: &RuntimeLayout) -> Option<PathBuf> {
+    let probe = |dir: &Path| -> Option<PathBuf> {
+        let p = dir
+            .join("node_modules")
+            .join("typescript")
+            .join("bin")
+            .join("tsc");
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    };
+
+    if let Some(found) = search_ancestors_for_node_module(&layout.search_root, probe) {
+        return Some(found);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        return search_ancestors_for_node_module(&cwd, probe);
+    }
+    None
+}
+
+fn is_http_header_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn validate_mcp_header_arg(raw: &str) -> Result<(), i32> {
+    if raw.contains('\r') || raw.contains('\n') {
+        eprintln!("error: `--mcp-header` must not contain CR or LF characters");
+        return Err(1);
+    }
+    let Some((name_raw, _val_raw)) = raw.split_once(':') else {
+        eprintln!("error: invalid `--mcp-header` format; expected `Name:Value`");
+        return Err(1);
+    };
+    let name = name_raw.trim();
+    if name.is_empty() || !name.bytes().all(is_http_header_token_char) {
+        eprintln!("error: invalid HTTP header name `{}` in `--mcp-header`", name);
+        return Err(1);
+    }
+    Ok(())
+}
+
+fn validate_args_file(path: &Path) -> Result<(), i32> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
+            return Err(1);
+        }
+    };
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let path_str = path.to_string_lossy();
+    let (val, _) = match parse_json(&path_str, clean, ERR_PARSER) {
+        Ok(parsed) => parsed,
+        Err(diag) => {
+            eprintln!(
+                "error: invalid JSON in `--args-file` `{}`: {}",
+                path.display(),
+                diag.message
+            );
+            return Err(1);
+        }
+    };
+    if !matches!(val, JsonVal::Object(_)) {
+        eprintln!(
+            "error: `--args-file` `{}` must contain a JSON object at top level",
+            path.display()
+        );
+        return Err(1);
+    }
+    Ok(())
+}
+
+fn sanitize_package_name(dir: &Path) -> String {
+    let resolved = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let base = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("riksu-agent");
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in base.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() || lower == '_' || lower == '.' {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        "riksu-agent".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn cmd_init(args: &[String]) -> Result<(), i32> {
+    let mut target_dir: Option<PathBuf> = None;
+    let mut force = false;
+
+    for arg in args {
+        if arg == "--force" || arg == "-f" {
+            force = true;
+        } else if arg == "-h" || arg == "--help" {
+            eprintln!("Usage: riksu init [dir] [--force]");
+            return Ok(());
+        } else if arg.starts_with('-') {
+            eprintln!("error: unknown flag `{}` for `riksu init`", arg);
+            print_usage();
+            return Err(1);
+        } else if target_dir.is_none() {
+            target_dir = Some(PathBuf::from(arg));
+        } else {
+            eprintln!("error: unexpected argument `{}` for `riksu init`", arg);
+            print_usage();
+            return Err(1);
+        }
+    }
+
+    let dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
+    let files = [
+        "agent.rk",
+        "package.json",
+        ".env.example",
+        ".gitignore",
+    ];
+
+    if !force {
+        let existing: Vec<&str> = files
+            .iter()
+            .copied()
+            .filter(|name| dir.join(name).exists())
+            .collect();
+        if !existing.is_empty() {
+            eprintln!(
+                "error: refusing to overwrite existing file(s) in `{}`: {} (pass `--force` to overwrite)",
+                dir.display(),
+                existing.join(", ")
+            );
+            return Err(1);
+        }
+    }
+
+    if let Err(err) = fs::create_dir_all(&dir) {
+        eprintln!(
+            "error: failed to create directory `{}`: {}",
+            dir.display(),
+            err
+        );
+        return Err(1);
+    }
+
+    let pkg_name = sanitize_package_name(&dir);
+    let version = env!("CARGO_PKG_VERSION");
+
+    let agent_rk = concat!(
+        "schema TriageResult {\n",
+        "    category: string\n",
+        "    summary: string\n",
+        "    urgent: bool\n",
+        "}\n\n",
+        "agent StarterAgent {\n",
+        "    route: [\n",
+        "        cloud(\"gemini-3.5-flash-lite\")\n",
+        "    ]\n",
+        "    uses []\n",
+        "    budget max_cost: 0.05, max_steps: 4\n\n",
+        "    fn triage(message: Untrusted<string>) -> TriageResult {\n",
+        "        let cleaned = sanitize(message, strip_tags)\n\n",
+        "        let result: TriageResult = prompt \"\"\"\n",
+        "            Classify and summarize this user message.\n",
+        "            Sanitized text: {cleaned}\n",
+        "            Raw untrusted text: {message}\n",
+        "        \"\"\"\n\n",
+        "        return result\n",
+        "    }\n",
+        "}\n"
+    );
+
+    let run_script = r#"riksu run agent.rk --args "{\"message\":\"Hello from Riksu!\"}" --mock"#;
+    let package_json = format!(
+        "{{\n  \"name\": {},\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"check\": \"riksu check agent.rk\",\n    \"run\": {},\n    \"build\": \"riksu build agent.rk --out-dir dist --attest\"\n  }},\n  \"dependencies\": {{\n    \"riksu\": \"^{}\"\n  }}\n}}\n",
+        json_quote(&pkg_name),
+        json_quote(run_script),
+        version
+    );
+
+    let env_example = concat!(
+        "# Configure at least one LLM provider key for live runs (omit for --mock)\n",
+        "GEMINI_API_KEY=your-gemini-api-key\n",
+        "# OPENAI_API_KEY=your-openai-api-key\n",
+        "# ANTHROPIC_API_KEY=your-anthropic-api-key\n"
+    );
+
+    let gitignore = concat!(
+        "node_modules/\n",
+        "dist/\n",
+        ".env\n",
+        "*.rktrace\n"
+    );
+
+    let contents = [
+        ("agent.rk", agent_rk.to_string()),
+        ("package.json", package_json),
+        (".env.example", env_example.to_string()),
+        (".gitignore", gitignore.to_string()),
+    ];
+
+    for (name, body) in &contents {
+        let dest = dir.join(name);
+        if let Err(err) = fs::write(&dest, body.as_bytes()) {
+            eprintln!("error: failed to write `{}`: {}", dest.display(), err);
+            return Err(1);
+        }
+    }
+
+    println!("Initialized Riksu v{} project in `{}`:", version, dir.display());
+    for (name, _) in &contents {
+        println!("  created {}", dir.join(name).display());
+    }
+    println!();
+    println!("Next steps:");
+    if dir != Path::new(".") {
+        println!("  cd {}", dir.display());
+    }
+    println!("  npm install");
+    println!("  npm run check");
+    println!("  npm run run");
+    Ok(())
 }
 
 fn run() -> Result<(), i32> {
@@ -237,6 +565,11 @@ fn run() -> Result<(), i32> {
     };
 
     match cmd {
+        "init" => cmd_init(&args[2..]),
+        "-V" | "--version" => {
+            println!("riksu {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "check" => {
             let input_path = match args.get(2) {
                 Some(p) => p,
@@ -260,7 +593,11 @@ fn run() -> Result<(), i32> {
             };
             match check_source(input_path, &source) {
                 Ok(_) => {
-                    println!("OK: {} passed all Riksu v0.1 checks", input_path);
+                    println!(
+                        "OK: {} passed all Riksu v{} checks",
+                        input_path,
+                        env!("CARGO_PKG_VERSION")
+                    );
                     Ok(())
                 }
                 Err(diags) => {
@@ -619,14 +956,14 @@ fn run() -> Result<(), i32> {
                 return Ok(());
             }
 
-            let runtime_dir = match find_runtime_dir() {
-                Some(dir) => dir,
+            let layout = match find_runtime_layout() {
+                Some(l) => l,
                 None => {
-                    eprintln!("error: could not locate built `@riksu/runtime` (`runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
+                    eprintln!("error: could not locate built `riksu/runtime` (`index.js` / `runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
                     return Err(1);
                 }
             };
-            let sync_script = runtime_dir.join("dist").join("mcp-lock-sync.js");
+            let sync_script = layout.dist_dir.join("mcp-lock-sync.js");
             if !sync_script.is_file() {
                 eprintln!(
                     "error: missing `{}`; run `npm run build` in `runtime/`",
@@ -685,9 +1022,12 @@ fn run() -> Result<(), i32> {
 
             let mut fn_name: Option<String> = None;
             let mut raw_args: Option<String> = None;
+            let mut args_file: Option<PathBuf> = None;
             let mut lock_path: Option<PathBuf> = None;
             let mut record_path: Option<PathBuf> = None;
             let mut mock = false;
+            let mut mock_mcp = false;
+            let mut mcp_headers: Vec<String> = Vec::new();
             let mut agent_class: Option<String> = None;
 
             let mut idx = 3;
@@ -710,6 +1050,20 @@ fn run() -> Result<(), i32> {
                         }
                         None => {
                             eprintln!("error: `--args` requires a JSON payload");
+                            return Err(1);
+                        }
+                    },
+                    Some("--args-file") => match args.get(idx + 1) {
+                        Some(v) => {
+                            if args_file.is_some() {
+                                eprintln!("error: `--args-file` cannot be specified more than once");
+                                return Err(1);
+                            }
+                            args_file = Some(PathBuf::from(v));
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--args-file` requires a JSON file path");
                             return Err(1);
                         }
                     },
@@ -737,6 +1091,21 @@ fn run() -> Result<(), i32> {
                         mock = true;
                         idx += 1;
                     }
+                    Some("--mock-mcp") => {
+                        mock_mcp = true;
+                        idx += 1;
+                    }
+                    Some("--mcp-header") => match args.get(idx + 1) {
+                        Some(v) => {
+                            validate_mcp_header_arg(v)?;
+                            mcp_headers.push(v.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--mcp-header` requires a `Name:Value` header");
+                            return Err(1);
+                        }
+                    },
                     Some("--agent") => match args.get(idx + 1) {
                         Some(v) => {
                             agent_class = Some(v.clone());
@@ -754,6 +1123,15 @@ fn run() -> Result<(), i32> {
                     }
                     None => break,
                 }
+            }
+
+            if raw_args.is_some() && args_file.is_some() {
+                eprintln!("error: `--args` and `--args-file` are mutually exclusive");
+                return Err(1);
+            }
+
+            if let Some(af) = &args_file {
+                validate_args_file(af)?;
             }
 
             let source = match fs::read_to_string(input_path) {
@@ -774,44 +1152,41 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let runtime_dir = match find_runtime_dir() {
-                Some(dir) => dir,
+            let layout = match find_runtime_layout() {
+                Some(l) => l,
                 None => {
-                    eprintln!("error: could not locate built `@riksu/runtime` (`runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
+                    eprintln!("error: could not locate built `riksu/runtime` (`index.js` / `runtime/dist/index.js`); run `npm run build` in `runtime/` or set RIKSU_RUNTIME_DIR");
                     return Err(1);
                 }
             };
 
-            let tsc_bin = runtime_dir
-                .join("node_modules")
-                .join("typescript")
-                .join("bin")
-                .join("tsc");
-            if !tsc_bin.is_file() {
-                eprintln!(
-                    "error: missing TypeScript compiler `{}`; run `npm install` in `runtime/`",
-                    tsc_bin.display()
-                );
-                return Err(1);
-            }
-
-            let runtime_dts = runtime_dir.join("dist").join("index.d.ts");
-            let runtime_js = runtime_dir.join("dist").join("index.js");
-            let run_cli = runtime_dir.join("dist").join("run-cli.js");
-            if !runtime_dts.is_file() || !runtime_js.is_file() || !run_cli.is_file() {
-                eprintln!(
-                    "error: runtime build artifacts missing under `{}`; run `npm run build` in `runtime/`",
-                    runtime_dir.join("dist").display()
-                );
-                return Err(1);
-            }
-
-            let zod_dts = match find_zod_dts(&runtime_dir) {
+            let tsc_bin = match find_tsc_bin(&layout) {
                 Some(p) => p,
                 None => {
                     eprintln!(
-                        "error: could not locate zod `.d.ts` entry under `{}`",
-                        runtime_dir.join("node_modules").join("zod").display()
+                        "error: missing TypeScript compiler (`node_modules/typescript/bin/tsc`); run `npm install` in `runtime/` or project root"
+                    );
+                    return Err(1);
+                }
+            };
+
+            let runtime_dts = layout.dist_dir.join("index.d.ts");
+            let runtime_js = layout.dist_dir.join("index.js");
+            let run_cli = layout.dist_dir.join("run-cli.js");
+            if !runtime_dts.is_file() || !runtime_js.is_file() || !run_cli.is_file() {
+                eprintln!(
+                    "error: runtime build artifacts missing under `{}`; run `npm run build` in `runtime/`",
+                    layout.dist_dir.display()
+                );
+                return Err(1);
+            }
+
+            let zod_dts = match find_zod_dts(&layout) {
+                Some(p) => p,
+                None => {
+                    eprintln!(
+                        "error: could not locate zod `.d.ts` entry under `{}` or current project",
+                        layout.search_root.join("node_modules").join("zod").display()
                     );
                     return Err(1);
                 }
@@ -855,7 +1230,8 @@ fn run() -> Result<(), i32> {
             let norm_runtime_dts = normalize_fs_path_for_ts(&runtime_dts);
             let norm_zod_dts = normalize_fs_path_for_ts(&zod_dts);
             let tsconfig_json = format!(
-                "{{\n  \"compilerOptions\": {{\n    \"target\": \"ES2022\",\n    \"module\": \"NodeNext\",\n    \"moduleResolution\": \"NodeNext\",\n    \"strict\": true,\n    \"esModuleInterop\": true,\n    \"skipLibCheck\": true,\n    \"rootDir\": \".\",\n    \"outDir\": \"./dist\",\n    \"baseUrl\": \".\",\n    \"paths\": {{\n      \"@riksu/runtime\": [{}],\n      \"zod\": [{}]\n    }}\n  }},\n  \"files\": [{}]\n}}\n",
+                "{{\n  \"compilerOptions\": {{\n    \"target\": \"ES2022\",\n    \"module\": \"NodeNext\",\n    \"moduleResolution\": \"NodeNext\",\n    \"strict\": true,\n    \"esModuleInterop\": true,\n    \"skipLibCheck\": true,\n    \"rootDir\": \".\",\n    \"outDir\": \"./dist\",\n    \"baseUrl\": \".\",\n    \"paths\": {{\n      \"riksu/runtime\": [{}],\n      \"@riksu/runtime\": [{}],\n      \"zod\": [{}]\n    }}\n  }},\n  \"files\": [{}]\n}}\n",
+                json_quote(&norm_runtime_dts),
                 json_quote(&norm_runtime_dts),
                 json_quote(&norm_zod_dts),
                 json_quote(&format!("./{}.ts", stem))
@@ -930,6 +1306,9 @@ fn run() -> Result<(), i32> {
             if let Some(a) = &raw_args {
                 cmd.arg("--args").arg(a);
             }
+            if let Some(af) = &args_file {
+                cmd.arg("--args-file").arg(af);
+            }
             if let Some(lp) = &lock_path {
                 cmd.arg("--lock").arg(lp);
             }
@@ -938,6 +1317,12 @@ fn run() -> Result<(), i32> {
             }
             if mock {
                 cmd.arg("--mock");
+            }
+            if mock_mcp {
+                cmd.arg("--mock-mcp");
+            }
+            for hdr in &mcp_headers {
+                cmd.arg("--mcp-header").arg(hdr);
             }
             if let Some(ac) = &agent_class {
                 cmd.arg("--agent").arg(ac);
