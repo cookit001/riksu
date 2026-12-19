@@ -1,0 +1,82 @@
+name: Deploy Playground to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "compiler/**"
+      - "playground/**"
+      - "scripts/build-wasm.mjs"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build WASM & Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "playground/wasm -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: playground/package-lock.json
+
+      - name: Build WASM binary and scan for path leaks
+        run: node scripts/build-wasm.mjs
+
+      - name: Install, audit, typecheck, and build playground
+        working-directory: playground
+        run: |
+          set -euo pipefail
+          npm ci
+          npm audit --audit-level=low
+          npm run typecheck
+          npm run build
+
+      - name: Verify required Pages build artifacts
+        run: |
+          set -euo pipefail
+          test -s playground/dist/index.html
+          test -f playground/dist/.nojekyll
+          test -s playground/dist/og-card.png
+          test -s playground/dist/favicon.svg
+          shopt -s nullglob
+          wasm_files=(playground/dist/assets/*.wasm)
+          test "${#wasm_files[@]}" -ge 1
+          test -s "${wasm_files[0]}"
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: playground/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

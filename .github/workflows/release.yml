@@ -79,9 +79,14 @@ jobs:
           targets: wasm32-unknown-unknown
 
       - name: Build riksu_wasm.wasm
-        env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/riksu"
+        shell: bash
         run: |
+          CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f%s\x1f%s' \
+            "--remap-path-prefix=${HOME}=/user" \
+            "--remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+            "--remap-path-prefix=${{ github.workspace }}=/riksu")"
+          unset RUSTFLAGS
           cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
           mkdir -p dist-wasm
           cp playground/wasm/target/wasm32-unknown-unknown/release/riksu_wasm.wasm dist-wasm/riksu_wasm.wasm

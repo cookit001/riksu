@@ -7,7 +7,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 riksu = { path = "../../compiler" }
@@ -15,3 +15,6 @@ riksu = { path = "../../compiler" }
 [profile.release]
 opt-level = "s"
 lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

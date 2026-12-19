@@ -34,23 +34,58 @@ export async function loadRiksuWasm(source = "./riksu_wasm.wasm") {
 
   const exports = instance.exports;
 
+  function freeIfNonZero(ptr, len) {
+    if (ptr && ptr !== 0) {
+      exports.dealloc(ptr, len);
+    }
+  }
+
+  function readAndFreeResult(packed) {
+    const outPtr = Number(packed >> 32n);
+    const outLen = Number(packed & 0xffffffffn);
+    try {
+      const outBytes = new Uint8Array(exports.memory.buffer, outPtr, outLen);
+      const jsonText = decoder.decode(outBytes);
+      return JSON.parse(jsonText);
+    } finally {
+      freeIfNonZero(outPtr, outLen);
+    }
+  }
+
   function invoke(fnName, sourceCode) {
     const inputBytes = encoder.encode(sourceCode);
     const inPtr = exports.alloc(inputBytes.length);
     try {
-      new Uint8Array(exports.memory.buffer, inPtr, inputBytes.length).set(inputBytes);
+      if (inputBytes.length > 0) {
+        new Uint8Array(exports.memory.buffer, inPtr, inputBytes.length).set(inputBytes);
+      }
       const packed = exports[fnName](inPtr, inputBytes.length);
-      const outPtr = Number(packed >> 32n);
-      const outLen = Number(packed & 0xffffffffn);
+      return readAndFreeResult(packed);
+    } finally {
+      freeIfNonZero(inPtr, inputBytes.length);
+    }
+  }
+
+  function invoke2(fnName, firstArg, secondArg) {
+    const firstBytes = encoder.encode(firstArg);
+    const secondBytes = encoder.encode(secondArg);
+    const ptr1 = exports.alloc(firstBytes.length);
+    try {
+      if (firstBytes.length > 0) {
+        new Uint8Array(exports.memory.buffer, ptr1, firstBytes.length).set(firstBytes);
+      }
+      const ptr2 = exports.alloc(secondBytes.length);
       try {
-        const outBytes = new Uint8Array(exports.memory.buffer, outPtr, outLen);
-        const jsonText = decoder.decode(outBytes);
-        return JSON.parse(jsonText);
+        if (secondBytes.length > 0) {
+          new Uint8Array(exports.memory.buffer, ptr2, secondBytes.length).set(secondBytes);
+        }
+        const packed = exports[fnName](ptr1, firstBytes.length, ptr2, secondBytes.length);
+        return readAndFreeResult(packed);
       } finally {
-        exports.dealloc(outPtr, outLen);
+        freeIfNonZero(ptr2, secondBytes.length);
       }
     } finally {
-      exports.dealloc(inPtr, inputBytes.length);
+      freeIfNonZero(ptr1, firstBytes.length);
     }
   }
 
@@ -60,6 +95,12 @@ export async function loadRiksuWasm(source = "./riksu_wasm.wasm") {
     },
     compileSource(sourceCode) {
       return invoke("wasm_compile_source", sourceCode);
+    },
+    verifyMcpLock(sourceCode, lockJson) {
+      return invoke2("wasm_verify_mcp_lock", sourceCode, lockJson);
+    },
+    inspectTaintGraph(sourceCode) {
+      return invoke("wasm_inspect_taint_graph", sourceCode);
     },
   };
 }

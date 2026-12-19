@@ -37,3 +37,53 @@ pub fn lock_source(file: &str, source: &str) -> Result<String, Vec<Diagnostic>> 
     let checked = check_source(file, source)?;
     Ok(lockfile::generate_lockfile(&checked))
 }
+
+/// Verifies a `riksu.lock` JSON payload against a parsed `.rk` program's tools and schemas.
+/// Decoupled from agent-body Law 2 / Law 4 errors so lockfile verification works independently.
+pub fn verify_lockfile_source(
+    file: &str,
+    source: &str,
+    lock_json: &str,
+) -> Result<lockfile::LockfileVerification, Vec<Diagnostic>> {
+    let tokens = lexer::lex(file, source)?;
+    let program = parser::parse(file, tokens)?;
+    Ok(lockfile::verify_lockfile_for_program(file, &program, lock_json))
+}
+
+/// Runs the real checker with taint-flow tracing enabled, returning AST summaries,
+/// security-meaningful taint nodes/edges, and diagnostics even when compilation fails.
+pub fn inspect_taint_graph_source(file: &str, source: &str) -> checker::TaintInspection {
+    let tokens = match lexer::lex(file, source) {
+        Ok(t) => t,
+        Err(diags) => {
+            return checker::TaintInspection {
+                ok: false,
+                diagnostics: diags,
+                ast_summary: checker::AstSummary {
+                    tools: Vec::new(),
+                    schemas: Vec::new(),
+                    agents: Vec::new(),
+                },
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+        }
+    };
+    let program = match parser::parse(file, tokens) {
+        Ok(p) => p,
+        Err(diags) => {
+            return checker::TaintInspection {
+                ok: false,
+                diagnostics: diags,
+                ast_summary: checker::AstSummary {
+                    tools: Vec::new(),
+                    schemas: Vec::new(),
+                    agents: Vec::new(),
+                },
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+        }
+    };
+    checker::inspect_taint_graph(file, program)
+}

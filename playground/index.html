@@ -3,48 +3,40 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Riksu v0.1.5 WASM Playground</title>
-    <link rel="stylesheet" href="./styles.css" />
+    <title>Riksu Playground 2.0 — Compile-Time AI Agent Security</title>
+    <meta
+      name="description"
+      content="Zero-backend WebAssembly security compiler for AI agents. Block prompt injection, budget overruns, and MCP rug-pulls at compile time."
+    />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://cookit001.github.io/riksu/" />
+    <meta property="og:title" content="Riksu Playground 2.0 — Compile-Time AI Agent Security" />
+    <meta
+      property="og:description"
+      content="Zero-backend WebAssembly security compiler for AI agents. Block prompt injection, budget overruns, and MCP rug-pulls at compile time."
+    />
+    <meta property="og:image" content="https://cookit001.github.io/riksu/og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Riksu Playground 2.0 dark studio blocking prompt injection (E401) and MCP rug-pull attacks (E013) at compile time"
+    />
+
+    <!-- Twitter / X -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Riksu Playground 2.0 — Compile-Time AI Agent Security" />
+    <meta
+      name="twitter:description"
+      content="Zero-backend WebAssembly security compiler for AI agents. Block prompt injection, budget overruns, and MCP rug-pulls at compile time."
+    />
+    <meta name="twitter:image" content="https://cookit001.github.io/riksu/og-card.png" />
   </head>
   <body>
-    <header>
-      <div class="brand">
-        <h1>Riksu v0.1.5 Playground</h1>
-        <span>Zero-dependency Rust → WebAssembly security compiler</span>
-      </div>
-      <div class="controls">
-        <select id="example-select" aria-label="Load Riksu example">
-          <option value="support_agent">Valid: support_agent.rk</option>
-          <option value="cascade_agent">Valid: cascade_agent.rk</option>
-          <option value="law3_gate_bypass">Red Team (Law 3): conditional gate bypass</option>
-          <option value="law5_secret_prompt">Red Team (Law 5): secret in prompt</option>
-        </select>
-        <button id="compile-btn" class="primary" type="button">Compile</button>
-        <span id="status-badge" class="badge ok">Loading WASM...</span>
-      </div>
-    </header>
-
-    <main>
-      <section class="pane">
-        <div class="pane-header">
-          <span>Source (<code>.rk</code>)</span>
-          <span>Live 5-Law Static Checker</span>
-        </div>
-        <textarea id="editor" spellcheck="false" aria-label="Riksu source editor"></textarea>
-      </section>
-
-      <section class="pane">
-        <div class="pane-header">
-          <div class="tabs">
-            <button class="tab active" data-tab="typescript" type="button">Generated TypeScript</button>
-            <button class="tab" data-tab="manifest" type="button">A2A agent.json</button>
-            <button class="tab" data-tab="diagnostics" type="button">Security Diagnostics</button>
-          </div>
-        </div>
-        <div id="output-container" class="output-area"></div>
-      </section>
-    </main>
-
-    <script type="module" src="./app.js"></script>
+    <div id="app"></div>
+    <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

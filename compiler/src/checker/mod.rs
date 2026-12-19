@@ -150,6 +150,247 @@ pub struct CheckedProgram {
     pub proofs: Vec<AgentProof>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstToolFnSummary {
+    pub name: String,
+    pub risk_tier: String,
+    pub params: Vec<String>,
+    pub return_type: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstToolSummary {
+    pub name: String,
+    pub mcp_url: String,
+    pub functions: Vec<AstToolFnSummary>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstSchemaFieldSummary {
+    pub name: String,
+    pub ty: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstSchemaSummary {
+    pub name: String,
+    pub fields: Vec<AstSchemaFieldSummary>,
+    pub contains_secret: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstRouteTierSummary {
+    pub tier: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AstBudgetSummary {
+    pub max_cost: Option<f64>,
+    pub max_steps: Option<u64>,
+    pub valid: bool,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstMethodSummary {
+    pub name: String,
+    pub params: Vec<String>,
+    pub return_type: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AstAgentSummary {
+    pub name: String,
+    pub model: String,
+    pub route: Vec<AstRouteTierSummary>,
+    pub budget: Option<AstBudgetSummary>,
+    pub uses: Vec<String>,
+    pub methods: Vec<AstMethodSummary>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AstSummary {
+    pub tools: Vec<AstToolSummary>,
+    pub schemas: Vec<AstSchemaSummary>,
+    pub agents: Vec<AstAgentSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintNode {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+    pub method: String,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaintEdge {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub label: String,
+    pub method: String,
+    pub diagnostic_code: Option<String>,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaintInspection {
+    pub ok: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ast_summary: AstSummary,
+    pub nodes: Vec<TaintNode>,
+    pub edges: Vec<TaintEdge>,
+}
+
+struct TaintTraceCollector {
+    nodes: Vec<TaintNode>,
+    edges: Vec<TaintEdge>,
+    next_node_id: usize,
+    next_edge_id: usize,
+    node_kinds: HashMap<String, String>,
+    var_origins: Vec<HashMap<String, Vec<String>>>,
+    expr_origins: HashMap<Span, Vec<String>>,
+    edge_dedup: HashSet<(String, String, String, Option<String>)>,
+}
+
+impl TaintTraceCollector {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            next_node_id: 1,
+            next_edge_id: 1,
+            node_kinds: HashMap::new(),
+            var_origins: Vec::new(),
+            expr_origins: HashMap::new(),
+            edge_dedup: HashSet::new(),
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.var_origins.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.var_origins.pop();
+    }
+
+    fn set_var_origins(&mut self, name: String, origins: Vec<String>) {
+        if origins.is_empty() {
+            return;
+        }
+        if let Some(scope) = self.var_origins.last_mut() {
+            scope.insert(name, origins);
+        }
+    }
+
+    fn lookup_var_origins(&self, name: &str) -> Vec<String> {
+        for scope in self.var_origins.iter().rev() {
+            if let Some(ids) = scope.get(name) {
+                return ids.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    fn set_expr_origins(&mut self, span: Span, origins: Vec<String>) {
+        if !origins.is_empty() {
+            self.expr_origins.insert(span, origins);
+        }
+    }
+
+    fn get_expr_origins(&self, span: Span) -> Vec<String> {
+        self.expr_origins.get(&span).cloned().unwrap_or_default()
+    }
+
+    fn merge_origins(groups: impl IntoIterator<Item = Vec<String>>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for group in groups {
+            for id in group {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn add_node(
+        &mut self,
+        kind: &str,
+        label: impl Into<String>,
+        detail: impl Into<String>,
+        method: &str,
+        span: Span,
+    ) -> String {
+        let id = format!("n{}", self.next_node_id);
+        self.next_node_id += 1;
+        self.node_kinds.insert(id.clone(), kind.to_string());
+        self.nodes.push(TaintNode {
+            id: id.clone(),
+            kind: kind.to_string(),
+            label: label.into(),
+            detail: detail.into(),
+            method: method.to_string(),
+            line: span.start_line,
+            col: span.start_col,
+        });
+        id
+    }
+
+    fn node_kind(&self, id: &str) -> Option<&str> {
+        self.node_kinds.get(id).map(|s| s.as_str())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_edge(
+        &mut self,
+        from: &str,
+        to: &str,
+        kind: &str,
+        label: impl Into<String>,
+        method: &str,
+        diagnostic_code: Option<&str>,
+        span: Span,
+    ) {
+        let diag_owned = diagnostic_code.map(|s| s.to_string());
+        let key = (
+            from.to_string(),
+            to.to_string(),
+            kind.to_string(),
+            diag_owned.clone(),
+        );
+        if !self.edge_dedup.insert(key) {
+            return;
+        }
+        let id = format!("e{}", self.next_edge_id);
+        self.next_edge_id += 1;
+        self.edges.push(TaintEdge {
+            id,
+            from: from.to_string(),
+            to: to.to_string(),
+            kind: kind.to_string(),
+            label: label.into(),
+            method: method.to_string(),
+            diagnostic_code: diag_owned,
+            line: span.start_line,
+            col: span.start_col,
+        });
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FlowState {
     human_gated: bool,
@@ -199,8 +440,30 @@ impl AgentProofBuilder {
 }
 
 pub fn check(file: &str, program: Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
-    let mut checker = Checker::new(file);
+    let mut checker = Checker::new(file, false);
     checker.check_program(program)
+}
+
+pub fn inspect_taint_graph(file: &str, program: Program) -> TaintInspection {
+    let mut checker = Checker::new(file, true);
+    let ast_summary_source = program.clone();
+    let result = checker.check_program(program);
+    let (ok, diagnostics) = match result {
+        Ok(_) => (true, Vec::new()),
+        Err(diags) => (false, diags),
+    };
+    let ast_summary = Checker::build_ast_summary(&ast_summary_source, &checker.schemas);
+    let (nodes, edges) = match checker.trace {
+        Some(t) => (t.nodes, t.edges),
+        None => (Vec::new(), Vec::new()),
+    };
+    TaintInspection {
+        ok,
+        diagnostics,
+        ast_summary,
+        nodes,
+        edges,
+    }
 }
 
 struct Checker<'a> {
@@ -212,10 +475,11 @@ struct Checker<'a> {
     sanitize_meta: HashMap<(usize, usize), SanitizeValidatorKind>,
     proofs: Vec<AgentProof>,
     diagnostics: Vec<Diagnostic>,
+    trace: Option<TaintTraceCollector>,
 }
 
 impl<'a> Checker<'a> {
-    fn new(file: &'a str) -> Self {
+    fn new(file: &'a str, collect_trace: bool) -> Self {
         Self {
             file,
             tools: HashMap::new(),
@@ -225,6 +489,134 @@ impl<'a> Checker<'a> {
             sanitize_meta: HashMap::new(),
             proofs: Vec::new(),
             diagnostics: Vec::new(),
+            trace: if collect_trace {
+                Some(TaintTraceCollector::new())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn build_ast_summary(program: &Program, schemas_map: &HashMap<String, SchemaInfo>) -> AstSummary {
+        let mut tools = Vec::new();
+        let mut schemas = Vec::new();
+        let mut agents = Vec::new();
+
+        for item in &program.items {
+            match item {
+                Item::Tool(tool) => {
+                    let functions = tool
+                        .functions
+                        .iter()
+                        .map(|f| AstToolFnSummary {
+                            name: f.name.clone(),
+                            risk_tier: f.tier.as_str().to_string(),
+                            params: f
+                                .params
+                                .iter()
+                                .map(|p| format!("{}: {}", p.name, Self::format_type_expr(&p.ty)))
+                                .collect(),
+                            return_type: f
+                                .return_type
+                                .as_ref()
+                                .map(Self::format_type_expr)
+                                .unwrap_or_else(|| "void".to_string()),
+                            line: f.span.start_line,
+                        })
+                        .collect();
+                    tools.push(AstToolSummary {
+                        name: tool.name.clone(),
+                        mcp_url: tool.mcp_url.clone(),
+                        functions,
+                        line: tool.span.start_line,
+                    });
+                }
+                Item::Schema(schema) => {
+                    let contains_secret = schemas_map
+                        .get(&schema.name)
+                        .map(|s| s.contains_secret)
+                        .unwrap_or(false);
+                    schemas.push(AstSchemaSummary {
+                        name: schema.name.clone(),
+                        fields: schema
+                            .fields
+                            .iter()
+                            .map(|f| AstSchemaFieldSummary {
+                                name: f.name.clone(),
+                                ty: Self::format_type_expr(&f.ty),
+                            })
+                            .collect(),
+                        contains_secret,
+                        line: schema.span.start_line,
+                    });
+                }
+                Item::Agent(agent) => {
+                    let model = Self::extract_model_arg(agent).unwrap_or_default();
+                    let route = agent
+                        .route
+                        .as_ref()
+                        .map(|r| {
+                            r.tiers
+                                .iter()
+                                .map(|t| AstRouteTierSummary {
+                                    tier: t.tier.clone(),
+                                    model: t.model.clone(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let budget = agent.budget.as_ref().map(|b| {
+                        let valid = match (b.max_cost, b.max_steps) {
+                            (Some(cost), Some(steps)) => cost.is_finite() && cost > 0.0 && steps > 0,
+                            _ => false,
+                        };
+                        AstBudgetSummary {
+                            max_cost: b.max_cost,
+                            max_steps: b.max_steps,
+                            valid,
+                            line: b.span.start_line,
+                        }
+                    });
+                    let uses = agent
+                        .uses
+                        .as_ref()
+                        .map(|u| u.iter().map(|r| format!("{}.{}", r.tool, r.function)).collect())
+                        .unwrap_or_default();
+                    let methods = agent
+                        .methods
+                        .iter()
+                        .map(|m| AstMethodSummary {
+                            name: m.name.clone(),
+                            params: m
+                                .params
+                                .iter()
+                                .map(|p| format!("{}: {}", p.name, Self::format_type_expr(&p.ty)))
+                                .collect(),
+                            return_type: m
+                                .return_type
+                                .as_ref()
+                                .map(Self::format_type_expr)
+                                .unwrap_or_else(|| "void".to_string()),
+                            line: m.span.start_line,
+                        })
+                        .collect();
+                    agents.push(AstAgentSummary {
+                        name: agent.name.clone(),
+                        model,
+                        route,
+                        budget,
+                        uses,
+                        methods,
+                        line: agent.span.start_line,
+                    });
+                }
+            }
+        }
+
+        AstSummary {
+            tools,
+            schemas,
+            agents,
         }
     }
 
@@ -803,22 +1195,50 @@ impl<'a> Checker<'a> {
         proof_builder: &mut AgentProofBuilder,
     ) {
         let mut scopes: Vec<HashMap<String, SecurityType>> = vec![HashMap::new()];
+        if let Some(t) = self.trace.as_mut() {
+            t.push_scope();
+        }
         for param in &method.params {
             self.check_ident_name(&param.name, "a parameter name", param.span, false);
             let ty = self.resolve_type(&param.ty, true);
+            let formatted_ty = Self::format_type_expr(&param.ty);
+            let mut param_origins = Vec::new();
             if ty.is_untrusted {
                 proof_builder.untrusted_params.push(TaintParamWitness {
                     method: method.name.clone(),
                     param: param.name.clone(),
-                    ty: Self::format_type_expr(&param.ty),
+                    ty: formatted_ty.clone(),
                 });
+                if let Some(t) = self.trace.as_mut() {
+                    let nid = t.add_node(
+                        "untrusted",
+                        param.name.clone(),
+                        formatted_ty.clone(),
+                        &method.name,
+                        param.span,
+                    );
+                    param_origins.push(nid);
+                }
             }
             if ty.is_secret {
                 proof_builder.secret_params.push(TaintParamWitness {
                     method: method.name.clone(),
                     param: param.name.clone(),
-                    ty: Self::format_type_expr(&param.ty),
+                    ty: formatted_ty.clone(),
                 });
+                if let Some(t) = self.trace.as_mut() {
+                    let nid = t.add_node(
+                        "secret",
+                        param.name.clone(),
+                        formatted_ty.clone(),
+                        &method.name,
+                        param.span,
+                    );
+                    param_origins.push(nid);
+                }
+            }
+            if let Some(t) = self.trace.as_mut() {
+                t.set_var_origins(param.name.clone(), param_origins);
             }
             if let Some(root) = scopes.first_mut() {
                 root.insert(param.name.clone(), ty);
@@ -852,6 +1272,9 @@ impl<'a> Checker<'a> {
             expected_return_schema.as_deref(),
             proof_builder,
         );
+        if let Some(t) = self.trace.as_mut() {
+            t.pop_scope();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -867,6 +1290,9 @@ impl<'a> Checker<'a> {
         proof_builder: &mut AgentProofBuilder,
     ) {
         scopes.push(HashMap::new());
+        if let Some(t) = self.trace.as_mut() {
+            t.push_scope();
+        }
         for stmt in &block.stmts {
             self.check_stmt(
                 method_name,
@@ -878,6 +1304,9 @@ impl<'a> Checker<'a> {
                 expected_return_schema,
                 proof_builder,
             );
+        }
+        if let Some(t) = self.trace.as_mut() {
+            t.pop_scope();
         }
         scopes.pop();
     }
@@ -934,6 +1363,11 @@ impl<'a> Checker<'a> {
                     None => val_ty,
                 };
 
+                if let Some(t) = self.trace.as_mut() {
+                    let origins = t.get_expr_origins(value.span());
+                    t.set_var_origins(name.clone(), origins);
+                }
+
                 if let Some(current_scope) = scopes.last_mut() {
                     current_scope.insert(name.clone(), final_ty);
                 }
@@ -951,6 +1385,31 @@ impl<'a> Checker<'a> {
                     proof_builder,
                 );
                 if msg_ty.is_secret {
+                    if let Some(t) = self.trace.as_mut() {
+                        let origins = t.get_expr_origins(message.span());
+                        if !origins.is_empty() {
+                            let sink_id = t.add_node(
+                                "log_sink",
+                                "require_human(...)",
+                                "Human approval prompt",
+                                method_name,
+                                *span,
+                            );
+                            for src in origins {
+                                if t.node_kind(&src) == Some("secret") {
+                                    t.add_edge(
+                                        &src,
+                                        &sink_id,
+                                        "blocked_edge",
+                                        "secret blocked",
+                                        method_name,
+                                        Some(ERR_LAW5_SECRET_LOG),
+                                        message.span(),
+                                    );
+                                }
+                            }
+                        }
+                    }
                     self.diagnostics.push(
                         Diagnostic::error(
                             ERR_LAW5_SECRET_LOG,
@@ -1044,6 +1503,29 @@ impl<'a> Checker<'a> {
                     );
                     // Law 5: Secret<T> cannot be returned from an agent function.
                     if ret_ty.is_secret {
+                        if let Some(t) = self.trace.as_mut() {
+                            let origins = t.get_expr_origins(expr.span());
+                            if !origins.is_empty() {
+                                let sink_id = t.add_node(
+                                    "return_sink",
+                                    "return ...",
+                                    format!("{}() return", method_name),
+                                    method_name,
+                                    *span,
+                                );
+                                for src in origins {
+                                    t.add_edge(
+                                        &src,
+                                        &sink_id,
+                                        "blocked_edge",
+                                        "secret return",
+                                        method_name,
+                                        Some(ERR_LAW5_SECRET_RETURN),
+                                        expr.span(),
+                                    );
+                                }
+                            }
+                        }
                         self.diagnostics.push(
                             Diagnostic::error(
                                 ERR_LAW5_SECRET_RETURN,
@@ -1099,7 +1581,13 @@ impl<'a> Checker<'a> {
             Expr::Float(_, _) => SecurityType::trusted(BaseType::Float),
             Expr::Bool(_, _) => SecurityType::trusted(BaseType::Bool),
             Expr::Ident(name, span) => match Self::lookup_var(scopes, name) {
-                Some(ty) => ty,
+                Some(ty) => {
+                    if let Some(t) = self.trace.as_mut() {
+                        let origins = t.lookup_var_origins(name);
+                        t.set_expr_origins(*span, origins);
+                    }
+                    ty
+                }
                 None => {
                     self.diagnostics.push(Diagnostic::error(
                         ERR_UNDEFINED,
@@ -1110,10 +1598,11 @@ impl<'a> Checker<'a> {
                     SecurityType::trusted(BaseType::Any)
                 }
             },
-            Expr::StringTemplate { parts, .. } => {
+            Expr::StringTemplate { parts, span, .. } => {
                 let mut is_untrusted = false;
                 let mut is_secret = false;
                 let mut from_llm_prompt = false;
+                let mut origin_groups = Vec::new();
                 for part in parts {
                     if let TemplatePart::Expr(inner) = part {
                         let inner_ty = self.check_expr(
@@ -1126,11 +1615,18 @@ impl<'a> Checker<'a> {
                             None,
                             proof_builder,
                         );
+                        if let Some(t) = self.trace.as_ref() {
+                            origin_groups.push(t.get_expr_origins(inner.span()));
+                        }
                         is_untrusted |= inner_ty.is_untrusted || inner_ty.has_tainted_prompt_fields;
                         is_secret |= inner_ty.is_secret;
                         from_llm_prompt |=
                             inner_ty.from_llm_prompt || inner_ty.has_tainted_prompt_fields;
                     }
+                }
+                if let Some(t) = self.trace.as_mut() {
+                    let merged = TaintTraceCollector::merge_origins(origin_groups);
+                    t.set_expr_origins(*span, merged);
                 }
                 SecurityType {
                     base: BaseType::String,
@@ -1142,6 +1638,7 @@ impl<'a> Checker<'a> {
             }
             Expr::Prompt { parts, span } => {
                 let mut untrusted_parts = Vec::with_capacity(parts.len());
+                let mut prompt_inputs: Vec<(Span, bool, bool, Vec<String>)> = Vec::new();
                 for part in parts {
                     match part {
                         TemplatePart::Literal(_, _) => untrusted_parts.push(false),
@@ -1173,6 +1670,17 @@ impl<'a> Checker<'a> {
                             if inner_untrusted {
                                 proof_builder.wrapped_prompt_interpolations += 1;
                             }
+                            if let Some(t) = self.trace.as_ref() {
+                                let origins = t.get_expr_origins(inner.span());
+                                if !origins.is_empty() {
+                                    prompt_inputs.push((
+                                        inner.span(),
+                                        inner_ty.is_secret,
+                                        inner_untrusted,
+                                        origins,
+                                    ));
+                                }
+                            }
                             untrusted_parts.push(inner_untrusted);
                         }
                     }
@@ -1187,6 +1695,60 @@ impl<'a> Checker<'a> {
                         untrusted_parts,
                     },
                 );
+
+                if let Some(t) = self.trace.as_mut() {
+                    if !prompt_inputs.is_empty() {
+                        let label = match &target_schema {
+                            Some(s) => format!("prompt → {}", s),
+                            None => "prompt → string".to_string(),
+                        };
+                        let prompt_node_id = t.add_node(
+                            "prompt_sink",
+                            label,
+                            "LLM prompt boundary",
+                            method_name,
+                            *span,
+                        );
+                        for (in_span, in_secret, in_untrusted, origins) in prompt_inputs {
+                            for src in origins {
+                                if in_secret && t.node_kind(&src) == Some("secret") {
+                                    t.add_edge(
+                                        &src,
+                                        &prompt_node_id,
+                                        "blocked_edge",
+                                        "secret leak",
+                                        method_name,
+                                        Some(ERR_LAW5_SECRET_PROMPT),
+                                        in_span,
+                                    );
+                                } else if in_untrusted {
+                                    t.add_edge(
+                                        &src,
+                                        &prompt_node_id,
+                                        "taint_flow",
+                                        "wrapped untrusted",
+                                        method_name,
+                                        None,
+                                        in_span,
+                                    );
+                                } else if t.node_kind(&src) == Some("sanitized") {
+                                    t.add_edge(
+                                        &src,
+                                        &prompt_node_id,
+                                        "sanitized_flow",
+                                        "clean input",
+                                        method_name,
+                                        None,
+                                        in_span,
+                                    );
+                                }
+                            }
+                        }
+                        if any_untrusted {
+                            t.set_expr_origins(*span, vec![prompt_node_id]);
+                        }
+                    }
+                }
 
                 match target_schema {
                     Some(name) => {
@@ -1250,6 +1812,20 @@ impl<'a> Checker<'a> {
                                             obj_ty.from_llm_prompt || field_ty.from_llm_prompt,
                                         )
                                     };
+                                if let Some(t) = self.trace.as_mut() {
+                                    let obj_origins = t.get_expr_origins(object.span());
+                                    let kept: Vec<String> = if obj_ty.has_tainted_prompt_fields
+                                        && matches!(&field_ty.base, BaseType::Bool)
+                                    {
+                                        obj_origins
+                                            .into_iter()
+                                            .filter(|id| t.node_kind(id) == Some("secret"))
+                                            .collect()
+                                    } else {
+                                        obj_origins
+                                    };
+                                    t.set_expr_origins(*span, kept);
+                                }
                                 SecurityType {
                                     base: field_ty.base.clone(),
                                     is_untrusted: field_untrusted,
@@ -1320,21 +1896,28 @@ impl<'a> Checker<'a> {
                 agent_methods,
                 proof_builder,
             ),
-            Expr::Unary { op: _, expr: inner, .. } => self.check_expr(
-                method_name,
-                inner,
-                scopes,
-                flow,
-                allowed_tools,
-                agent_methods,
-                None,
-                proof_builder,
-            ),
+            Expr::Unary { op: _, expr: inner, span } => {
+                let ty = self.check_expr(
+                    method_name,
+                    inner,
+                    scopes,
+                    flow,
+                    allowed_tools,
+                    agent_methods,
+                    None,
+                    proof_builder,
+                );
+                if let Some(t) = self.trace.as_mut() {
+                    let origins = t.get_expr_origins(inner.span());
+                    t.set_expr_origins(*span, origins);
+                }
+                ty
+            }
             Expr::Binary {
                 left,
                 op,
                 right,
-                span: _,
+                span,
             } => {
                 let l_ty = self.check_expr(
                     method_name,
@@ -1356,6 +1939,13 @@ impl<'a> Checker<'a> {
                     None,
                     proof_builder,
                 );
+                if let Some(t) = self.trace.as_mut() {
+                    let merged = TaintTraceCollector::merge_origins([
+                        t.get_expr_origins(left.span()),
+                        t.get_expr_origins(right.span()),
+                    ]);
+                    t.set_expr_origins(*span, merged);
+                }
                 let base = match op {
                     BinaryOp::Eq
                     | BinaryOp::Neq
@@ -1450,6 +2040,12 @@ impl<'a> Checker<'a> {
                     proof_builder,
                 );
 
+                let first_origins = self
+                    .trace
+                    .as_ref()
+                    .map(|t| t.get_expr_origins(first_arg.span()))
+                    .unwrap_or_default();
+
                 // Law 4 & Law 5: `sanitize` clears `Untrusted` and LLM prompt taint, but NEVER clears `Secret`!
                 // Preserve `is_secret` even on `E402` recovery so downstream Law 5 checks (`E501`..`E504`) still fire.
                 let recover_ty = SecurityType {
@@ -1461,6 +2057,35 @@ impl<'a> Checker<'a> {
                 };
 
                 if args.len() != 2 {
+                    if let Some(t) = self.trace.as_mut() {
+                        if !first_origins.is_empty() {
+                            let sid = t.add_node(
+                                "sanitized",
+                                "sanitize(?)",
+                                "Invalid sanitize call",
+                                method_name,
+                                call_span,
+                            );
+                            for src in &first_origins {
+                                t.add_edge(
+                                    src,
+                                    &sid,
+                                    "blocked_edge",
+                                    "invalid sanitizer",
+                                    method_name,
+                                    Some(ERR_LAW4_NOOP_SANITIZE),
+                                    call_span,
+                                );
+                            }
+                            let mut out_origins = vec![sid];
+                            for src in first_origins {
+                                if t.node_kind(&src) == Some("secret") {
+                                    out_origins.push(src);
+                                }
+                            }
+                            t.set_expr_origins(call_span, out_origins);
+                        }
+                    }
                     self.diagnostics.push(
                         Diagnostic::error(
                             ERR_LAW4_NOOP_SANITIZE,
@@ -1481,6 +2106,28 @@ impl<'a> Checker<'a> {
                 };
 
                 let Expr::Ident(validator_name, val_span) = second_arg else {
+                    if let Some(t) = self.trace.as_mut() {
+                        if !first_origins.is_empty() {
+                            let sid = t.add_node(
+                                "sanitized",
+                                "sanitize(?)",
+                                "Invalid validator expression",
+                                method_name,
+                                call_span,
+                            );
+                            for src in &first_origins {
+                                t.add_edge(
+                                    src,
+                                    &sid,
+                                    "blocked_edge",
+                                    "invalid sanitizer",
+                                    method_name,
+                                    Some(ERR_LAW4_NOOP_SANITIZE),
+                                    call_span,
+                                );
+                            }
+                        }
+                    }
                     self.diagnostics.push(
                         Diagnostic::error(
                             ERR_LAW4_NOOP_SANITIZE,
@@ -1494,6 +2141,28 @@ impl<'a> Checker<'a> {
                 };
 
                 if Self::lookup_var(scopes, validator_name).is_some() {
+                    if let Some(t) = self.trace.as_mut() {
+                        if !first_origins.is_empty() {
+                            let sid = t.add_node(
+                                "sanitized",
+                                format!("sanitize({})", validator_name),
+                                "Shadowed validator",
+                                method_name,
+                                call_span,
+                            );
+                            for src in &first_origins {
+                                t.add_edge(
+                                    src,
+                                    &sid,
+                                    "blocked_edge",
+                                    "shadowed validator",
+                                    method_name,
+                                    Some(ERR_LAW4_NOOP_SANITIZE),
+                                    call_span,
+                                );
+                            }
+                        }
+                    }
                     self.diagnostics.push(
                         Diagnostic::error(
                             ERR_LAW4_NOOP_SANITIZE,
@@ -1522,6 +2191,34 @@ impl<'a> Checker<'a> {
                                 col: call_span.start_col,
                                 validator: format!("builtin:{}", validator_name),
                             });
+                            if let Some(t) = self.trace.as_mut() {
+                                if !first_origins.is_empty() {
+                                    let sid = t.add_node(
+                                        "sanitized",
+                                        format!("sanitize({})", validator_name),
+                                        format!("builtin:{}", validator_name),
+                                        method_name,
+                                        call_span,
+                                    );
+                                    let mut out_origins = vec![sid.clone()];
+                                    for src in first_origins {
+                                        if t.node_kind(&src) == Some("secret") {
+                                            out_origins.push(src);
+                                        } else {
+                                            t.add_edge(
+                                                &src,
+                                                &sid,
+                                                "sanitized_flow",
+                                                "taint cleared",
+                                                method_name,
+                                                None,
+                                                call_span,
+                                            );
+                                        }
+                                    }
+                                    t.set_expr_origins(call_span, out_origins);
+                                }
+                            }
                             return SecurityType {
                                 base: out_base,
                                 is_untrusted: false,
@@ -1531,6 +2228,28 @@ impl<'a> Checker<'a> {
                             };
                         }
                         Err(req) => {
+                            if let Some(t) = self.trace.as_mut() {
+                                if !first_origins.is_empty() {
+                                    let sid = t.add_node(
+                                        "sanitized",
+                                        format!("sanitize({})", validator_name),
+                                        req,
+                                        method_name,
+                                        call_span,
+                                    );
+                                    for src in &first_origins {
+                                        t.add_edge(
+                                            src,
+                                            &sid,
+                                            "blocked_edge",
+                                            "type mismatch",
+                                            method_name,
+                                            Some(ERR_LAW4_NOOP_SANITIZE),
+                                            call_span,
+                                        );
+                                    }
+                                }
+                            }
                             self.diagnostics.push(
                                 Diagnostic::error(
                                     ERR_LAW4_NOOP_SANITIZE,
@@ -1660,6 +2379,34 @@ impl<'a> Checker<'a> {
                         col: call_span.start_col,
                         validator: format!("custom:{}", validator_name),
                     });
+                    if let Some(t) = self.trace.as_mut() {
+                        if !first_origins.is_empty() {
+                            let sid = t.add_node(
+                                "sanitized",
+                                format!("sanitize({})", validator_name),
+                                format!("custom:{}", validator_name),
+                                method_name,
+                                call_span,
+                            );
+                            let mut out_origins = vec![sid.clone()];
+                            for src in first_origins {
+                                if t.node_kind(&src) == Some("secret") {
+                                    out_origins.push(src);
+                                } else {
+                                    t.add_edge(
+                                        &src,
+                                        &sid,
+                                        "sanitized_flow",
+                                        "taint cleared",
+                                        method_name,
+                                        None,
+                                        call_span,
+                                    );
+                                }
+                            }
+                            t.set_expr_origins(call_span, out_origins);
+                        }
+                    }
                     return SecurityType {
                         base: ret_ty.base,
                         is_untrusted: false,
@@ -1669,6 +2416,28 @@ impl<'a> Checker<'a> {
                     };
                 }
 
+                if let Some(t) = self.trace.as_mut() {
+                    if !first_origins.is_empty() {
+                        let sid = t.add_node(
+                            "sanitized",
+                            format!("sanitize({})", validator_name),
+                            "Unknown validator",
+                            method_name,
+                            call_span,
+                        );
+                        for src in &first_origins {
+                            t.add_edge(
+                                src,
+                                &sid,
+                                "blocked_edge",
+                                "unknown validator",
+                                method_name,
+                                Some(ERR_LAW4_NOOP_SANITIZE),
+                                call_span,
+                            );
+                        }
+                    }
+                }
                 self.diagnostics.push(
                     Diagnostic::error(
                         ERR_LAW4_NOOP_SANITIZE,
@@ -1698,6 +2467,31 @@ impl<'a> Checker<'a> {
                     );
                     // Law 5: Secret<T> can never be passed to `log(...)`.
                     if arg_ty.is_secret {
+                        if let Some(t) = self.trace.as_mut() {
+                            let origins = t.get_expr_origins(a.span());
+                            if !origins.is_empty() {
+                                let sink_id = t.add_node(
+                                    "log_sink",
+                                    "log(...)",
+                                    "Log output sink",
+                                    method_name,
+                                    call_span,
+                                );
+                                for src in origins {
+                                    if t.node_kind(&src) == Some("secret") {
+                                        t.add_edge(
+                                            &src,
+                                            &sink_id,
+                                            "blocked_edge",
+                                            "secret leak",
+                                            method_name,
+                                            Some(ERR_LAW5_SECRET_LOG),
+                                            a.span(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         self.diagnostics.push(
                             Diagnostic::error(
                                 ERR_LAW5_SECRET_LOG,
@@ -1722,6 +2516,7 @@ impl<'a> Checker<'a> {
 
             if let Some(sibling) = agent_methods.get(fn_name).cloned() {
                 let mut arg_types = Vec::with_capacity(args.len());
+                let mut origin_groups = Vec::new();
                 for a in args {
                     arg_types.push(self.check_expr(
                         method_name,
@@ -1733,6 +2528,13 @@ impl<'a> Checker<'a> {
                         None,
                         proof_builder,
                     ));
+                    if let Some(t) = self.trace.as_ref() {
+                        origin_groups.push(t.get_expr_origins(a.span()));
+                    }
+                }
+                if let Some(t) = self.trace.as_mut() {
+                    let merged = TaintTraceCollector::merge_origins(origin_groups);
+                    t.set_expr_origins(call_span, merged);
                 }
                 if args.len() != sibling.params.len() {
                     self.diagnostics.push(Diagnostic::error(
@@ -1938,7 +2740,100 @@ impl<'a> Checker<'a> {
                                 }
                             }
 
+                            let mut tool_sink_id: Option<String> = None;
                             for (arg_span, arg_ty) in arg_types {
+                                let origins = self
+                                    .trace
+                                    .as_ref()
+                                    .map(|t| t.get_expr_origins(arg_span))
+                                    .unwrap_or_default();
+                                if !origins.is_empty() {
+                                    if let Some(t) = self.trace.as_mut() {
+                                        let sink_id = match &tool_sink_id {
+                                            Some(existing) => existing.clone(),
+                                            None => {
+                                                let created = t.add_node(
+                                                    "tool_sink",
+                                                    format!(
+                                                        "{}.{} (@{})",
+                                                        tool_name,
+                                                        fn_name,
+                                                        tool_fn.tier.as_str()
+                                                    ),
+                                                    tool_info.decl.mcp_url.clone(),
+                                                    method_name,
+                                                    call_span,
+                                                );
+                                                tool_sink_id = Some(created.clone());
+                                                created
+                                            }
+                                        };
+                                        let is_priv = matches!(
+                                            tool_fn.tier,
+                                            RiskTier::Write | RiskTier::Destructive
+                                        );
+                                        for src in origins {
+                                            let src_kind = t.node_kind(&src);
+                                            if arg_ty.is_secret && src_kind == Some("secret") {
+                                                t.add_edge(
+                                                    &src,
+                                                    &sink_id,
+                                                    "blocked_edge",
+                                                    "secret leak",
+                                                    method_name,
+                                                    Some(ERR_LAW5_SECRET_TOOL),
+                                                    arg_span,
+                                                );
+                                            } else if (arg_ty.is_untrusted
+                                                || arg_ty.has_tainted_prompt_fields)
+                                                && is_priv
+                                            {
+                                                let is_llm = arg_ty.from_llm_prompt
+                                                    || arg_ty.has_tainted_prompt_fields;
+                                                let diag_code = if is_llm {
+                                                    ERR_LAW4_LLM_TAINT_LAUNDERING
+                                                } else {
+                                                    ERR_LAW4_UNTRUSTED_SINK
+                                                };
+                                                let edge_label = if is_llm {
+                                                    "LLM taint blocked"
+                                                } else {
+                                                    "untrusted blocked"
+                                                };
+                                                t.add_edge(
+                                                    &src,
+                                                    &sink_id,
+                                                    "blocked_edge",
+                                                    edge_label,
+                                                    method_name,
+                                                    Some(diag_code),
+                                                    arg_span,
+                                                );
+                                            } else if src_kind == Some("sanitized") {
+                                                t.add_edge(
+                                                    &src,
+                                                    &sink_id,
+                                                    "sanitized_flow",
+                                                    "verified clean",
+                                                    method_name,
+                                                    None,
+                                                    arg_span,
+                                                );
+                                            } else {
+                                                t.add_edge(
+                                                    &src,
+                                                    &sink_id,
+                                                    "taint_flow",
+                                                    format!("@{} allowed", tool_fn.tier.as_str()),
+                                                    method_name,
+                                                    None,
+                                                    arg_span,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Law 5: Secret<T> cannot leave via external tool calls.
                                 if arg_ty.is_secret {
                                     self.diagnostics.push(
@@ -2716,5 +3611,121 @@ impl<'a> Checker<'a> {
                 _ => Err("arbitrary call expressions are not allowed inside a sanitizer helper".to_string()),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inspect_taint_graph_source;
+
+    #[test]
+    fn inspect_taint_graph_highlights_e401_and_extracts_budget_even_on_error() {
+        let src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent TicketWriter(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 6
+
+    fn save_note(ticket_id: string, msg: Untrusted<string>) -> bool {
+        return crm.update_note(ticket_id, msg)
+    }
+}
+"#;
+        let report = inspect_taint_graph_source("playground.rk", src);
+        assert!(!report.ok);
+        assert!(report.diagnostics.iter().any(|d| d.code == ERR_LAW4_UNTRUSTED_SINK));
+        assert!(report.nodes.iter().any(|n| n.kind == "untrusted" && n.label == "msg"));
+        assert!(report.nodes.iter().any(|n| n.kind == "tool_sink" && n.label.contains("crm.update_note")));
+        assert!(report.edges.iter().any(|e| {
+            e.kind == "blocked_edge" && e.diagnostic_code.as_deref() == Some(ERR_LAW4_UNTRUSTED_SINK)
+        }));
+        assert_eq!(report.ast_summary.agents.len(), 1);
+        let budget = report.ast_summary.agents[0]
+            .budget
+            .as_ref()
+            .expect("budget should be extracted even when E401 fails");
+        assert!(budget.valid);
+        assert_eq!(budget.max_cost, Some(0.05));
+        assert_eq!(budget.max_steps, Some(6));
+    }
+
+    #[test]
+    fn inspect_taint_graph_shows_green_sanitized_path_after_fix() {
+        let src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(ticket_id: string, note: string) -> bool
+}
+
+agent TicketWriter(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 6
+
+    fn save_note(ticket_id: string, msg: Untrusted<string>) -> bool {
+        let clean = sanitize(msg, strip_tags)
+        return crm.update_note(ticket_id, clean)
+    }
+}
+"#;
+        let report = inspect_taint_graph_source("playground.rk", src);
+        assert!(report.ok);
+        assert!(report.diagnostics.is_empty());
+        assert!(report.nodes.iter().any(|n| n.kind == "sanitized"));
+        assert!(!report.edges.iter().any(|e| e.kind == "blocked_edge"));
+        assert!(report.edges.iter().filter(|e| e.kind == "sanitized_flow").count() >= 2);
+    }
+
+    #[test]
+    fn inspect_taint_graph_traces_llm_taint_laundering_and_secret_leaks() {
+        let llm_src = r#"
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn update_note(id: string, note: string) -> bool
+}
+
+schema Draft {
+    summary: string
+}
+
+agent DraftAgent(model: "fast") {
+    uses [crm.update_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn run(id: string, msg: Untrusted<string>) -> bool {
+        let draft: Draft = prompt """
+            Summarize: {msg}
+        """
+        return crm.update_note(id, draft.summary)
+    }
+}
+"#;
+        let llm_report = inspect_taint_graph_source("llm.rk", llm_src);
+        assert!(!llm_report.ok);
+        assert!(llm_report.nodes.iter().any(|n| n.kind == "prompt_sink"));
+        assert!(llm_report.edges.iter().any(|e| {
+            e.kind == "blocked_edge" && e.diagnostic_code.as_deref() == Some(ERR_LAW4_LLM_TAINT_LAUNDERING)
+        }));
+
+        let sec_src = r#"
+agent Leaker(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn leak(api_key: Secret<string>) -> string {
+        return prompt """
+            Key: {api_key}
+        """
+    }
+}
+"#;
+        let sec_report = inspect_taint_graph_source("sec.rk", sec_src);
+        assert!(!sec_report.ok);
+        assert!(sec_report.nodes.iter().any(|n| n.kind == "secret"));
+        assert!(sec_report.nodes.iter().any(|n| n.kind == "prompt_sink"));
+        assert!(sec_report.edges.iter().any(|e| {
+            e.kind == "blocked_edge" && e.diagnostic_code.as_deref() == Some(ERR_LAW5_SECRET_PROMPT)
+        }));
     }
 }

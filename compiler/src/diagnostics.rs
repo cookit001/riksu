@@ -9,12 +9,17 @@ pub const ERR_PROMPT_TARGET: &str = "E006";
 pub const ERR_REPLAY: &str = "E007";
 pub const ERR_ATTEST: &str = "E008";
 pub const ERR_ROUTE: &str = "E009";
+pub const ERR_LOCKFILE_JSON: &str = "E010";
+pub const ERR_LOCKFILE_MISSING: &str = "E011";
+pub const ERR_LOCKFILE_DRIFT: &str = "E012";
+pub const ERR_LOCKFILE_HASH: &str = "E013";
 
 pub const ERR_LAW1_UNLISTED_TOOL: &str = "E101";
 pub const ERR_LAW1_UNKNOWN_USE: &str = "E102";
 pub const ERR_LAW2_MISSING_BUDGET: &str = "E201";
 pub const ERR_LAW2_INVALID_BUDGET: &str = "E202";
 pub const ERR_LAW3_UNGATED_DESTRUCTIVE: &str = "E301";
+pub const ERR_LAW3_ANNOTATION: &str = "E302";
 pub const ERR_LAW4_UNTRUSTED_SINK: &str = "E401";
 pub const ERR_LAW4_NOOP_SANITIZE: &str = "E402";
 pub const ERR_LAW4_LLM_TAINT_LAUNDERING: &str = "E403";
