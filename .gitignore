@@ -13,3 +13,5 @@ packages/riksu/README.md
 packages/npm-platforms/*/bin/
 packages/npm-platforms/*/LICENSE
 packages/npm-platforms/*/NOTICE
+tools/demo-video/node_modules/
+tools/demo-video/out/

@@ -25,9 +25,10 @@ export interface DecodedUrlState {
 }
 
 function parseTier(raw: unknown): TierId {
-  if (raw === 2 || raw === "2") return 2;
-  if (raw === 3 || raw === "3") return 3;
-  if (raw === 4 || raw === "4") return 4;
+  const normalized = typeof raw === "string" ? raw.trim() : raw;
+  if (normalized === 2 || normalized === "2") return 2;
+  if (normalized === 3 || normalized === "3") return 3;
+  if (normalized === 4 || normalized === "4") return 4;
   return 1;
 }
 
@@ -289,11 +290,14 @@ export async function loadInitialStateFromUrl(): Promise<DecodedUrlState> {
     };
   }
 
-  if (tierParam !== 1) {
+  if (tierParam !== 1 || params.get("broken") === "0") {
+    const broken = params.get("broken") !== "0";
     return {
       state: {
         ...defaultState(),
         tier: tierParam,
+        broken,
+        source: getPresetCode(DEFAULT_PRESET_ID, broken),
       },
       notice: null,
     };

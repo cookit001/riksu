@@ -2,6 +2,23 @@
 
 **Riksu** (*Akkadian: binding treaty*) is a statically-checked, security-first programming language and compiler for autonomous AI agents. Write `.rk` agent specs verified at compile time against five security laws, and compile them into clean, ejectable TypeScript powered by `riksu/runtime`.
 
+[![Try Playground 2.0 — Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
+[![npm v0.1.5](https://img.shields.io/badge/npm-v0.1.5-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
+
+**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.1.5`) · `402 KB` (`144 KB` gzip) offline WebAssembly engine in a Web Worker — zero backend · `npm install -g riksu` && `riksu init .`
+
+[![Riksu Playground 2.0 — Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
+
+### Jump Straight Into a Playground Lab
+
+| Tier | Lab | What You Can Break & Verify |
+| --- | --- | --- |
+| **Tier 1** | [Break / Fix Taint](https://cookit001.github.io/riksu/?preset=taint-injection&broken=1) | Law 4 (`E401`) blocks raw `Untrusted<string>` into `@write` tools; 1-click fix passes all 5 laws. |
+| **Tier 2** | [Budget Sim](https://cookit001.github.io/riksu/?tier=2) | Law 2 (`BudgetGuard`) halts runaway agent loops at your compiled `max_cost` / `max_steps` ceiling. |
+| **Tier 3** | [MCP Rug-Pull Lab](https://cookit001.github.io/riksu/?tier=3) | Mutate `riksu.lock` to trigger SHA-256 tamper detection (`E013`) and Law 3 escalation block (`E302`). |
+| **Tier 4** | [Taint-Flow Graph](https://cookit001.github.io/riksu/?tier=4) | Interactive SVG taint-flow & AST inspector with click-to-jump editor line highlights. |
+
 ## The 5 Compile-Time Security Laws
 
 1. **Law 1 — Capability Law:** Calling any MCP tool function not explicitly listed in `uses [...]` fails compilation (`E101`).

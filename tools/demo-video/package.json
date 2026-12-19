@@ -1,0 +1,14 @@
+{
+  "name": "riksu-demo-video",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "record:hormozi": "node record.mjs --captions",
+    "record:raw": "node record.mjs --raw",
+    "verify": "node record.mjs --verify-only"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "playwright": "1.61.1"
+  }
+}

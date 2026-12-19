@@ -211,6 +211,10 @@ body,
   background: var(--panel-elev);
 }
 
+.github-link {
+  text-decoration: none;
+}
+
 .btn-link {
   background: none;
   border: none;
@@ -1358,6 +1362,15 @@ body,
 .tier-tag.destructive { color: var(--err); background: var(--err-soft); }
 
 @media (max-width: 639px) {
+  .topbar {
+    padding: 0.55rem 0.75rem;
+  }
+
+  .topbar-actions .btn {
+    padding: 0.32rem 0.6rem;
+    font-size: 0.75rem;
+  }
+
   .sim-controls,
   .sim-compare-grid {
     grid-template-columns: 1fr;

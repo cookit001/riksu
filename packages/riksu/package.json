@@ -7,7 +7,7 @@
     "type": "git",
     "url": "git+https://github.com/cookit001/riksu.git"
   },
-  "homepage": "https://github.com/cookit001/riksu",
+  "homepage": "https://cookit001.github.io/riksu/",
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
