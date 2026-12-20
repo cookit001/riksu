@@ -9,7 +9,7 @@
 ```text
 riksu/
 ├── README.md               # Public overview, quick start, & CLI reference
-├── CONTRIBUTING.md         # Project & agent governance rules
+├── CONTRIBUTING.md         # Engineering governance rules & local checks
 ├── SECURITY.md             # Vulnerability reporting policy
 ├── docs/
 │   ├── SPEC.md             # This file (source of truth)
