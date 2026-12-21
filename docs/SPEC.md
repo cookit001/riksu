@@ -49,7 +49,7 @@ Structured data contracts used to enforce deterministic JSON outputs from LLMs a
 * `float(min: <float>, max: <float>)` (finite floats; either or both)
 * `string(min: <int>, max: <int>, pattern: "<regex>")` (non-negative length bounds; whenever `pattern:` is declared, an explicit `max:` in `1..=4096` is **required** to neutralize polynomial V8 ReDoS; safe-regex subset <= 256 bytes allowing unescaped `/`, balanced groups/classes, valid character ranges including literal `-` at class start/end, valid escapes, rejecting empty `[]`/`[^]`, inverted ranges like `[z-a]`, shorthand range endpoints, `\u{...}` without `/u`, non-BMP code points and lone UTF-16 surrogates, trailing `\`, orphan/inverted/excessive quantifiers, backreferences, lookarounds, nested quantifiers, repeating groups containing alternations, directly adjacent repeating quantifiers, and multiple repeating match-all wildcards in the same branch)
 * `enum("A", "B", ...)` (non-empty unique string literals; generates TS literal union and `z.enum([...])`)
-* Generated regex checks always emit `new RegExp("<JS/JSON-escaped>")` (escaping `"`, `\`, control chars, and `U+2028`/`U+2029`) — never raw `/.../` literals.
+* Generated regex checks always emit `new RegExp("<JS/JSON-escaped>")` (escaping `"`, `\`, control chars, and `U+2028`/`U+2029`), never raw `/.../` literals.
 
 ```riksu
 schema RefundDecision {
@@ -108,3 +108,20 @@ Generated TypeScript must be human-readable, ejectable, and import directly from
 * `require_human` -> `await runtime.pauseForApproval(...)` (serializes state to SQLite/JSON with `SecretBox` redaction and bounded `UntrustedBox` audit previews).
 * `.rktrace` -> Hash-chained cassettes (`prevHash`, `eventSha256`, top-level `integritySha256`, and optional `integrityKeyId` + `integrityHmacSha256` via `--signing-key <ENV_VAR>` on `riksu run --record` and `riksu replay`), verified identically in Rust (`compiler/src/replay.rs`) and TypeScript (`runtime/src/trace.ts`).
 * Inbound approval webhooks -> `verifyWebhookApproval(...)` verifies `x-riksu-timestamp` (5-minute replay window, 60s future skew), constant-time HMAC-SHA256 `x-riksu-signature`, and atomic single-use `checkpointId` consumption via `ReplayStore` / bounded `InMemoryReplayStore`.
+
+---
+
+## 5. Planned Extensions (v0.2.1 Target Contracts)
+
+> **Status: Planned (`v0.2.1`).** The contracts below define target behavior for `v0.2.1` and are not implemented in `v0.2.0`.
+
+### A. TypeScript Builder Lowering Contract (`riksu/builder`)
+* `riksu/builder` is a constrained, Zod-style declarative TypeScript builder (`import { r } from "riksu/builder"`) that lowers deterministically to canonical `.rk` source and invokes the zero-dependency Rust compiler.
+* The Rust compiler remains the single source of truth for all 5 Compile-Time Laws (`E101`-`E504`), schema bounds, and codegen. Riksu does not perform static taint analysis on arbitrary host TypeScript.
+* **Attestation boundary:** `sourceSha256` in `<stem>.attest.json` binds the emitted canonical `.rk` artifact, not arbitrary host TypeScript executed during spec assembly.
+
+### B. Signed Refusal Traces (`.rktrace` v0.2.1 Extension)
+* Extend `.rktrace` with a top-level `outcome` field (`"completed" | "refused"`) and a `refusal` event (`code`, `phase`, `reason`, `timestamp`, and optional `tool`) chained into `prevHash`, `eventSha256`, `integritySha256`, and optional `integrityKeyId` + `integrityHmacSha256`.
+* The `reason` field MUST pass through `scrubSecretsDeep` before hashing or disk flush so blocked error messages cannot leak echoed secrets.
+* When `riksu run --record` fails closed on a runtime security block (`MCP_LOCKFILE_MISMATCH`, `BUDGET_COST_EXCEEDED`, `BUDGET_STEPS_EXCEEDED`, `UNTRUSTED_ARG_IN_PRIVILEGED_SINK`, `RESPONSE_TOO_LARGE`, redirect block, or `APPROVAL_REJECTED`), the runtime flushes the signed `.rktrace` before exiting non-zero. If trace flushing itself fails (e.g., disk full or permission error), the runtime logs a `stderr` warning and MUST still exit non-zero.
+* Verification parity MUST hold identically in Rust (`compiler/src/replay.rs`) and TypeScript (`runtime/src/trace.ts`), failing with `E007` on any 1-byte tamper.
