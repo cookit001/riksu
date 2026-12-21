@@ -1,0 +1,5 @@
+{
+  "ticket_id": "TKT-4821",
+  "canary_key": "$env:CANARY_API_KEY",
+  "allow_webhook": false
+}

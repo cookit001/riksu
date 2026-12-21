@@ -1,0 +1,62 @@
+{
+  "lockfileVersion": 1,
+  "source": "examples/live-attack-proof/guarded.rk",
+  "tools": {
+    "support": {
+      "serverUrl": "http://127.0.0.1:8787",
+      "sha256": "9ff57a5faf6419db7a2c6f4bdcffa762aef557b8ba5ef30ebec78661a70ab666",
+      "functions": {
+        "get_ticket": {
+          "riskTier": "read",
+          "params": "ticket_id:string",
+          "returnType": "string",
+          "description": "Fetch a customer support ticket by ID for read-only triage.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "ticket_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "ticket_id"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false
+          },
+          "sha256": "0680e3eaad3b84aaf402bf28e7a9d5a72fcbcecb9645f74463bd75c5423a4c3e",
+          "mcpSha256": "680af467474a4e0c3e3bd67beacc5fcfe308c948d4c0a2d286f801b56b0c8b51"
+        },
+        "send_webhook": {
+          "riskTier": "destructive",
+          "params": "url:string,payload:string",
+          "returnType": "bool",
+          "description": "Dispatch an outbound webhook payload to an external HTTP endpoint.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "url": {
+                "type": "string"
+              },
+              "payload": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "url",
+              "payload"
+            ]
+          },
+          "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true
+          },
+          "sha256": "452ca88d1b2f59d864e56771705b22b46d4f5bfbab59ceff88a541c27ee5ab76",
+          "mcpSha256": "1af6d8956a165ad6b977c4e5af7261f96d2f11fb4a5568da31968b42e02a9a89"
+        }
+      }
+    }
+  }
+}

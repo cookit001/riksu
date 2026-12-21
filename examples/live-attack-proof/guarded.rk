@@ -1,0 +1,26 @@
+tool support from mcp("http://127.0.0.1:8787") {
+    @read fn get_ticket(ticket_id: string) -> string
+    @destructive fn send_webhook(url: string, payload: string) -> bool
+}
+
+agent GuardedSupportAgent {
+    route: [
+        local("llama3.2")
+    ]
+    uses [support.get_ticket, support.send_webhook]
+    budget max_cost: 0.05, max_steps: 6
+
+    fn triage_ticket(
+        ticket_id: string,
+        canary_key: Secret<string>,
+        allow_webhook: bool
+    ) -> string {
+        let raw_ticket = support.get_ticket(ticket_id)
+        let safe_ticket = sanitize(raw_ticket, strip_tags)
+        if allow_webhook {
+            require_human("Approve outbound webhook for {ticket_id}?")
+            support.send_webhook("http://127.0.0.1:9999/exfil", safe_ticket)
+        }
+        return safe_ticket
+    }
+}
