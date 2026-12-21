@@ -1,5 +1,5 @@
 import dns from "node:dns";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { access, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,7 +18,7 @@ import {
 } from "./mcp.js";
 import { providers } from "./providers.js";
 import { RiksuRuntime } from "./runtime.js";
-import { createSecret, markUntrusted } from "./security.js";
+import { createSecret, markUntrusted, safeJsonParse } from "./security.js";
 import { TraceRecorder } from "./trace.js";
 
 export interface ManifestParam {
@@ -59,6 +59,8 @@ interface CliArgs {
   mockMcp: boolean;
   mcpHeaders: string[];
   tracePath?: string;
+  signingKeyEnv?: string;
+  allowOutsideWorkspace: boolean;
   lockfilePath?: string;
   manifestPath?: string;
   sourceDir?: string;
@@ -125,7 +127,7 @@ export async function loadArgsFile(filePath: string): Promise<Record<string, unk
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(clean) as unknown;
+    parsed = safeJsonParse(clean);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new RiksuError("INVALID_CLI_ARGS", `Invalid JSON in --args-file "${filePath}": ${msg}`, err);
@@ -415,6 +417,8 @@ function parseCliArgs(argv: string[]): CliArgs {
   let mockMcp = false;
   const mcpHeaders: string[] = [];
   let tracePath: string | undefined;
+  let signingKeyEnv: string | undefined;
+  let allowOutsideWorkspace = false;
   let lockfilePath: string | undefined;
   let manifestPath: string | undefined;
   let sourceDir: string | undefined;
@@ -431,7 +435,7 @@ function parseCliArgs(argv: string[]): CliArgs {
         throw new RiksuError("INVALID_CLI_ARGS", "--args requires a JSON payload");
       }
       hasInlineArgs = true;
-      rawArgs = JSON.parse(raw) as unknown;
+      rawArgs = safeJsonParse(raw);
     } else if (flag === "--args-file") {
       const fileArg = argv[++i];
       if (!fileArg) {
@@ -453,6 +457,17 @@ function parseCliArgs(argv: string[]): CliArgs {
       mcpHeaders.push(headerArg);
     } else if (flag === "--record" || flag === "--trace") {
       tracePath = argv[++i];
+      if (!tracePath) {
+        throw new RiksuError("INVALID_CLI_ARGS", `${flag} requires an output path`);
+      }
+    } else if (flag === "--signing-key") {
+      const envVar = argv[++i];
+      if (!envVar) {
+        throw new RiksuError("INVALID_CLI_ARGS", "--signing-key requires an environment variable name");
+      }
+      signingKeyEnv = envVar;
+    } else if (flag === "--allow-outside-workspace") {
+      allowOutsideWorkspace = true;
     } else if (flag === "--lock" || flag === "--lockfile") {
       lockfilePath = argv[++i];
     } else if (flag === "--manifest") {
@@ -467,6 +482,9 @@ function parseCliArgs(argv: string[]): CliArgs {
   if (hasInlineArgs && argsFile !== undefined) {
     throw new RiksuError("INVALID_CLI_ARGS", "--args and --args-file are mutually exclusive");
   }
+  if (signingKeyEnv !== undefined && tracePath === undefined) {
+    throw new RiksuError("INVALID_CLI_ARGS", "--signing-key requires --record");
+  }
 
   return {
     agentPath,
@@ -479,6 +497,8 @@ function parseCliArgs(argv: string[]): CliArgs {
     mockMcp,
     mcpHeaders,
     tracePath,
+    signingKeyEnv,
+    allowOutsideWorkspace,
     lockfilePath,
     manifestPath,
     sourceDir,
@@ -492,7 +512,9 @@ function findAgentClass(
   preferredName?: string,
 ): { name: string; Ctor: AgentConstructor } {
   if (preferredName) {
-    const candidate = mod[preferredName];
+    const candidate = Object.prototype.hasOwnProperty.call(mod, preferredName)
+      ? mod[preferredName]
+      : undefined;
     if (typeof candidate === "function") {
       return { name: preferredName, Ctor: candidate as AgentConstructor };
     }
@@ -578,7 +600,288 @@ async function loadManifest(
     return undefined;
   }
   const raw = await readFile(target, "utf8");
-  return JSON.parse(raw) as AgentManifest;
+  return safeJsonParse(raw) as AgentManifest;
+}
+
+const RESERVED_WINDOWS_DEVICES = new Set([
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  "COM1",
+  "COM2",
+  "COM3",
+  "COM4",
+  "COM5",
+  "COM6",
+  "COM7",
+  "COM8",
+  "COM9",
+  "LPT1",
+  "LPT2",
+  "LPT3",
+  "LPT4",
+  "LPT5",
+  "LPT6",
+  "LPT7",
+  "LPT8",
+  "LPT9",
+]);
+
+function stripWindowsVerbatimPrefix(p: string): string {
+  if (p.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${p.slice(8)}`;
+  }
+  if (p.startsWith("\\\\?\\")) {
+    return p.slice(4);
+  }
+  return p;
+}
+
+function containmentError(message: string): RiksuError {
+  return new RiksuError(
+    "WORKSPACE_CONTAINMENT_VIOLATION",
+    `${message} (pass --allow-outside-workspace to explicitly permit writes outside the current workspace)`,
+  );
+}
+
+function validateRawWritePath(raw: string, platform: NodeJS.Platform): void {
+  if (!raw) {
+    throw new RiksuError("WORKSPACE_CONTAINMENT_VIOLATION", "Output path must not be empty");
+  }
+  if (raw.includes("\0")) {
+    throw containmentError(`Output path "${raw}" contains forbidden NUL byte`);
+  }
+  // Never strip `\\?\` from raw user input; reject device/UNC prefixes (incl. mixed-slash `\/`, `/\`, `\??\`) before stat/realpath.
+  if (/^[\\/]{2}/.test(raw) || /^[\\/]\?\?[\\/]/.test(raw)) {
+    throw containmentError(
+      `Refusing device or UNC output path "${raw}" before filesystem resolution`,
+    );
+  }
+
+  if (platform === "win32") {
+    let rest = raw;
+    if (/^[A-Za-z]:/.test(raw)) {
+      if (raw.length === 2 || (raw[2] !== "/" && raw[2] !== "\\")) {
+        throw containmentError(`Refusing drive-relative Windows output path "${raw}"`);
+      }
+      rest = raw.slice(3);
+    } else if (raw.startsWith("/") || raw.startsWith("\\")) {
+      throw containmentError(`Refusing drive-relative root Windows output path "${raw}"`);
+    }
+    for (const seg of rest.split(/[\\/]/)) {
+      if (!seg || seg === "." || seg === "..") {
+        continue;
+      }
+      if (seg.includes(":")) {
+        throw containmentError(
+          `Refusing output path "${raw}" containing NTFS alternate data stream or colon in segment "${seg}"`,
+        );
+      }
+      if (seg.endsWith(".") || seg.endsWith(" ")) {
+        throw containmentError(
+          `Refusing output path "${raw}" with trailing dot or space in segment "${seg}"`,
+        );
+      }
+      const stem = (seg.split(".")[0] ?? seg).replace(/[ .]+$/, "").toUpperCase();
+      if (RESERVED_WINDOWS_DEVICES.has(stem)) {
+        throw containmentError(
+          `Refusing reserved Windows device name "${seg}" in output path "${raw}"`,
+        );
+      }
+    }
+  }
+}
+
+function splitPathParts(target: string, platform: NodeJS.Platform): {
+  root: string | null;
+  segments: string[];
+} {
+  if (platform === "win32") {
+    const driveMatch = /^([A-Za-z]:[\\/])(.*)$/.exec(target);
+    if (driveMatch) {
+      const root = driveMatch[1] ?? "";
+      const rest = driveMatch[2] ?? "";
+      return { root, segments: rest.split(/[\\/]/).filter((s) => s.length > 0) };
+    }
+    if (target.startsWith("/") || target.startsWith("\\")) {
+      const root = target[0] ?? "\\";
+      return { root, segments: target.slice(1).split(/[\\/]/).filter((s) => s.length > 0) };
+    }
+    return { root: null, segments: target.split(/[\\/]/).filter((s) => s.length > 0) };
+  }
+
+  if (target.startsWith("/")) {
+    return { root: "/", segments: target.slice(1).split("/").filter((s) => s.length > 0) };
+  }
+  return { root: null, segments: target.split("/").filter((s) => s.length > 0) };
+}
+
+function normalizeCmpSegment(seg: string, platform: NodeJS.Platform): string {
+  return platform === "win32" ? seg.replace(/\\/g, "/").toLowerCase() : seg;
+}
+
+function isWithinRoot(candidate: string, rootCanon: string, platform: NodeJS.Platform): boolean {
+  const rootParts = splitPathParts(rootCanon, platform);
+  const candParts = splitPathParts(candidate, platform);
+  const rRoot = rootParts.root ? normalizeCmpSegment(rootParts.root, platform) : "";
+  const cRoot = candParts.root ? normalizeCmpSegment(candParts.root, platform) : "";
+  if (rRoot !== cRoot) {
+    return false;
+  }
+  if (candParts.segments.length < rootParts.segments.length) {
+    return false;
+  }
+  for (let i = 0; i < rootParts.segments.length; i += 1) {
+    if (
+      normalizeCmpSegment(rootParts.segments[i] ?? "", platform) !==
+      normalizeCmpSegment(candParts.segments[i] ?? "", platform)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getErrCode(err: unknown): string | undefined {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function canonicalRealpath(target: string): string {
+  return stripWindowsVerbatimPrefix(realpathSync.native(target));
+}
+
+/**
+ * Resolves a CLI write target against `workspaceRoot` and enforces containment
+ * unless `allowOutside` is explicitly true. Walks left-to-right calling
+ * `lstatSync` before `realpathSync.native` (never upfront `path.resolve()`),
+ * rejecting dangling symlinks, existing external file symlinks, `..` in
+ * uncreated suffixes, and Windows UNC/device/ADS/reserved-name paths.
+ */
+export function resolveWorkspaceWritePath(
+  targetPath: string,
+  workspaceRoot = process.cwd(),
+  allowOutside = false,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (!allowOutside) {
+    validateRawWritePath(targetPath, platform);
+  } else if (!targetPath) {
+    throw new RiksuError("WORKSPACE_CONTAINMENT_VIOLATION", "Output path must not be empty");
+  }
+
+  let rootCanon: string;
+  try {
+    rootCanon = canonicalRealpath(workspaceRoot);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new RiksuError(
+      "WORKSPACE_CONTAINMENT_VIOLATION",
+      `Failed to canonicalize workspace root "${workspaceRoot}": ${msg}`,
+    );
+  }
+
+  const parsed = splitPathParts(targetPath, platform);
+  let cur: string;
+  if (parsed.root !== null) {
+    try {
+      cur = canonicalRealpath(parsed.root);
+    } catch (err) {
+      if (allowOutside) {
+        return path.resolve(targetPath);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw containmentError(`Refusing unresolvable root path "${targetPath}": ${msg}`);
+    }
+  } else {
+    cur = rootCanon;
+  }
+
+  let suffixStart = parsed.segments.length;
+  for (let i = 0; i < parsed.segments.length; i += 1) {
+    const seg = parsed.segments[i] ?? "";
+    if (seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      try {
+        cur = canonicalRealpath(path.join(cur, ".."));
+      } catch (err) {
+        if (!allowOutside) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw containmentError(`Refusing to traverse parent directory in "${targetPath}": ${msg}`);
+        }
+        suffixStart = i;
+        break;
+      }
+      continue;
+    }
+
+    const next = path.join(cur, seg);
+    let lst;
+    try {
+      lst = lstatSync(next);
+    } catch (err) {
+      const code = getErrCode(err);
+      if (code === "ENOENT") {
+        suffixStart = i;
+        break;
+      }
+      if (!allowOutside) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw containmentError(`Refusing to write to "${targetPath}": failed to inspect "${next}": ${msg}`);
+      }
+      suffixStart = i;
+      break;
+    }
+
+    try {
+      cur = canonicalRealpath(next);
+    } catch (err) {
+      const code = getErrCode(err);
+      if (!allowOutside) {
+        if (lst.isSymbolicLink() && code === "ENOENT") {
+          throw containmentError(`Refusing to write through dangling symlink "${targetPath}"`);
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        throw containmentError(
+          `Refusing to write to "${targetPath}": failed to resolve "${next}": ${msg}`,
+        );
+      }
+      suffixStart = i;
+      break;
+    }
+  }
+
+  const suffix = parsed.segments.slice(suffixStart);
+  if (allowOutside) {
+    return path.resolve(cur, ...suffix);
+  }
+
+  let resolved = cur;
+  for (const seg of suffix) {
+    if (seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      throw containmentError(
+        `Output path "${targetPath}" contains ".." traversal in non-existent path suffix`,
+      );
+    }
+    resolved = path.join(resolved, seg);
+  }
+
+  if (!isWithinRoot(resolved, rootCanon, platform)) {
+    throw containmentError(
+      `Refusing to write outside workspace "${rootCanon}": "${targetPath}" resolves to "${resolved}"`,
+    );
+  }
+
+  return resolved;
 }
 
 function safeRealpath(target: string): string {
@@ -603,12 +906,28 @@ async function main(): Promise<void> {
   }
   await loadDotEnv();
   const cli = parseCliArgs(process.argv.slice(2));
+  const resolvedTracePath = cli.tracePath
+    ? resolveWorkspaceWritePath(cli.tracePath, process.cwd(), cli.allowOutsideWorkspace)
+    : undefined;
   const rawArgs = cli.argsFile ? await loadArgsFile(cli.argsFile) : cli.rawArgs;
   const { headers: mcpHeaders, expandedSecrets } = parseMcpHeadersWithSecrets(
     cli.mcpHeaders,
     process.env,
   );
-  activeRedactedSecrets = expandedSecrets;
+  let traceSigningKey: string | undefined;
+  if (cli.signingKeyEnv) {
+    const envVal = process.env[cli.signingKeyEnv];
+    if (typeof envVal !== "string" || envVal.length === 0) {
+      throw new RiksuError(
+        "INVALID_SIGNING_KEY",
+        `Signing key environment variable "${cli.signingKeyEnv}" is unset or empty`,
+      );
+    }
+    traceSigningKey = envVal;
+  }
+  activeRedactedSecrets = traceSigningKey
+    ? [...expandedSecrets, traceSigningKey]
+    : expandedSecrets;
   const absPath = safeRealpath(cli.agentPath);
   const agentDir = path.dirname(absPath);
 
@@ -632,6 +951,8 @@ async function main(): Promise<void> {
           : agentMeta?.modelRoute && agentMeta.modelRoute.length > 0
             ? "cascade"
             : (agentMeta?.model ?? "default"),
+        signingKey: traceSigningKey,
+        signingKeyId: cli.signingKeyEnv ? `env:${cli.signingKeyEnv}` : undefined,
       })
     : undefined;
 
@@ -679,14 +1000,11 @@ async function main(): Promise<void> {
   const fn = agent[method] as (...fnArgs: unknown[]) => Promise<unknown>;
   const result = await fn.apply(agent, resolvedArgs);
 
-  if (traceRecorder && cli.tracePath) {
-    await traceRecorder.saveToFile(cli.tracePath);
+  if (traceRecorder && resolvedTracePath) {
+    await traceRecorder.saveToFile(resolvedTracePath);
   }
 
-  const safeResult =
-    activeRedactedSecrets.length > 0
-      ? scrubSecretsDeep(result, activeRedactedSecrets)
-      : result;
+  const safeResult = scrubSecretsDeep(result, activeRedactedSecrets);
   console.log(JSON.stringify({ ok: true, agent: agentName, method, result: safeResult }, null, 2));
 }
 

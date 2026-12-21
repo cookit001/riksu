@@ -2,6 +2,7 @@ import type { z } from "zod";
 import {
   ApprovalManager,
   redactSecretsDeep,
+  sanitizeApprovalPrompt,
   type ApprovalCheckpoint,
   type ApprovalDecision,
   type ApprovalOutcome,
@@ -9,6 +10,7 @@ import {
   type CheckpointStore,
   type PauseForApprovalOptions,
 } from "./approval.js";
+import type { Untrusted } from "./security.js";
 import { BudgetGuard } from "./budget.js";
 import {
   MockLlmProvider,
@@ -30,7 +32,7 @@ import {
   type PromptCallOptions,
   type PromptRequest,
 } from "./prompt.js";
-import type { LlmTraceEvent, TraceRecorder } from "./trace.js";
+import type { TraceRecorder } from "./trace.js";
 
 export interface RiksuRuntimeOptions {
   agentName?: string;
@@ -72,7 +74,6 @@ export class RiksuRuntime {
   private readonly traceRecorder?: TraceRecorder;
   private readonly mcpBeforeCall?: McpBeforeCallHook;
   private readonly mcpClients = new Map<string, McpClient>();
-  private lastLlmTraceEvent?: LlmTraceEvent;
 
   constructor(options: RiksuRuntimeOptions = {}) {
     this.agentName = options.agentName ?? "RiksuAgent";
@@ -87,7 +88,9 @@ export class RiksuRuntime {
     this.logger = options.logger ?? ((...args: unknown[]) => console.log(...args));
     this.lockfile = options.lockfile;
     this.timeoutMs = options.timeoutMs;
-    this.#headers = options.headers ? { ...options.headers } : undefined;
+    this.#headers = options.headers
+      ? Object.assign(Object.create(null) as Record<string, string>, options.headers)
+      : undefined;
     this.#redactedSecrets = extractSensitiveHeaderValues(
       this.#headers,
       options.redactedSecrets,
@@ -102,7 +105,7 @@ export class RiksuRuntime {
       baseLlm.bindBudget?.(this.budget);
       if (this.traceRecorder) {
         baseLlm.setTraceObserver?.((event) => {
-          this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
+          this.traceRecorder?.recordLlm({
             model: event.model,
             tier: event.tier,
             escalatedFrom: event.escalatedFrom,
@@ -120,7 +123,7 @@ export class RiksuRuntime {
         name: baseLlm.name,
         complete: async (request) => {
           const response = await baseLlm.complete(request);
-          this.lastLlmTraceEvent = this.traceRecorder?.recordLlm({
+          this.traceRecorder?.recordLlm({
             model: response.model ?? request.model,
             tier: response.tier,
             escalatedFrom: response.escalatedFrom,
@@ -140,6 +143,7 @@ export class RiksuRuntime {
       agentName: this.agentName,
       store: options.checkpointStore,
       onApprovalRequired: options.onApprovalRequired,
+      redactedSecrets: this.#redactedSecrets,
     });
   }
 
@@ -172,9 +176,7 @@ export class RiksuRuntime {
           label: options.label,
         });
       } finally {
-        if (this.lastLlmTraceEvent) {
-          this.lastLlmTraceEvent.budgetAfter = this.budget.snapshot();
-        }
+        this.traceRecorder?.updateLastLlmBudget(this.budget.snapshot());
       }
     }
 
@@ -187,9 +189,7 @@ export class RiksuRuntime {
         maxRetries: promptOrRequest.maxRetries ?? this.defaultMaxRetries,
       });
     } finally {
-      if (this.lastLlmTraceEvent) {
-        this.lastLlmTraceEvent.budgetAfter = this.budget.snapshot();
-      }
+      this.traceRecorder?.updateLastLlmBudget(this.budget.snapshot());
     }
   }
 
@@ -198,18 +198,20 @@ export class RiksuRuntime {
    * budget usage into a checkpoint.
    */
   async pauseForApproval(
-    prompt: string,
+    prompt: string | Untrusted<string>,
     state: Record<string, unknown> = {},
     options: PauseForApprovalOptions = {},
   ): Promise<ApprovalOutcome> {
-    const redactedState = redactSecretsDeep(state) as Record<string, unknown>;
+    const safePrompt = sanitizeApprovalPrompt(prompt, this.#redactedSecrets);
+    const redactedState = redactSecretsDeep(state, this.#redactedSecrets) as Record<string, unknown>;
     const serializedState: Record<string, unknown> = {
       ...redactedState,
       __budget: this.budget.toJSON(),
     };
 
-    return this.approvals.pauseForApproval(prompt, serializedState, {
+    return this.approvals.pauseForApproval(safePrompt, serializedState, {
       ...options,
+      redactedSecrets: this.#redactedSecrets,
       resumeCheckpointId: options.resumeCheckpointId ?? this.resumeCheckpointId,
     });
   }
@@ -277,7 +279,7 @@ export class RiksuRuntime {
   /** Logs diagnostic values while automatically redacting any `Secret<T>` instances and sensitive header secrets. */
   log(...args: unknown[]): void {
     const safeArgs = args.map((arg) =>
-      scrubSecretsDeep(redactSecretsDeep(arg), this.#redactedSecrets),
+      scrubSecretsDeep(redactSecretsDeep(arg, this.#redactedSecrets), this.#redactedSecrets),
     );
     this.logger(...safeArgs);
   }

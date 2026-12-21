@@ -261,7 +261,7 @@ try {
 
   execFileSync(
     riksuBin,
-    ["build", cascadeRk, "--out-dir", buildDir, "--attest", "--signing-key", "RIKSU_PHASE2_KEY"],
+    ["build", cascadeRk, "--out-dir", buildDir, "--attest", "--signing-key", "RIKSU_PHASE2_KEY", "--allow-outside-workspace"],
     {
       cwd: repoRoot,
       env: { ...process.env, RIKSU_PHASE2_KEY: "phase2-ci-hmac-secret" },
@@ -322,6 +322,7 @@ try {
       "--mock",
       "--trace",
       cliTracePath,
+      "--allow-outside-workspace",
     ],
     { cwd: runtimeRoot, encoding: "utf8" },
   );

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { BudgetSimulator } from "./components/BudgetSimulator";
 import { McpRugPullLab } from "./components/McpRugPullLab";
 import { RiksuEditor, type EditorJumpTarget } from "./components/RiksuEditor";
+import { SafeRegexTester } from "./components/SafeRegexTester";
 import { TaintGraphInspector } from "./components/TaintGraphInspector";
 import { explainDiagnostic } from "./data/plainEnglish";
 import {
@@ -16,9 +17,79 @@ import {
 } from "./data/presets";
 import { useRiksuWorker } from "./hooks/useRiksuWorker";
 import { buildShareUrl, loadInitialStateFromUrl } from "./lib/urlState";
-import type { OutputTab, PresetId, TierId, ToggleScenarioId } from "./types";
+import type { OutputTab, PresetId, TierId, ToggleScenarioId, WasmCompileResult } from "./types";
 
 const LOCAL_CLI_SNIPPET = "npx riksu check agent.rk\nnpx riksu build agent.rk";
+const MAX_ISSUE_SNIPPET_CHARS = 1200;
+const MAX_ISSUE_URL_CHARS = 3800;
+
+function buildSecurityIssueUrl(params: {
+  tier: TierId;
+  presetId: PresetId;
+  source: string;
+  result: WasmCompileResult | null;
+}): string {
+  const { tier, presetId, source, result } = params;
+  const diagSummary = !result
+    ? "Pending"
+    : result.ok
+      ? "PASS · 5 Laws"
+      : `BLOCKED (${result.diagnostics.length}): ${result.diagnostics
+          .slice(0, 5)
+          .map((d) => `${d.code} (L${d.line}:${d.col})`)
+          .join(", ")}`;
+
+  const diagLines =
+    result && !result.ok
+      ? result.diagnostics
+          .slice(0, 5)
+          .map((d) => {
+            const msg = d.message.length > 160 ? `${d.message.slice(0, 157)}...` : d.message;
+            return `- \`${d.code}\` (line ${d.line}:${d.col}): ${msg}`;
+          })
+          .join("\n")
+      : "- None";
+
+  const makeUrl = (snippet: string) => {
+    const body = [
+      "### Environment",
+      "- Version: `v0.2.0` (Offline WASM Playground)",
+      `- Tier: \`${tier}\` · Preset: \`${presetId}\``,
+      `- Status: ${diagSummary}`,
+      "",
+      "### Diagnostics",
+      diagLines,
+      "",
+      "### Repro Snippet",
+      "```riksu",
+      snippet,
+      "```",
+      "",
+      "### Expected vs Actual",
+      "- **Expected:** ",
+      "- **Actual:** ",
+    ].join("\n");
+
+    const qs = new URLSearchParams({
+      title: "[Security] Potential bypass in Riksu v0.2.0",
+      labels: "security",
+      body,
+    });
+    return `https://github.com/cookit001/riksu/issues/new?${qs.toString()}`;
+  };
+
+  let limit = MAX_ISSUE_SNIPPET_CHARS;
+  let snippet =
+    source.length > limit ? `${source.slice(0, limit)}\n// ... (truncated)` : source;
+  let url = makeUrl(snippet);
+
+  while (url.length > MAX_ISSUE_URL_CHARS && limit > 200) {
+    limit = Math.floor(limit * 0.6);
+    snippet = `${source.slice(0, limit)}\n// ... (truncated)`;
+    url = makeUrl(snippet);
+  }
+  return url;
+}
 
 const TIERS: Array<{ id: TierId; label: string; sub: string }> = [
   { id: 1, label: "Tier 1 · Sandbox", sub: "Break / Fix" },
@@ -138,6 +209,10 @@ export function App() {
   const diagCount = worker.result?.diagnostics.length ?? 0;
   const isPass = worker.result?.ok === true;
   const isBlocked = worker.result?.ok === false;
+  const bypassIssueUrl = useMemo(
+    () => buildSecurityIssueUrl({ tier, presetId, source, result: worker.result }),
+    [tier, presetId, source, worker.result],
+  );
 
   const dispatchForTier = (nextTier: TierId, nextSource: string, nextLock: string | null) => {
     if (nextTier === 2 || nextTier === 4) {
@@ -296,7 +371,7 @@ export function App() {
           <div class="brand-text">
             <div class="brand-title">
               <h1>Riksu Playground</h1>
-              <span class="version-chip">v0.1.5</span>
+              <span class="version-chip">v0.2.0</span>
             </div>
             <span class="brand-sub">Zero-backend offline WASM security compiler</span>
           </div>
@@ -335,6 +410,19 @@ export function App() {
               </div>
             )}
           </div>
+
+          <a
+            class="btn btn-ghost bypass-link"
+            href={bypassIssueUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Report a security bypass on GitHub"
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 .25a.75.75 0 0 1 .27.05l5.5 2.2A.75.75 0 0 1 14.25 3.2v4.3c0 3.74-2.54 6.95-6.02 8.21a.75.75 0 0 1-.46 0C4.29 14.45 1.75 11.24 1.75 7.5V3.2a.75.75 0 0 1 .48-.7l5.5-2.2A.75.75 0 0 1 8 .25Zm0 1.56L3.25 3.71V7.5c0 3.06 2.04 5.71 4.75 6.77 2.71-1.06 4.75-3.71 4.75-6.77V3.71L8 1.81ZM7.25 5.25a.75.75 0 0 1 1.5 0v3.25a.75.75 0 0 1-1.5 0V5.25Zm.75 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z" />
+            </svg>
+            <span>Found a Bypass?</span>
+          </a>
 
           <a
             class="btn btn-ghost github-link"
@@ -397,7 +485,7 @@ export function App() {
                 onClick={() => handleSelectScenario(s.id, isSelected ? broken : true)}
               >
                 <span>{s.shortLabel}</span>
-                <span class="chip-law">{s.lawBadge}</span>
+                <span class={`chip-law ${s.lawBadge.startsWith("v0.2") ? "v02" : ""}`}>{s.lawBadge}</span>
               </button>
             );
           })}
@@ -608,6 +696,12 @@ export function App() {
                           </article>
                         );
                       })}
+
+                    <SafeRegexTester
+                      result={worker.regexResult}
+                      onCheckNow={worker.checkRegexNow}
+                      onCheckDebounced={worker.checkRegexDebounced}
+                    />
                   </>
                 )}
 

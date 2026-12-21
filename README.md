@@ -1,12 +1,12 @@
-# Riksu (v0.1.5)
+# Riksu (v0.2.0)
 
 **Riksu** (*Akkadian: binding treaty*) is a statically-checked, security-first programming language and compiler for autonomous AI agents. Write `.rk` agent specs verified at compile time against five security laws, and compile them into clean, ejectable TypeScript powered by `riksu/runtime`.
 
 [![Try Playground 2.0 — Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
-[![npm v0.1.5](https://img.shields.io/badge/npm-v0.1.5-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
+[![npm v0.2.0](https://img.shields.io/badge/npm-v0.2.0-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
 
-**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.1.5`) · `402 KB` (`144 KB` gzip) offline WebAssembly engine in a Web Worker — zero backend · `npm install -g riksu` && `riksu init .`
+**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.0`) · `402 KB` (`144 KB` gzip) offline WebAssembly engine in a Web Worker — zero backend · `npm install -g riksu` && `riksu init .`
 
 [![Riksu Playground 2.0 — Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
 
@@ -120,7 +120,7 @@ import { providers } from "riksu/runtime";
 ## Documentation
 
 - [`docs/SPEC.md`](docs/SPEC.md) — Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — 5-layer threat model, `v0.1.5` hardening status, and security roadmap.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) — 5-layer threat model, `v0.2.0` hardening status, and security roadmap.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Engineering governance rules and verification workflow.
 - [`SECURITY.md`](SECURITY.md) — Private vulnerability reporting policy.
 

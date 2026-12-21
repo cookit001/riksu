@@ -1,9 +1,11 @@
 export {
   ApprovalManager,
   InMemoryCheckpointStore,
+  InMemoryReplayStore,
   JsonFileCheckpointStore,
   approvals,
   redactSecretsDeep,
+  verifyWebhookApproval,
   type ApprovalCheckpoint,
   type ApprovalDecision,
   type ApprovalManagerOptions,
@@ -11,9 +13,13 @@ export {
   type ApprovalResolver,
   type ApprovalStatus,
   type CheckpointStore,
+  type InMemoryReplayStoreOptions,
   type PauseForApprovalOptions,
   type PendingToolSummary,
+  type ReplayStore,
   type TerminalApprovalOptions,
+  type VerifiedWebhookApproval,
+  type VerifyWebhookApprovalOptions,
   type WebhookApprovalOptions,
 } from "./approval.js";
 
@@ -37,6 +43,12 @@ export {
   type McpToolErrorOptions,
   type SchemaValidationErrorOptions,
 } from "./errors.js";
+
+export {
+  MAX_HTTP_ERROR_RESPONSE_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  readBoundedResponseText,
+} from "./http.js";
 
 export {
   MockLlmProvider,
@@ -95,11 +107,14 @@ export {
   canonicalJson,
   canonicalMcpFunctionSignature,
   canonicalMcpSpecSignature,
+  canonicalTypeToJsonSchema,
   computeMcpFunctionHash,
   computeMcpSpecHash,
   createMcpClient,
   extractSensitiveHeaderValues,
   fetchMcpToolsList,
+  formatCanonicalParamType,
+  formatCanonicalParams,
   loadMcpLockfile,
   normalizeMcpToolSpec,
   parseMcpLockfile,
@@ -107,6 +122,8 @@ export {
   scrubSecretStrings,
   scrubSecretsDeep,
   validateMcpHeaderPair,
+  type CanonicalParamSpec,
+  type CanonicalTypeSpec,
   type McpBeforeCallHook,
   type McpBeforeCallResult,
   type McpCallContext,
@@ -133,11 +150,14 @@ export {
 
 export {
   ReplayRunner,
+  TRACE_GENESIS_HASH,
   TraceRecorder,
   parseTrace,
+  verifyTraceIntegrity,
   type DryRunMockedCall,
   type LlmTraceEvent,
   type McpTraceEvent,
+  type ParseTraceOptions,
   type ReplayCassetteResult,
   type ReplayRunnerOptions,
   type RiksuTrace,
@@ -163,18 +183,29 @@ export {
 } from "./runtime.js";
 
 export {
+  MAX_JSON_DEPTH,
+  MAX_UNTRUSTED_AUDIT_PREVIEW_CHARS,
   alphanumeric_id,
   createSecret,
   finite_float,
+  formatUntrustedForAudit,
   isSecret,
+  isUntrustedBox,
   markUntrusted,
+  markUntrustedList,
   non_empty_text,
   non_negative_int,
   positive_int,
+  reject_homoglyphs,
   revealSecret,
+  safeJsonParse,
+  safeJsonParseStrict,
   sanitize,
   sanitizeAsync,
   strip_tags,
+  untrustedConcat,
+  untrustedField,
+  untrustedTemplate,
   validators,
   wrapUntrusted,
   type Secret,

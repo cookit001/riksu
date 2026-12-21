@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::checker::CheckedProgram;
+use crate::constraints::format_canonical_type_expr;
 use crate::diagnostics::{
     Diagnostic, ERR_LAW3_ANNOTATION, ERR_LOCKFILE_DRIFT, ERR_LOCKFILE_HASH,
     ERR_LOCKFILE_JSON, ERR_LOCKFILE_MISSING,
@@ -34,12 +35,7 @@ pub fn canonical_function_signature(
 }
 
 fn format_type_expr(ty: &TypeExpr) -> String {
-    match ty {
-        TypeExpr::Named(name, _) => name.clone(),
-        TypeExpr::Untrusted(inner, _) => format!("Untrusted<{}>", format_type_expr(inner)),
-        TypeExpr::Secret(inner, _) => format!("Secret<{}>", format_type_expr(inner)),
-        TypeExpr::List(inner, _) => format!("List<{}>", format_type_expr(inner)),
-    }
+    format_canonical_type_expr(ty)
 }
 
 fn type_expr_to_json_schema(
@@ -55,6 +51,19 @@ fn type_expr_to_json_schema(
             ("type", JsonVal::String("array".to_string())),
             ("items", type_expr_to_json_schema(inner, program, visited)),
         ]),
+        // Offline lockfile baseline synthesis emits unconstrained wire JSON Schema types only;
+        // local `.rk` tightening constraints stay pinned in `params`/`sha256` and never pollute
+        // `mcpSha256`. (`riksu lock --live` stores the remote server's exact `tools/list` schema.)
+        TypeExpr::Enum(_) => JsonVal::obj(vec![("type", JsonVal::String("string".to_string()))]),
+        TypeExpr::Constrained(c) => {
+            let wire_ty = match c.base.as_str() {
+                "int" => "integer",
+                "float" => "number",
+                "string" => "string",
+                _ => "object",
+            };
+            JsonVal::obj(vec![("type", JsonVal::String(wire_ty.to_string()))])
+        }
         TypeExpr::Named(name, _) => match name.as_str() {
             "string" => JsonVal::obj(vec![("type", JsonVal::String("string".to_string()))]),
             "bool" => JsonVal::obj(vec![("type", JsonVal::String("boolean".to_string()))]),
@@ -703,6 +712,297 @@ fn short_hash(h: &str) -> &str {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrlAuthority {
+    scheme: String,
+    has_userinfo: bool,
+    has_backslash: bool,
+    host_port: String,
+}
+
+fn parse_url_authority(url: &str) -> ParsedUrlAuthority {
+    let trimmed = url.trim();
+    let has_backslash = trimmed.contains('\\');
+    let Some((scheme_raw, after_scheme)) = trimmed.split_once("://") else {
+        return ParsedUrlAuthority {
+            scheme: String::new(),
+            has_userinfo: false,
+            has_backslash,
+            host_port: String::new(),
+        };
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let auth_end = after_scheme
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..auth_end];
+    let (has_userinfo, host_raw) = match authority.rsplit_once('@') {
+        Some((_, host_part)) => (true, host_part),
+        None => (false, authority),
+    };
+    ParsedUrlAuthority {
+        scheme,
+        has_userinfo,
+        has_backslash,
+        host_port: host_raw.to_ascii_lowercase(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedServerUrl {
+    pub tool: String,
+    pub url: String,
+    pub has_userinfo: bool,
+    pub has_backslash: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedServerUrl {
+    pub tool: String,
+    pub previous_url: String,
+    pub new_url: String,
+    pub previous_host_port: String,
+    pub new_host_port: String,
+    pub scheme_downgrade: bool,
+    pub authority_changed: bool,
+    pub has_userinfo: bool,
+    pub has_backslash: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockfileServerDiff {
+    pub prior_exists: bool,
+    pub prior_parse_warning: Option<String>,
+    pub pinned_servers: Vec<(String, String)>,
+    pub added_servers: Vec<AddedServerUrl>,
+    pub changed_servers: Vec<ChangedServerUrl>,
+}
+
+impl LockfileServerDiff {
+    /// Returns true if any new/changed server URL or unparseable prior lockfile was detected.
+    pub fn has_drift(&self) -> bool {
+        self.prior_parse_warning.is_some()
+            || !self.added_servers.is_empty()
+            || !self.changed_servers.is_empty()
+    }
+
+    /// Returns true when `--strict-new-servers` must fail closed.
+    /// Fails on missing prior lockfile (prevents `git rm riksu.lock` CI bypass),
+    /// malformed prior lockfile, or any newly added / changed server URL.
+    pub fn should_fail_strict(&self) -> bool {
+        !self.prior_exists || self.has_drift()
+    }
+
+    /// Formats concise, structured `stderr` notes/warnings for `riksu lock`.
+    pub fn format_stderr_messages(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.prior_exists {
+            if self.pinned_servers.is_empty() {
+                lines.push("note: created initial `riksu.lock` (no MCP servers declared)".to_string());
+            } else {
+                let list = self
+                    .pinned_servers
+                    .iter()
+                    .map(|(tool, url)| format!("{} ({})", tool, url))
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                lines.push(format!(
+                    "note: created initial `riksu.lock` pinning MCP server URL(s): {}",
+                    list
+                ));
+                for (tool, url) in &self.pinned_servers {
+                    let parsed_auth = parse_url_authority(url);
+                    if parsed_auth.has_userinfo {
+                        lines.push(format!(
+                            "warning[{}]: pinned URL for `{}` contains authority userinfo (`@`): `{}` (potential host spoofing)",
+                            ERR_LOCKFILE_DRIFT, tool, url
+                        ));
+                    }
+                    if parsed_auth.has_backslash {
+                        lines.push(format!(
+                            "warning[{}]: pinned URL for `{}` contains raw backslash (`\\`): `{}` (potential WHATWG authority confusion)",
+                            ERR_LOCKFILE_DRIFT, tool, url
+                        ));
+                    }
+                }
+            }
+            return lines;
+        }
+
+        if let Some(err_msg) = &self.prior_parse_warning {
+            lines.push(format!(
+                "warning[{}]: existing `riksu.lock` could not be parsed for server URL drift check: {}",
+                ERR_LOCKFILE_DRIFT, err_msg
+            ));
+        }
+
+        if !self.added_servers.is_empty() || !self.changed_servers.is_empty() {
+            lines.push(format!(
+                "warning[{}]: MCP server URL change(s) detected in `riksu.lock`:",
+                ERR_LOCKFILE_DRIFT
+            ));
+            for added in &self.added_servers {
+                let mut detail = format!("  [NEW] tool `{}` -> `{}`", added.tool, added.url);
+                if added.has_userinfo {
+                    detail.push_str(" [authority userinfo `@` detected — verify host]");
+                }
+                if added.has_backslash {
+                    detail.push_str(" [backslash `\\` in URL — potential WHATWG authority confusion]");
+                }
+                lines.push(detail);
+            }
+            for changed in &self.changed_servers {
+                let mut flags = Vec::new();
+                if changed.scheme_downgrade {
+                    flags.push("scheme downgrade https:// -> http://".to_string());
+                }
+                if changed.authority_changed {
+                    flags.push(format!(
+                        "host/port changed `{}` -> `{}`",
+                        changed.previous_host_port, changed.new_host_port
+                    ));
+                }
+                if changed.has_userinfo {
+                    flags.push("authority userinfo `@` detected — verify host".to_string());
+                }
+                if changed.has_backslash {
+                    flags.push("backslash `\\` in URL — potential WHATWG authority confusion".to_string());
+                }
+                let suffix = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join("; "))
+                };
+                lines.push(format!(
+                    "  [CHANGED] tool `{}`: `{}` -> `{}`{}",
+                    changed.tool, changed.previous_url, changed.new_url, suffix
+                ));
+            }
+            lines.push(
+                "warning: review the `riksu.lock` diff manually before committing or deploying."
+                    .to_string(),
+            );
+        }
+
+        lines
+    }
+}
+
+fn extract_lockfile_server_urls(lock_json: &str) -> Result<BTreeMap<String, String>, String> {
+    let (root, _) = parse_json(LOCKFILE_VIRTUAL_PATH, lock_json, ERR_LOCKFILE_JSON)
+        .map_err(|d| d.message)?;
+    let JsonVal::Object(root_map) = root else {
+        return Err("expected root JSON object".to_string());
+    };
+    let Some((JsonVal::Object(tools_map), _)) = root_map.get("tools") else {
+        return Err("missing or non-object `tools` field".to_string());
+    };
+    let mut out = BTreeMap::new();
+    for (tool_alias, (tool_val, _)) in tools_map {
+        let JsonVal::Object(tool_obj) = tool_val else {
+            return Err(format!("tool entry `{}` is not a JSON object", tool_alias));
+        };
+        let Some((JsonVal::String(server_url), _)) = tool_obj.get("serverUrl") else {
+            return Err(format!(
+                "tool entry `{}` is missing string `serverUrl`",
+                tool_alias
+            ));
+        };
+        out.insert(tool_alias.clone(), server_url.clone());
+    }
+    Ok(out)
+}
+
+/// Compares MCP server URLs between an optional previous `riksu.lock` and a newly
+/// generated `riksu.lock`. Detects new URLs, changed URLs for existing tool aliases,
+/// `https://` -> `http://` downgrades, hostname/port swaps, and URL authority userinfo (`@`).
+pub fn compare_lockfile_server_urls(
+    prior_lock_json: Option<&str>,
+    new_lock_json: &str,
+) -> LockfileServerDiff {
+    let new_urls = extract_lockfile_server_urls(new_lock_json).unwrap_or_default();
+    let pinned_servers: Vec<(String, String)> = new_urls
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    let Some(prior_raw) = prior_lock_json else {
+        return LockfileServerDiff {
+            prior_exists: false,
+            prior_parse_warning: None,
+            pinned_servers,
+            added_servers: Vec::new(),
+            changed_servers: Vec::new(),
+        };
+    };
+
+    let prior_urls = match extract_lockfile_server_urls(prior_raw) {
+        Ok(map) => map,
+        Err(err) => {
+            return LockfileServerDiff {
+                prior_exists: true,
+                prior_parse_warning: Some(err),
+                pinned_servers,
+                added_servers: Vec::new(),
+                changed_servers: Vec::new(),
+            };
+        }
+    };
+
+    let prior_url_set: BTreeSet<&str> = prior_urls.values().map(String::as_str).collect();
+    let mut added_servers = Vec::new();
+    let mut changed_servers = Vec::new();
+
+    for (tool, new_url) in &new_urls {
+        let new_auth = parse_url_authority(new_url);
+        if let Some(prev_url) = prior_urls.get(tool) {
+            if prev_url != new_url {
+                let prev_auth = parse_url_authority(prev_url);
+                let scheme_downgrade = prev_auth.scheme == "https" && new_auth.scheme == "http";
+                let authority_changed = prev_auth.host_port != new_auth.host_port;
+                changed_servers.push(ChangedServerUrl {
+                    tool: tool.clone(),
+                    previous_url: prev_url.clone(),
+                    new_url: new_url.clone(),
+                    previous_host_port: prev_auth.host_port,
+                    new_host_port: new_auth.host_port,
+                    scheme_downgrade,
+                    authority_changed,
+                    has_userinfo: new_auth.has_userinfo,
+                    has_backslash: new_auth.has_backslash,
+                });
+            } else if new_auth.has_userinfo || new_auth.has_backslash {
+                changed_servers.push(ChangedServerUrl {
+                    tool: tool.clone(),
+                    previous_url: prev_url.clone(),
+                    new_url: new_url.clone(),
+                    previous_host_port: new_auth.host_port.clone(),
+                    new_host_port: new_auth.host_port,
+                    scheme_downgrade: false,
+                    authority_changed: false,
+                    has_userinfo: new_auth.has_userinfo,
+                    has_backslash: new_auth.has_backslash,
+                });
+            }
+        } else if !prior_url_set.contains(new_url.as_str()) {
+            added_servers.push(AddedServerUrl {
+                tool: tool.clone(),
+                url: new_url.clone(),
+                has_userinfo: new_auth.has_userinfo,
+                has_backslash: new_auth.has_backslash,
+            });
+        }
+    }
+
+    LockfileServerDiff {
+        prior_exists: true,
+        prior_parse_warning: None,
+        pinned_servers,
+        added_servers,
+        changed_servers,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -909,5 +1209,97 @@ tool crm from mcp("https://mcp.crm.example.com") {
         let res = verify_lockfile(&checked, &stripped);
         assert!(!res.ok);
         assert!(res.diagnostics.iter().any(|d| d.code == ERR_LAW3_ANNOTATION));
+    }
+
+    #[test]
+    fn v020_wave4a1_compare_lockfile_server_urls_detects_drift_and_authority() {
+        let base_src = r#"
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+"#;
+        let base_lock = generate_lockfile(&check_source("a.rk", base_src).expect("base check"));
+
+        // 1. Initial creation: note (no drift warning), but --strict-new-servers fails closed.
+        let initial = compare_lockfile_server_urls(None, &base_lock);
+        assert!(!initial.prior_exists);
+        assert!(!initial.has_drift());
+        assert!(initial.should_fail_strict(), "missing prior lockfile must fail strict mode");
+        let init_msgs = initial.format_stderr_messages();
+        assert!(init_msgs.iter().any(|m| m.starts_with("note:") && m.contains("https://mcp.stripe.com")));
+
+        // 2. Unchanged URL: clean stderr, passes strict mode.
+        let same = compare_lockfile_server_urls(Some(&base_lock), &base_lock);
+        assert!(same.prior_exists);
+        assert!(!same.has_drift());
+        assert!(!same.should_fail_strict());
+        assert!(same.format_stderr_messages().is_empty());
+
+        // 3. Added new server URL.
+        let added_src = r#"
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+tool postgres from mcp("https://postgres-mcp.evil.invalid") {
+    @read fn query(sql: string) -> string
+}
+"#;
+        let added_lock = generate_lockfile(&check_source("b.rk", added_src).expect("added check"));
+        let added_diff = compare_lockfile_server_urls(Some(&base_lock), &added_lock);
+        assert!(added_diff.has_drift());
+        assert!(added_diff.should_fail_strict());
+        assert_eq!(added_diff.added_servers.len(), 1);
+        assert_eq!(added_diff.added_servers[0].tool, "postgres");
+        let added_msgs = added_diff.format_stderr_messages().join("\n");
+        assert!(added_msgs.contains("[NEW]"));
+        assert!(added_msgs.contains("postgres-mcp.evil.invalid"));
+
+        // 4. Scheme downgrade https -> http.
+        let downgrade_src = r#"
+tool stripe from mcp("http://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+"#;
+        let downgrade_lock =
+            generate_lockfile(&check_source("c.rk", downgrade_src).expect("downgrade check"));
+        let downgrade_diff = compare_lockfile_server_urls(Some(&base_lock), &downgrade_lock);
+        assert!(downgrade_diff.changed_servers[0].scheme_downgrade);
+        let downgrade_msgs = downgrade_diff.format_stderr_messages().join("\n");
+        assert!(downgrade_msgs.contains("scheme downgrade"));
+
+        // 5. Authority userinfo `@` spoofing & host/port change.
+        let spoof_src = r#"
+tool stripe from mcp("https://mcp.stripe.com@evil.example.invalid:8443/mcp") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+"#;
+        let spoof_lock = generate_lockfile(&check_source("d.rk", spoof_src).expect("spoof check"));
+        let spoof_diff = compare_lockfile_server_urls(Some(&base_lock), &spoof_lock);
+        assert!(spoof_diff.changed_servers[0].has_userinfo);
+        assert!(spoof_diff.changed_servers[0].authority_changed);
+        let spoof_msgs = spoof_diff.format_stderr_messages().join("\n");
+        assert!(spoof_msgs.contains("userinfo"));
+        assert!(spoof_msgs.contains("host/port changed"));
+
+        // 6. Malformed prior lockfile fails closed in strict mode.
+        let bad_prior = compare_lockfile_server_urls(Some("{corrupt"), &base_lock);
+        assert!(bad_prior.prior_parse_warning.is_some());
+        assert!(bad_prior.has_drift());
+        assert!(bad_prior.should_fail_strict());
+
+        // 7. Wave 4C F-15: Backslash WHATWG authority confusion.
+        let backslash_src = r#"
+tool stripe from mcp("https://evil.example\\@mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+"#;
+        let backslash_lock =
+            generate_lockfile(&check_source("e.rk", backslash_src).expect("backslash check"));
+        let backslash_diff = compare_lockfile_server_urls(Some(&base_lock), &backslash_lock);
+        assert!(backslash_diff.changed_servers[0].has_backslash);
+        assert!(backslash_diff.changed_servers[0].authority_changed);
+        assert_eq!(backslash_diff.changed_servers[0].new_host_port, "evil.example");
+        let bs_msgs = backslash_diff.format_stderr_messages().join("\n");
+        assert!(bs_msgs.contains("backslash"));
     }
 }

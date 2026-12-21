@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,13 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
 use riksu::codegen::typescript::json_quote;
-use riksu::diagnostics::ERR_PARSER;
+use riksu::diagnostics::{ERR_ATTEST, ERR_LEXER, ERR_LOCKFILE_JSON, ERR_PARSER, ERR_REPLAY};
+use riksu::io_safety::{
+    read_file_bounded_bytes, read_file_bounded_utf8, resolve_workspace_write_path,
+    strip_windows_verbatim_prefix, validate_raw_write_target, MAX_ARGS_FILE_BYTES,
+    MAX_ATTESTED_ARTIFACT_BYTES, MAX_JSON_FILE_BYTES, MAX_SOURCE_FILE_BYTES,
+};
 use riksu::json::{parse_json, JsonVal};
-use riksu::replay::parse_and_validate_trace;
+use riksu::lockfile::compare_lockfile_server_urls;
+use riksu::replay::parse_and_validate_trace_with_key;
 use riksu::{check_source, compile_source_checked, lock_source};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-const MAX_ARGS_FILE_BYTES: u64 = 1_048_576; // 1 MiB
 const FORBIDDEN_MCP_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -66,14 +71,182 @@ impl Drop for TempDirGuard {
 fn print_usage() {
     eprintln!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
-    eprintln!("  riksu init [dir] [--force]");
+    eprintln!("  riksu init [dir] [--force] [--allow-outside-workspace]");
     eprintln!("  riksu check <input.rk>");
-    eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]");
+    eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]");
     eprintln!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
-    eprintln!("  riksu lock <input.rk> [--out <path>] [--live]");
-    eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace>] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>]");
-    eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]");
+    eprintln!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
+    eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
+    eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]");
     eprintln!("  riksu --version");
+    eprintln!("  riksu help [subcommand]");
+}
+
+fn print_top_level_help() {
+    println!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
+    println!("Usage:");
+    println!("  riksu init [dir] [--force] [--allow-outside-workspace]");
+    println!("  riksu check <input.rk>");
+    println!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]");
+    println!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
+    println!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
+    println!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
+    println!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]");
+    println!("  riksu --version");
+    println!("  riksu help [subcommand]");
+}
+
+fn subcommand_help(subcmd: &str) -> Option<&'static str> {
+    match subcmd {
+        "init" => Some(concat!(
+            "Usage: riksu init [dir] [--force] [--allow-outside-workspace]\n",
+            "\n",
+            "Scaffold a new Riksu agent project in [dir] (defaults to `.`).\n",
+            "\n",
+            "Options:\n",
+            "  -f, --force                    Overwrite existing project files or allow symlink target\n",
+            "  --allow-outside-workspace      Allow writing outside the current workspace directory\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "check" => Some(concat!(
+            "Usage: riksu check <input.rk>\n",
+            "\n",
+            "Parse, type-check, and verify all 5 Riksu compile-time security laws.\n",
+            "\n",
+            "Options:\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "build" => Some(concat!(
+            "Usage: riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]\n",
+            "\n",
+            "Compile <input.rk> into ejectable TypeScript and an A2A agent.json manifest.\n",
+            "\n",
+            "Options:\n",
+            "  --out-dir <dir>                Output directory for generated artifacts\n",
+            "  --attest                       Emit <stem>.attest.json build attestation\n",
+            "  --signing-key <ENV_VAR>        Env var containing HMAC-SHA256 signing key (requires --attest)\n",
+            "  --lockfile <path>              Bind riksu.lock digest into the attestation\n",
+            "  --allow-outside-workspace      Allow writing outside the current workspace directory\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "verify" => Some(concat!(
+            "Usage: riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]\n",
+            "\n",
+            "Verify hashes, security-law proofs, and optional HMAC signature on an attestation.\n",
+            "\n",
+            "Options:\n",
+            "  --signing-key <ENV_VAR>        Env var containing HMAC-SHA256 verification key\n",
+            "  --allow-absolute-paths         Permit absolute artifact paths inside the attestation\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "lock" => Some(concat!(
+            "Usage: riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]\n",
+            "\n",
+            "Generate or update a deterministic SHA-256 MCP tool lockfile (riksu.lock).\n",
+            "\n",
+            "Options:\n",
+            "  --out <path>                   Output path (defaults to <input_dir>/riksu.lock)\n",
+            "  --live                         Query live MCP servers via tools/list and pin mcpSha256\n",
+            "  --strict-new-servers           Fail closed if baseline lockfile is missing or server URLs drift\n",
+            "  --allow-outside-workspace      Allow writing outside the current workspace directory\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "run" => Some(concat!(
+            "Usage: riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]\n",
+            "\n",
+            "Compile and execute a Riksu agent using Node.js and riksu/runtime.\n",
+            "\n",
+            "Options:\n",
+            "  --fn, --method <method>        Agent method to invoke\n",
+            "  --args <json>                  Inline JSON object of method arguments\n",
+            "  --args-file <path.json>        Path to JSON file containing method arguments\n",
+            "  --lock, --lockfile <path>      Verify MCP tool calls against riksu.lock\n",
+            "  --record, --trace <path>       Record execution trace to an .rktrace file\n",
+            "  --signing-key <ENV_VAR>        Env var for HMAC-SHA256 trace signing (requires --record)\n",
+            "  --mock                         Use mock LLM responses\n",
+            "  --mock-mcp                     Use mock MCP tool stubs\n",
+            "  --mcp-header <Name:Value>      Repeatable HTTP header for live MCP requests\n",
+            "  --agent <ClassName>            Select agent class when multiple are declared\n",
+            "  --allow-outside-workspace      Allow writing --record outside the current workspace\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        "replay" => Some(concat!(
+            "Usage: riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]\n",
+            "\n",
+            "Validate integrity and replay or inspect a recorded .rktrace cassette.\n",
+            "\n",
+            "Options:\n",
+            "  --from-step <N>                Start replay plan from 1-based step N\n",
+            "  --dry-run                      Mock write/destructive MCP steps during replay\n",
+            "  --inspect-only                 Validate and print replay plan without invoking Node\n",
+            "  --signing-key <ENV_VAR>        Env var containing HMAC-SHA256 verification key\n",
+            "  -h, --help                     Print help information\n",
+        )),
+        _ => None,
+    }
+}
+
+fn print_subcommand_help(subcmd: &str) -> bool {
+    if let Some(text) = subcommand_help(subcmd) {
+        print!("{}", text);
+        true
+    } else {
+        false
+    }
+}
+
+fn has_help_flag(args: &[String], value_flags: &[&str]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let Some(arg) = args.get(idx).map(|s| s.as_str()) else {
+            break;
+        };
+        if arg == "--" {
+            break;
+        }
+        if arg == "-h" || arg == "--help" {
+            return true;
+        }
+        if value_flags.contains(&arg) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    false
+}
+
+fn current_workspace_root() -> Result<PathBuf, i32> {
+    env::current_dir().map_err(|err| {
+        eprintln!("error: failed to determine current workspace directory: {}", err);
+        1
+    })
+}
+
+fn ensure_write_path(target: &Path, allow_outside: bool) -> Result<PathBuf, i32> {
+    let cwd = current_workspace_root()?;
+    match resolve_workspace_write_path(target, &cwd, allow_outside) {
+        Ok(resolved) => Ok(resolved),
+        Err(diag) => {
+            eprintln!("{}", diag);
+            Err(1)
+        }
+    }
+}
+
+fn read_source_file(path: &str) -> Result<String, i32> {
+    match read_file_bounded_utf8(
+        Path::new(path),
+        MAX_SOURCE_FILE_BYTES,
+        "source file",
+        ERR_LEXER,
+    ) {
+        Ok(s) => Ok(s),
+        Err(diag) => {
+            eprintln!("error: {}", diag.message);
+            Err(1)
+        }
+    }
 }
 
 fn read_signing_key_env(env_var: &str) -> Result<Vec<u8>, i32> {
@@ -97,17 +270,6 @@ struct RuntimeLayout {
     dist_dir: PathBuf,
     logical_search_root: PathBuf,
     canonical_search_root: PathBuf,
-}
-
-fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc) = raw.strip_prefix("\\\\?\\UNC\\") {
-        PathBuf::from(format!("\\\\{}", unc))
-    } else if let Some(local) = raw.strip_prefix("\\\\?\\") {
-        PathBuf::from(local)
-    } else {
-        path.to_path_buf()
-    }
 }
 
 fn canonical_path_clean(path: &Path) -> PathBuf {
@@ -440,7 +602,13 @@ fn json_str(val: &JsonVal) -> Option<&str> {
 
 fn read_pkg_json(pkg_dir: &Path) -> Option<JsonVal> {
     let pkg_json_path = pkg_dir.join("package.json");
-    let raw = fs::read_to_string(&pkg_json_path).ok()?;
+    let raw = read_file_bounded_utf8(
+        &pkg_json_path,
+        MAX_JSON_FILE_BYTES,
+        "package.json",
+        ERR_PARSER,
+    )
+    .ok()?;
     let path_str = pkg_json_path.to_string_lossy();
     let (val, _) = parse_json(&path_str, &raw, ERR_PARSER).ok()?;
     Some(val)
@@ -658,49 +826,10 @@ fn validate_mcp_header_arg(raw: &str) -> Result<(), i32> {
 }
 
 fn validate_args_file(path: &Path) -> Result<(), i32> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
-        Err(err) => {
-            eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
-            return Err(1);
-        }
-    };
-    if !meta.is_file() {
-        eprintln!("error: `--args-file` `{}` must be a regular file", path.display());
-        return Err(1);
-    }
-    if meta.len() > MAX_ARGS_FILE_BYTES {
-        eprintln!(
-            "error: `--args-file` `{}` exceeds maximum size of {} bytes",
-            path.display(),
-            MAX_ARGS_FILE_BYTES
-        );
-        return Err(1);
-    }
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) => {
-            eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
-            return Err(1);
-        }
-    };
-    let mut buf = Vec::new();
-    if let Err(err) = file.take(MAX_ARGS_FILE_BYTES + 1).read_to_end(&mut buf) {
-        eprintln!("error: failed to read `--args-file` `{}`: {}", path.display(), err);
-        return Err(1);
-    }
-    if (buf.len() as u64) > MAX_ARGS_FILE_BYTES {
-        eprintln!(
-            "error: `--args-file` `{}` exceeds maximum size of {} bytes",
-            path.display(),
-            MAX_ARGS_FILE_BYTES
-        );
-        return Err(1);
-    }
-    let raw = match String::from_utf8(buf) {
+    let raw = match read_file_bounded_utf8(path, MAX_ARGS_FILE_BYTES, "`--args-file`", ERR_PARSER) {
         Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: `--args-file` `{}` is not valid UTF-8: {}", path.display(), err);
+        Err(diag) => {
+            eprintln!("error: {}", diag.message);
             return Err(1);
         }
     };
@@ -754,16 +883,24 @@ fn sanitize_package_name(dir: &Path) -> String {
 }
 
 fn cmd_init(args: &[String]) -> Result<(), i32> {
+    if has_help_flag(args, &[]) {
+        print_subcommand_help("init");
+        return Ok(());
+    }
+
     let mut target_dir: Option<PathBuf> = None;
     let mut force = false;
+    let mut allow_outside_workspace = false;
+    let mut after_double_dash = false;
 
     for arg in args {
-        if arg == "--force" || arg == "-f" {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+        } else if !after_double_dash && (arg == "--force" || arg == "-f") {
             force = true;
-        } else if arg == "-h" || arg == "--help" {
-            eprintln!("Usage: riksu init [dir] [--force]");
-            return Ok(());
-        } else if arg.starts_with('-') {
+        } else if !after_double_dash && arg == "--allow-outside-workspace" {
+            allow_outside_workspace = true;
+        } else if !after_double_dash && arg.starts_with('-') {
             eprintln!("error: unknown flag `{}` for `riksu init`", arg);
             print_usage();
             return Err(1);
@@ -776,7 +913,28 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
         }
     }
 
-    let dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
+    let raw_dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
+    let dir = if allow_outside_workspace {
+        ensure_write_path(&raw_dir, true)?;
+        raw_dir
+    } else {
+        if let Err(diag) = validate_raw_write_target(&raw_dir) {
+            eprintln!("{}", diag);
+            return Err(1);
+        }
+        let resolved_dir = ensure_write_path(&raw_dir, false)?;
+        let target_is_symlink = fs::symlink_metadata(&raw_dir)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if target_is_symlink && !force {
+            eprintln!(
+                "error: refusing to initialize inside symlink `{}` (pass `--force` to allow)",
+                raw_dir.display()
+            );
+            return Err(1);
+        }
+        resolved_dir
+    };
     let files = [
         "agent.rk",
         "input.json",
@@ -971,6 +1129,10 @@ fn run() -> Result<(), i32> {
             Ok(())
         }
         "check" => {
+            if has_help_flag(&args[2..], &[]) {
+                print_subcommand_help("check");
+                return Ok(());
+            }
             let input_path = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -984,13 +1146,7 @@ fn run() -> Result<(), i32> {
                 print_usage();
                 return Err(1);
             }
-            let source = match fs::read_to_string(input_path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {}", input_path, err);
-                    return Err(1);
-                }
-            };
+            let source = read_source_file(input_path)?;
             match check_source(input_path, &source) {
                 Ok(_) => {
                     println!(
@@ -1009,6 +1165,10 @@ fn run() -> Result<(), i32> {
             }
         }
         "build" => {
+            if has_help_flag(&args[2..], &["--out-dir", "--signing-key", "--lockfile"]) {
+                print_subcommand_help("build");
+                return Ok(());
+            }
             let input_path = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -1022,6 +1182,7 @@ fn run() -> Result<(), i32> {
             let mut attest = false;
             let mut signing_key_env: Option<String> = None;
             let mut lockfile_path: Option<PathBuf> = None;
+            let mut allow_outside_workspace = false;
             let mut idx = 3;
             while idx < args.len() {
                 match args.get(idx).map(|s| s.as_str()) {
@@ -1059,6 +1220,10 @@ fn run() -> Result<(), i32> {
                             return Err(1);
                         }
                     },
+                    Some("--allow-outside-workspace") => {
+                        allow_outside_workspace = true;
+                        idx += 1;
+                    }
                     Some(other) => {
                         eprintln!("error: unknown flag `{}`", other);
                         print_usage();
@@ -1074,13 +1239,37 @@ fn run() -> Result<(), i32> {
                 return Err(1);
             }
 
-            let source = match fs::read_to_string(input_path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {}", input_path, err);
-                    return Err(1);
-                }
+            let in_path = Path::new(input_path);
+            let raw_target_dir = out_dir.unwrap_or_else(|| {
+                in_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            let target_dir = ensure_write_path(&raw_target_dir, allow_outside_workspace)?;
+            let stem = in_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("agent");
+            let ts_path = ensure_write_path(
+                &raw_target_dir.join(format!("{}.ts", stem)),
+                allow_outside_workspace,
+            )?;
+            let manifest_path = ensure_write_path(
+                &raw_target_dir.join("agent.json"),
+                allow_outside_workspace,
+            )?;
+            let attest_path = if attest {
+                Some(ensure_write_path(
+                    &raw_target_dir.join(format!("{}.attest.json", stem)),
+                    allow_outside_workspace,
+                )?)
+            } else {
+                None
             };
+
+            let source = read_source_file(input_path)?;
 
             let (checked, output) = match compile_source_checked(input_path, &source) {
                 Ok(pair) => pair,
@@ -1092,15 +1281,6 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let in_path = Path::new(input_path);
-            let target_dir = out_dir.unwrap_or_else(|| {
-                in_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."))
-            });
-
             if let Err(err) = fs::create_dir_all(&target_dir) {
                 eprintln!(
                     "error: failed to create output directory `{}`: {}",
@@ -1109,13 +1289,6 @@ fn run() -> Result<(), i32> {
                 );
                 return Err(1);
             }
-
-            let stem = in_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("agent");
-            let ts_path = target_dir.join(format!("{}.ts", stem));
-            let manifest_path = target_dir.join("agent.json");
 
             if let Err(err) = fs::write(&ts_path, &output.typescript) {
                 eprintln!("error: failed to write `{}`: {}", ts_path.display(), err);
@@ -1130,7 +1303,7 @@ fn run() -> Result<(), i32> {
                 return Err(1);
             }
 
-            if attest {
+            if let Some(attest_out_path) = attest_path {
                 let key_bytes: Option<(String, Vec<u8>)> = match &signing_key_env {
                     Some(env_name) => {
                         let bytes = read_signing_key_env(env_name)?;
@@ -1140,10 +1313,15 @@ fn run() -> Result<(), i32> {
                 };
 
                 let lockfile_data: Option<(PathBuf, Vec<u8>)> = match &lockfile_path {
-                    Some(lp) => match fs::read(lp) {
+                    Some(lp) => match read_file_bounded_bytes(
+                        lp,
+                        MAX_JSON_FILE_BYTES,
+                        "lockfile",
+                        ERR_LOCKFILE_JSON,
+                    ) {
                         Ok(b) => Some((lp.clone(), b)),
-                        Err(err) => {
-                            eprintln!("error: failed to read lockfile `{}`: {}", lp.display(), err);
+                        Err(diag) => {
+                            eprintln!("error: {}", diag.message);
                             return Err(1);
                         }
                     },
@@ -1171,11 +1349,10 @@ fn run() -> Result<(), i32> {
                     eprintln!("warning: {}", warn);
                 }
 
-                let attest_path = target_dir.join(format!("{}.attest.json", stem));
-                if let Err(err) = fs::write(&attest_path, &attest_result.json) {
+                if let Err(err) = fs::write(&attest_out_path, &attest_result.json) {
                     eprintln!(
                         "error: failed to write `{}`: {}",
-                        attest_path.display(),
+                        attest_out_path.display(),
                         err
                     );
                     return Err(1);
@@ -1184,7 +1361,7 @@ fn run() -> Result<(), i32> {
                     "Built `{}`, `{}`, and `{}` (signed={})",
                     ts_path.display(),
                     manifest_path.display(),
-                    attest_path.display(),
+                    attest_out_path.display(),
                     attest_result.signed
                 );
             } else {
@@ -1197,6 +1374,10 @@ fn run() -> Result<(), i32> {
             Ok(())
         }
         "verify" => {
+            if has_help_flag(&args[2..], &["--signing-key"]) {
+                print_subcommand_help("verify");
+                return Ok(());
+            }
             let attest_path_str = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -1243,7 +1424,13 @@ fn run() -> Result<(), i32> {
             };
 
             let attest_path = Path::new(attest_path_str);
-            let raw_attest = fs::read_to_string(attest_path).unwrap_or_default();
+            let raw_attest = read_file_bounded_utf8(
+                attest_path,
+                MAX_JSON_FILE_BYTES,
+                "attestation",
+                ERR_ATTEST,
+            )
+            .unwrap_or_default();
             match verify_attestation(
                 attest_path,
                 key_bytes
@@ -1271,6 +1458,10 @@ fn run() -> Result<(), i32> {
             }
         }
         "lock" => {
+            if has_help_flag(&args[2..], &["--out"]) {
+                print_subcommand_help("lock");
+                return Ok(());
+            }
             let input_path = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -1282,6 +1473,8 @@ fn run() -> Result<(), i32> {
 
             let mut out_path: Option<PathBuf> = None;
             let mut live = false;
+            let mut strict_new_servers = false;
+            let mut allow_outside_workspace = false;
             let mut idx = 3;
             while idx < args.len() {
                 match args.get(idx).map(|s| s.as_str()) {
@@ -1299,6 +1492,14 @@ fn run() -> Result<(), i32> {
                         live = true;
                         idx += 1;
                     }
+                    Some("--strict-new-servers") => {
+                        strict_new_servers = true;
+                        idx += 1;
+                    }
+                    Some("--allow-outside-workspace") => {
+                        allow_outside_workspace = true;
+                        idx += 1;
+                    }
                     Some(other) => {
                         eprintln!("error: unknown flag `{}`", other);
                         print_usage();
@@ -1308,13 +1509,18 @@ fn run() -> Result<(), i32> {
                 }
             }
 
-            let source = match fs::read_to_string(input_path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {}", input_path, err);
-                    return Err(1);
-                }
-            };
+            let raw_target = out_path.unwrap_or_else(|| {
+                let in_path = Path::new(input_path);
+                let parent = in_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                parent.join("riksu.lock")
+            });
+            let target = ensure_write_path(&raw_target, allow_outside_workspace)?;
+
+            let source = read_source_file(input_path)?;
 
             let lock_json = match lock_source(input_path, &source) {
                 Ok(j) => j,
@@ -1326,15 +1532,44 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let target = out_path.unwrap_or_else(|| {
-                let in_path = Path::new(input_path);
-                let parent = in_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                parent.join("riksu.lock")
-            });
+            // Read existing lockfile (if present) and run server URL drift verification
+            // STRICTLY BEFORE creating directories, writing, or spawning `mcp-lock-sync.js --live`.
+            let prior_raw: Option<String> = if fs::symlink_metadata(&target).is_ok() {
+                match read_file_bounded_utf8(
+                    &target,
+                    MAX_JSON_FILE_BYTES,
+                    "existing lockfile",
+                    ERR_LOCKFILE_JSON,
+                ) {
+                    Ok(s) => Some(s),
+                    Err(diag) => {
+                        eprintln!("error: {}", diag.message);
+                        return Err(1);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let diff = compare_lockfile_server_urls(prior_raw.as_deref(), &lock_json);
+            for line in diff.format_stderr_messages() {
+                eprintln!("{}", line);
+            }
+
+            if strict_new_servers && diff.should_fail_strict() {
+                if !diff.prior_exists {
+                    eprintln!(
+                        "error: `--strict-new-servers` requires an existing baseline lockfile at `{}` (refusing to create initial lockfile or contact remote MCP servers)",
+                        target.display()
+                    );
+                } else {
+                    eprintln!(
+                        "error: `--strict-new-servers` blocked update to `{}` due to MCP server URL drift or unparseable baseline lockfile",
+                        target.display()
+                    );
+                }
+                return Err(1);
+            }
 
             if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 if let Err(err) = fs::create_dir_all(parent) {
@@ -1411,6 +1646,25 @@ fn run() -> Result<(), i32> {
             }
         }
         "run" => {
+            if has_help_flag(
+                &args[2..],
+                &[
+                    "--fn",
+                    "--method",
+                    "--args",
+                    "--args-file",
+                    "--lock",
+                    "--lockfile",
+                    "--record",
+                    "--trace",
+                    "--signing-key",
+                    "--mcp-header",
+                    "--agent",
+                ],
+            ) {
+                print_subcommand_help("run");
+                return Ok(());
+            }
             let input_path = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -1425,10 +1679,12 @@ fn run() -> Result<(), i32> {
             let mut args_file: Option<PathBuf> = None;
             let mut lock_path: Option<PathBuf> = None;
             let mut record_path: Option<PathBuf> = None;
+            let mut signing_key_env: Option<String> = None;
             let mut mock = false;
             let mut mock_mcp = false;
             let mut mcp_headers: Vec<String> = Vec::new();
             let mut agent_class: Option<String> = None;
+            let mut allow_outside_workspace = false;
 
             let mut idx = 3;
             while idx < args.len() {
@@ -1487,6 +1743,16 @@ fn run() -> Result<(), i32> {
                             return Err(1);
                         }
                     },
+                    Some("--signing-key") => match args.get(idx + 1) {
+                        Some(v) => {
+                            signing_key_env = Some(v.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--signing-key` requires an environment variable name");
+                            return Err(1);
+                        }
+                    },
                     Some("--mock") => {
                         mock = true;
                         idx += 1;
@@ -1516,6 +1782,10 @@ fn run() -> Result<(), i32> {
                             return Err(1);
                         }
                     },
+                    Some("--allow-outside-workspace") => {
+                        allow_outside_workspace = true;
+                        idx += 1;
+                    }
                     Some(other) => {
                         eprintln!("error: unknown flag `{}`", other);
                         print_usage();
@@ -1529,18 +1799,25 @@ fn run() -> Result<(), i32> {
                 eprintln!("error: `--args` and `--args-file` are mutually exclusive");
                 return Err(1);
             }
+            if signing_key_env.is_some() && record_path.is_none() {
+                eprintln!("error: `--signing-key` requires `--record`");
+                print_usage();
+                return Err(1);
+            }
+            if let Some(ref env_var) = signing_key_env {
+                let _ = read_signing_key_env(env_var)?;
+            }
 
             if let Some(af) = &args_file {
                 validate_args_file(af)?;
             }
 
-            let source = match fs::read_to_string(input_path) {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {}", input_path, err);
-                    return Err(1);
-                }
+            let resolved_record_path: Option<PathBuf> = match &record_path {
+                Some(rp) => Some(ensure_write_path(rp, allow_outside_workspace)?),
+                None => None,
             };
+
+            let source = read_source_file(input_path)?;
 
             let (_checked, output) = match compile_source_checked(input_path, &source) {
                 Ok(pair) => pair,
@@ -1675,10 +1952,15 @@ fn run() -> Result<(), i32> {
                 }
             }
 
-            let emitted_js = match fs::read_to_string(&js_path) {
+            let emitted_js = match read_file_bounded_utf8(
+                &js_path,
+                MAX_ATTESTED_ARTIFACT_BYTES,
+                "compiled JavaScript",
+                ERR_PARSER,
+            ) {
                 Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read compiled `{}`: {}", js_path.display(), err);
+                Err(diag) => {
+                    eprintln!("error: {}", diag.message);
                     return Err(1);
                 }
             };
@@ -1742,8 +2024,14 @@ fn run() -> Result<(), i32> {
             if let Some(lp) = &lock_path {
                 cmd.arg("--lock").arg(lp);
             }
-            if let Some(rp) = &record_path {
+            if let Some(rp) = &resolved_record_path {
                 cmd.arg("--record").arg(rp);
+            }
+            if let Some(env_var) = &signing_key_env {
+                cmd.arg("--signing-key").arg(env_var);
+            }
+            if allow_outside_workspace {
+                cmd.arg("--allow-outside-workspace");
             }
             if mock {
                 cmd.arg("--mock");
@@ -1776,6 +2064,10 @@ fn run() -> Result<(), i32> {
             }
         }
         "replay" => {
+            if has_help_flag(&args[2..], &["--from-step", "--signing-key"]) {
+                print_subcommand_help("replay");
+                return Ok(());
+            }
             let trace_path = match args.get(2) {
                 Some(p) => p,
                 None => {
@@ -1788,6 +2080,7 @@ fn run() -> Result<(), i32> {
             let mut from_step: usize = 1;
             let mut dry_run = false;
             let mut inspect_only = false;
+            let mut signing_key_env: Option<String> = None;
             let mut idx = 3;
             while idx < args.len() {
                 match args.get(idx).map(|s| s.as_str()) {
@@ -1818,6 +2111,16 @@ fn run() -> Result<(), i32> {
                         inspect_only = true;
                         idx += 1;
                     }
+                    Some("--signing-key") => match args.get(idx + 1) {
+                        Some(var_name) => {
+                            signing_key_env = Some(var_name.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--signing-key` requires an environment variable name");
+                            return Err(1);
+                        }
+                    },
                     Some(other) => {
                         eprintln!("error: unknown flag `{}`", other);
                         print_usage();
@@ -1827,15 +2130,30 @@ fn run() -> Result<(), i32> {
                 }
             }
 
-            let content = match fs::read_to_string(trace_path) {
+            let signing_key_bytes: Option<Vec<u8>> = match &signing_key_env {
+                Some(env_var) => Some(read_signing_key_env(env_var)?),
+                None => None,
+            };
+
+            let content = match read_file_bounded_utf8(
+                Path::new(trace_path),
+                MAX_JSON_FILE_BYTES,
+                "trace file",
+                ERR_REPLAY,
+            ) {
                 Ok(s) => s,
-                Err(err) => {
-                    eprintln!("error: failed to read `{}`: {}", trace_path, err);
+                Err(diag) => {
+                    eprintln!("error: {}", diag.message);
                     return Err(1);
                 }
             };
 
-            let summary = match parse_and_validate_trace(trace_path, &content, from_step) {
+            let summary = match parse_and_validate_trace_with_key(
+                trace_path,
+                &content,
+                from_step,
+                signing_key_bytes.as_deref(),
+            ) {
                 Ok(s) => s,
                 Err(diags) => {
                     for diag in diags {
@@ -1861,6 +2179,9 @@ fn run() -> Result<(), i32> {
                     if dry_run {
                         cmd.arg("--dry-run");
                     }
+                    if let Some(env_var) = &signing_key_env {
+                        cmd.arg("--signing-key").arg(env_var);
+                    }
                     match cmd.status() {
                         Ok(status) if status.success() => Ok(()),
                         Ok(status) => Err(status.code().unwrap_or(1)),
@@ -1882,10 +2203,22 @@ fn run() -> Result<(), i32> {
                 }
             }
         }
-        "-h" | "--help" | "help" => {
-            print_usage();
+        "-h" | "--help" => {
+            print_top_level_help();
             Ok(())
         }
+        "help" => match args.get(2).map(|s| s.as_str()) {
+            None => {
+                print_top_level_help();
+                Ok(())
+            }
+            Some(sub) if print_subcommand_help(sub) => Ok(()),
+            Some(sub) => {
+                eprintln!("error: unknown command `{}`", sub);
+                print_usage();
+                Err(1)
+            }
+        },
         other => {
             eprintln!("error: unknown command `{}`", other);
             print_usage();

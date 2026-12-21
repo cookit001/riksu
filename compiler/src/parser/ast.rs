@@ -122,8 +122,46 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ConstraintValue {
+    Int(i64, Span),
+    Float(f64, Span),
+    String(String, Span),
+    Bool(bool, Span),
+    Other(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeConstraint {
+    pub key: String,
+    pub key_span: Span,
+    pub value: ConstraintValue,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnumVariant {
+    String(String, Span),
+    Invalid(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstrainedType {
+    pub base: String,
+    pub constraints: Vec<TypeConstraint>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumType {
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Named(String, Span),
+    Constrained(Box<ConstrainedType>),
+    Enum(Box<EnumType>),
     Untrusted(Box<TypeExpr>, Span),
     Secret(Box<TypeExpr>, Span),
     List(Box<TypeExpr>, Span),
@@ -136,6 +174,8 @@ impl TypeExpr {
             | TypeExpr::Untrusted(_, s)
             | TypeExpr::Secret(_, s)
             | TypeExpr::List(_, s) => *s,
+            TypeExpr::Constrained(c) => c.span,
+            TypeExpr::Enum(e) => e.span,
         }
     }
 }
@@ -254,5 +294,27 @@ impl Expr {
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. } => *span,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeExpr;
+
+    #[test]
+    fn type_expr_size_is_bounded() {
+        let size = std::mem::size_of::<TypeExpr>();
+        #[cfg(target_pointer_width = "64")]
+        assert!(
+            size <= 64,
+            "TypeExpr grew beyond 64 bytes on 64-bit target (got {} bytes)",
+            size
+        );
+        #[cfg(target_pointer_width = "32")]
+        assert!(
+            size <= 32,
+            "TypeExpr grew beyond 32 bytes on 32-bit target (got {} bytes)",
+            size
+        );
     }
 }

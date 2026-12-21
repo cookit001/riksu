@@ -88,6 +88,101 @@ agent InvoiceAgent(model: "fast") {
     brokenCaption: "Zero budget (max_cost: 0.0, max_steps: 0) fails Law 2 — compiler blocks with E202.",
     fixedCaption: "Hard ceiling set (max_cost: 0.05, max_steps: 6) — runaway loops are impossible.",
   },
+  {
+    id: "mcp-return-smuggling",
+    shortLabel: "3. MCP Return Taint",
+    title: "Default-Untrusted MCP Return",
+    lawBadge: "v0.2 · E401",
+    summary: "External MCP @read tool returns default to Untrusted<T> and must be sanitized before reaching a @write sink.",
+    brokenCode: `tool mail from mcp("https://mcp.mail.example.com") {
+    @read fn fetch_latest_note(id: string) -> string
+    @write fn post_note(id: string, body: string) -> bool
+}
+
+agent MailRelay(model: "fast") {
+    uses [mail.fetch_latest_note, mail.post_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn forward_note(id: string) -> bool {
+        let raw_body = mail.fetch_latest_note(id)
+        return mail.post_note(id, raw_body)
+    }
+}`,
+    fixedCode: `tool mail from mcp("https://mcp.mail.example.com") {
+    @read fn fetch_latest_note(id: string) -> string
+    @write fn post_note(id: string, body: string) -> bool
+}
+
+agent MailRelay(model: "fast") {
+    uses [mail.fetch_latest_note, mail.post_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn forward_note(id: string) -> bool {
+        let raw_body = mail.fetch_latest_note(id)
+        let clean_body = sanitize(raw_body, reject_homoglyphs)
+        return mail.post_note(id, clean_body)
+    }
+}`,
+    brokenCaption: "External MCP @read returns default to Untrusted<T> — piping raw_body into mail.post_note() fails with E401.",
+    fixedCaption: "sanitize(raw_body, reject_homoglyphs) blocks mixed-script spoofing and clears taint — compiles cleanly.",
+  },
+  {
+    id: "payout-bounds",
+    shortLabel: "4. Payout Bounds",
+    title: "Parameter Bounds & Safe Regex",
+    lawBadge: "v0.2 · E004",
+    summary: "Inline int/string/enum bounds emit .strict() Zod + new RegExp(...) while rejecting ReDoS patterns at compile time.",
+    brokenCode: `tool payments from mcp("https://mcp.pay.example.com") {
+    @write fn charge(
+        amount: int(min: 1, max: 500),
+        currency: enum("USD", "EUR"),
+        account: string(min: 2, max: 64, pattern: "^(a|a)+$"),
+        note: string
+    ) -> bool
+}
+
+schema PaymentReq {
+    amount: int(min: 1, max: 500)
+    currency: enum("USD", "EUR")
+    account: string(min: 2, max: 64, pattern: "^(a|a)+$")
+}
+
+agent PayAgent(model: "fast") {
+    uses [payments.charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn submit(req: PaymentReq, note: Untrusted<string>) -> bool {
+        let safe_note = sanitize(note, reject_homoglyphs)
+        return payments.charge(req.amount, req.currency, req.account, safe_note)
+    }
+}`,
+    fixedCode: `tool payments from mcp("https://mcp.pay.example.com") {
+    @write fn charge(
+        amount: int(min: 1, max: 500),
+        currency: enum("USD", "EUR"),
+        account: string(min: 2, max: 64, pattern: "^[a-z0-9_]+$"),
+        note: string
+    ) -> bool
+}
+
+schema PaymentReq {
+    amount: int(min: 1, max: 500)
+    currency: enum("USD", "EUR")
+    account: string(min: 2, max: 64, pattern: "^[a-z0-9_]+$")
+}
+
+agent PayAgent(model: "fast") {
+    uses [payments.charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn submit(req: PaymentReq, note: Untrusted<string>) -> bool {
+        let safe_note = sanitize(note, reject_homoglyphs)
+        return payments.charge(req.amount, req.currency, req.account, safe_note)
+    }
+}`,
+    brokenCaption: 'Catastrophic backtracking pattern "^(a|a)+$" fails Riksu\'s safe-regex verifier with E004.',
+    fixedCaption: "Bounded int, enum, V8-safe regex, and reject_homoglyphs emit .strict() Zod + new RegExp(...).",
+  },
 ];
 
 export const EXTRA_PRESETS: ExtraPreset[] = [

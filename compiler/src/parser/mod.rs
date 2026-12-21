@@ -3,9 +3,10 @@ pub mod ast;
 use crate::diagnostics::{Diagnostic, Span, ERR_PARSER};
 use crate::lexer::{self, RawTemplateSegment, Token, TokenKind};
 use ast::{
-    AgentDecl, BinaryOp, Block, BudgetSpec, Expr, FnDecl, Item, NamedArg, Param, Program,
-    RiskTier, RouteSpec, RouteTier, SchemaDecl, SchemaField, Stmt, TemplatePart, ToolDecl,
-    ToolFnDecl, ToolRef, TypeExpr, UnaryOp,
+    AgentDecl, BinaryOp, Block, BudgetSpec, ConstrainedType, ConstraintValue, EnumType,
+    EnumVariant, Expr, FnDecl, Item, NamedArg, Param, Program, RiskTier, RouteSpec, RouteTier,
+    SchemaDecl, SchemaField, Stmt, TemplatePart, ToolDecl, ToolFnDecl, ToolRef, TypeConstraint,
+    TypeExpr, UnaryOp,
 };
 
 const MAX_RECURSION_DEPTH: usize = 128;
@@ -583,7 +584,180 @@ impl<'a> Parser<'a> {
                 let end_span = self.expect(&TokenKind::RAngle, "`>` to close `List<...>`")?;
                 Ok(TypeExpr::List(Box::new(inner), start_span.merge(end_span)))
             }
-            _ => Ok(TypeExpr::Named(name, start_span)),
+            "enum" => {
+                self.expect(&TokenKind::LParen, "`(` after `enum`")?;
+                let mut variants = Vec::new();
+                while !self.at_eof() && !self.check(&TokenKind::RParen) {
+                    let var_span = self.current_span();
+                    match self.peek_kind().cloned() {
+                        Some(TokenKind::StringTemplate(raw_parts, _)) => {
+                            self.advance();
+                            let mut buf = String::new();
+                            for seg in raw_parts {
+                                match seg {
+                                    RawTemplateSegment::Literal(t, _) => buf.push_str(&t),
+                                    RawTemplateSegment::Interpolation(_, interp_span) => {
+                                        return Err(Diagnostic::error(
+                                            ERR_PARSER,
+                                            "interpolations are not allowed in enum variant literals",
+                                            self.file,
+                                            interp_span,
+                                        ));
+                                    }
+                                }
+                            }
+                            variants.push(EnumVariant::String(buf, var_span));
+                        }
+                        Some(TokenKind::Comma) | Some(TokenKind::RParen) | None => break,
+                        _ => {
+                            let mut end_sp = var_span;
+                            if self.match_kind(&TokenKind::Minus) {
+                                if !self.at_eof()
+                                    && !self.check(&TokenKind::RParen)
+                                    && !self.check(&TokenKind::Comma)
+                                {
+                                    end_sp = self.current_span();
+                                    self.advance();
+                                }
+                            } else {
+                                self.advance();
+                            }
+                            variants.push(EnumVariant::Invalid(var_span.merge(end_sp)));
+                        }
+                    }
+                    if !self.match_kind(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let end_span = self.expect(&TokenKind::RParen, "`)` to close `enum(...)`")?;
+                Ok(TypeExpr::Enum(Box::new(EnumType {
+                    variants,
+                    span: start_span.merge(end_span),
+                })))
+            }
+            _ => {
+                if self.match_kind(&TokenKind::LParen) {
+                    let mut constraints = Vec::new();
+                    while !self.at_eof() && !self.check(&TokenKind::RParen) {
+                        let (key, key_span) = self.expect_ident("for type constraint key")?;
+                        self.expect(&TokenKind::Colon, "`:` after constraint key")?;
+                        let is_pattern = key == "pattern";
+                        let (value, val_span) = self.parse_constraint_value(is_pattern)?;
+                        constraints.push(TypeConstraint {
+                            key,
+                            key_span,
+                            value,
+                            span: key_span.merge(val_span),
+                        });
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    let end_span =
+                        self.expect(&TokenKind::RParen, "`)` to close type constraints")?;
+                    Ok(TypeExpr::Constrained(Box::new(ConstrainedType {
+                        base: name,
+                        constraints,
+                        span: start_span.merge(end_span),
+                    })))
+                } else {
+                    Ok(TypeExpr::Named(name, start_span))
+                }
+            }
+        }
+    }
+
+    fn parse_constraint_value(
+        &mut self,
+        is_pattern: bool,
+    ) -> Result<(ConstraintValue, Span), Diagnostic> {
+        let start_span = self.current_span();
+        let neg = self.match_kind(&TokenKind::Minus);
+        let tok_span = self.current_span();
+        let merged = start_span.merge(tok_span);
+
+        match self.peek_kind().cloned() {
+            Some(TokenKind::IntLit(i)) => {
+                self.advance();
+                let val = if neg {
+                    i.checked_neg().ok_or_else(|| {
+                        Diagnostic::error(
+                            ERR_PARSER,
+                            format!("integer literal `-{}` overflows i64 range", i),
+                            self.file,
+                            merged,
+                        )
+                    })?
+                } else {
+                    i
+                };
+                Ok((ConstraintValue::Int(val, merged), merged))
+            }
+            Some(TokenKind::FloatLit(f)) => {
+                self.advance();
+                let val = if neg { -f } else { f };
+                Ok((ConstraintValue::Float(val, merged), merged))
+            }
+            Some(TokenKind::Ident(ref s)) if s == "NaN" || s == "nan" => {
+                self.advance();
+                Ok((ConstraintValue::Float(f64::NAN, merged), merged))
+            }
+            Some(TokenKind::Ident(ref s))
+                if s == "Infinity" || s == "infinity" || s == "inf" || s == "Inf" =>
+            {
+                self.advance();
+                let val = if neg {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+                Ok((ConstraintValue::Float(val, merged), merged))
+            }
+            _ if neg => Ok((ConstraintValue::Other(start_span), start_span)),
+            Some(TokenKind::StringTemplate(raw_parts, _)) => {
+                self.advance();
+                let mut buf = String::new();
+                for seg in raw_parts {
+                    match seg {
+                        RawTemplateSegment::Literal(t, _) => buf.push_str(&t),
+                        RawTemplateSegment::Interpolation(raw, interp_span) => {
+                            if is_pattern {
+                                buf.push('{');
+                                buf.push_str(&raw);
+                                buf.push('}');
+                            } else {
+                                return Err(Diagnostic::error(
+                                    ERR_PARSER,
+                                    "interpolations are not allowed in type constraint string literals",
+                                    self.file,
+                                    interp_span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok((ConstraintValue::String(buf, tok_span), tok_span))
+            }
+            Some(TokenKind::True) => {
+                self.advance();
+                Ok((ConstraintValue::Bool(true, tok_span), tok_span))
+            }
+            Some(TokenKind::False) => {
+                self.advance();
+                Ok((ConstraintValue::Bool(false, tok_span), tok_span))
+            }
+            Some(TokenKind::RParen) | Some(TokenKind::Comma) | Some(TokenKind::Eof) | None => {
+                Err(Diagnostic::error(
+                    ERR_PARSER,
+                    "expected constraint value literal",
+                    self.file,
+                    tok_span,
+                ))
+            }
+            _ => {
+                self.advance();
+                Ok((ConstraintValue::Other(tok_span), tok_span))
+            }
         }
     }
 
@@ -740,21 +914,29 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_unary()?;
-        while let Some((op, prec)) = self.peek_binary_op() {
-            if prec < min_prec {
-                break;
+        let mut added: usize = 0;
+        let res = (|| {
+            while let Some((op, prec)) = self.peek_binary_op() {
+                if prec < min_prec {
+                    break;
+                }
+                let op_span = self.current_span();
+                self.enter_recursion(op_span)?;
+                added += 1;
+                self.advance();
+                let right = self.parse_binary(prec + 1)?;
+                let span = left.span().merge(right.span());
+                left = Expr::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                    span,
+                };
             }
-            self.advance();
-            let right = self.parse_binary(prec + 1)?;
-            let span = left.span().merge(right.span());
-            left = Expr::Binary {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-                span,
-            };
-        }
-        Ok(left)
+            Ok(left)
+        })();
+        self.depth = self.depth.saturating_sub(added);
+        res
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
@@ -793,35 +975,48 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_primary()?;
-        loop {
-            if self.match_kind(&TokenKind::Dot) {
-                let (field, field_span) = self.expect_ident("for field or method name after `.`")?;
-                let span = expr.span().merge(field_span);
-                expr = Expr::FieldAccess {
-                    object: Box::new(expr),
-                    field,
-                    span,
-                };
-            } else if self.match_kind(&TokenKind::LParen) {
-                let mut args = Vec::new();
-                while !self.at_eof() && !self.check(&TokenKind::RParen) {
-                    args.push(self.parse_expr()?);
-                    if !self.match_kind(&TokenKind::Comma) {
-                        break;
+        let mut added: usize = 0;
+        let res = (|| {
+            loop {
+                if self.check(&TokenKind::Dot) {
+                    let dot_span = self.current_span();
+                    self.enter_recursion(dot_span)?;
+                    added += 1;
+                    self.advance();
+                    let (field, field_span) = self.expect_ident("for field or method name after `.`")?;
+                    let span = expr.span().merge(field_span);
+                    expr = Expr::FieldAccess {
+                        object: Box::new(expr),
+                        field,
+                        span,
+                    };
+                } else if self.check(&TokenKind::LParen) {
+                    let paren_span = self.current_span();
+                    self.enter_recursion(paren_span)?;
+                    added += 1;
+                    self.advance();
+                    let mut args = Vec::new();
+                    while !self.at_eof() && !self.check(&TokenKind::RParen) {
+                        args.push(self.parse_expr()?);
+                        if !self.match_kind(&TokenKind::Comma) {
+                            break;
+                        }
                     }
+                    let end_span = self.expect(&TokenKind::RParen, "`)` after call arguments")?;
+                    let span = expr.span().merge(end_span);
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                        span,
+                    };
+                } else {
+                    break;
                 }
-                let end_span = self.expect(&TokenKind::RParen, "`)` after call arguments")?;
-                let span = expr.span().merge(end_span);
-                expr = Expr::Call {
-                    callee: Box::new(expr),
-                    args,
-                    span,
-                };
-            } else {
-                break;
             }
-        }
-        Ok(expr)
+            Ok(expr)
+        })();
+        self.depth = self.depth.saturating_sub(added);
+        res
     }
 
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {

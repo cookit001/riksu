@@ -1,5 +1,9 @@
 use crate::checker::CheckedProgram;
 use crate::codegen::typescript::json_quote;
+use crate::constraints::{
+    constraint_metadata_json, format_canonical_type_expr, type_has_constraints,
+};
+use crate::json::canonical_json;
 use crate::parser::ast::{AgentDecl, Expr, Item, TemplatePart, TypeExpr};
 
 pub fn emit_manifest(checked: &CheckedProgram) -> String {
@@ -61,18 +65,15 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
         out.push_str("      \"uses\": [\n");
         if let Some(uses) = &agent.uses {
             for (u_idx, tool_ref) in uses.iter().enumerate() {
-                let (mcp_url, risk_tier) = checked
+                let (mcp_url, risk_tier, tool_fn_opt) = checked
                     .tools
                     .get(&tool_ref.tool)
                     .map(|info| {
-                        let tier = info
-                            .functions
-                            .get(&tool_ref.function)
-                            .map(|f| f.tier.as_str())
-                            .unwrap_or("unknown");
-                        (info.decl.mcp_url.as_str(), tier)
+                        let fn_opt = info.functions.get(&tool_ref.function);
+                        let tier = fn_opt.map(|f| f.tier.as_str()).unwrap_or("unknown");
+                        (info.decl.mcp_url.as_str(), tier, fn_opt)
                     })
-                    .unwrap_or(("", "unknown"));
+                    .unwrap_or(("", "unknown", None));
 
                 out.push_str("        {\n");
                 out.push_str(&format!(
@@ -87,10 +88,39 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
                     "          \"mcp_url\": {},\n",
                     json_quote(mcp_url)
                 ));
-                out.push_str(&format!(
-                    "          \"risk_tier\": {}\n",
-                    json_quote(risk_tier)
-                ));
+                let has_param_constraints = tool_fn_opt
+                    .map(|f| f.params.iter().any(|p| type_has_constraints(&p.ty)))
+                    .unwrap_or(false);
+                if has_param_constraints {
+                    out.push_str(&format!(
+                        "          \"risk_tier\": {},\n",
+                        json_quote(risk_tier)
+                    ));
+                    out.push_str("          \"params\": [\n");
+                    if let Some(tool_fn) = tool_fn_opt {
+                        for (tp_idx, tp) in tool_fn.params.iter().enumerate() {
+                            let extra = constraint_metadata_json(&tp.ty)
+                                .map(|m| format!(", \"constraints\": {}", canonical_json(&m)))
+                                .unwrap_or_default();
+                            out.push_str(&format!(
+                                "            {{ \"name\": {}, \"type\": {}{} }}",
+                                json_quote(&tp.name),
+                                json_quote(&format_type(&tp.ty)),
+                                extra
+                            ));
+                            if tp_idx + 1 < tool_fn.params.len() {
+                                out.push(',');
+                            }
+                            out.push('\n');
+                        }
+                    }
+                    out.push_str("          ]\n");
+                } else {
+                    out.push_str(&format!(
+                        "          \"risk_tier\": {}\n",
+                        json_quote(risk_tier)
+                    ));
+                }
                 out.push_str("        }");
                 if u_idx + 1 < uses.len() {
                     out.push(',');
@@ -110,12 +140,16 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
             ));
             out.push_str("          \"params\": [\n");
             for (p_idx, p) in method.params.iter().enumerate() {
+                let extra = constraint_metadata_json(&p.ty)
+                    .map(|m| format!(", \"constraints\": {}", canonical_json(&m)))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "            {{ \"name\": {}, \"type\": {}, \"untrusted\": {}, \"secret\": {} }}",
+                    "            {{ \"name\": {}, \"type\": {}, \"untrusted\": {}, \"secret\": {}{} }}",
                     json_quote(&p.name),
                     json_quote(&format_type(&p.ty)),
-                    has_untrusted(&p.ty),
-                    has_secret(&p.ty, checked)
+                    has_untrusted(&p.ty, checked),
+                    has_secret(&p.ty, checked),
+                    extra
                 ));
                 if p_idx + 1 < method.params.len() {
                     out.push(',');
@@ -167,10 +201,14 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
         ));
         out.push_str("      \"fields\": [\n");
         for (f_idx, field) in schema.fields.iter().enumerate() {
+            let extra = constraint_metadata_json(&field.ty)
+                .map(|m| format!(", \"constraints\": {}", canonical_json(&m)))
+                .unwrap_or_default();
             out.push_str(&format!(
-                "        {{ \"name\": {}, \"type\": {} }}",
+                "        {{ \"name\": {}, \"type\": {}{} }}",
                 json_quote(&field.name),
-                json_quote(&format_type(&field.ty))
+                json_quote(&format_type(&field.ty)),
+                extra
             ));
             if f_idx + 1 < schema.fields.len() {
                 out.push(',');
@@ -224,19 +262,19 @@ fn format_float(v: f64) -> String {
 }
 
 fn format_type(ty: &TypeExpr) -> String {
-    match ty {
-        TypeExpr::Named(n, _) => n.clone(),
-        TypeExpr::Untrusted(inner, _) => format!("Untrusted<{}>", format_type(inner)),
-        TypeExpr::Secret(inner, _) => format!("Secret<{}>", format_type(inner)),
-        TypeExpr::List(inner, _) => format!("List<{}>", format_type(inner)),
-    }
+    format_canonical_type_expr(ty)
 }
 
-fn has_untrusted(ty: &TypeExpr) -> bool {
+fn has_untrusted(ty: &TypeExpr, checked: &CheckedProgram) -> bool {
     match ty {
         TypeExpr::Untrusted(_, _) => true,
-        TypeExpr::Secret(inner, _) | TypeExpr::List(inner, _) => has_untrusted(inner),
-        TypeExpr::Named(_, _) => false,
+        TypeExpr::Secret(inner, _) | TypeExpr::List(inner, _) => has_untrusted(inner, checked),
+        TypeExpr::Constrained(_) | TypeExpr::Enum(_) => false,
+        TypeExpr::Named(name, _) => checked
+            .schemas
+            .get(name)
+            .map(|s| s.contains_untrusted)
+            .unwrap_or(false),
     }
 }
 
@@ -244,6 +282,7 @@ fn has_secret(ty: &TypeExpr, checked: &CheckedProgram) -> bool {
     match ty {
         TypeExpr::Secret(_, _) => true,
         TypeExpr::Untrusted(inner, _) | TypeExpr::List(inner, _) => has_secret(inner, checked),
+        TypeExpr::Constrained(_) | TypeExpr::Enum(_) => false,
         TypeExpr::Named(name, _) => checked
             .schemas
             .get(name)

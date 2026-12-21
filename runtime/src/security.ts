@@ -1,34 +1,1015 @@
 import { RiksuError } from "./errors.js";
 
-declare const UNTRUSTED_BRAND: unique symbol;
+const UNTRUSTED_BRAND: unique symbol = Symbol("riksu.untrusted");
 declare const SECRET_BRAND: unique symbol;
 
-/** Branded type representing external/untrusted data requiring isolation or sanitization. */
-export type Untrusted<T> = T & { readonly [UNTRUSTED_BRAND]: true };
+export const MAX_JSON_DEPTH = 128;
+export const MAX_UNTRUSTED_AUDIT_PREVIEW_CHARS = 256;
 
-/** Marks a value as untrusted at the TypeScript type boundary. */
-export function markUntrusted<T>(value: T): Untrusted<T> {
-  return value as Untrusted<T>;
+const FORBIDDEN_PROTO_IDS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Opaque WeakMap-backed container representing external/untrusted data requiring isolation or sanitization. */
+export interface Untrusted<T> {
+  readonly [UNTRUSTED_BRAND]: true;
+  readonly __riksuUntrustedType?: T;
+  toString(): never;
+  toJSON(): never;
+  [Symbol.toPrimitive](): never;
+}
+
+const UNTRUSTED_VALUES = new WeakMap<UntrustedBox<unknown>, unknown>();
+
+class UntrustedBox<T> implements Untrusted<T> {
+  declare readonly [UNTRUSTED_BRAND]: true;
+  declare readonly __riksuUntrustedType?: T;
+
+  constructor(value: T) {
+    UNTRUSTED_VALUES.set(this as UntrustedBox<unknown>, value);
+    Object.freeze(this);
+  }
+
+  toString(): never {
+    throw new RiksuError(
+      "UNTRUSTED_DATA_COERCION_ERROR",
+      "Cannot coerce Untrusted<T> directly to string; pass through sanitize() or wrapUntrusted()",
+    );
+  }
+
+  toJSON(): never {
+    throw new RiksuError(
+      "UNTRUSTED_DATA_COERCION_ERROR",
+      "Cannot serialize Untrusted<T> directly with JSON.stringify(); pass through sanitize() or wrapUntrusted()",
+    );
+  }
+
+  [Symbol.toPrimitive](): never {
+    throw new RiksuError(
+      "UNTRUSTED_DATA_COERCION_ERROR",
+      "Cannot coerce Untrusted<T> to a primitive; pass through sanitize() or wrapUntrusted()",
+    );
+  }
+
+  [Symbol.for("nodejs.util.inspect.custom")](): string {
+    return "[Untrusted]";
+  }
+}
+
+/** Type guard checking whether an arbitrary value is a genuine `UntrustedBox` instance. */
+export function isUntrustedBox(value: unknown): value is Untrusted<unknown> {
+  return value instanceof UntrustedBox && UNTRUSTED_VALUES.has(value as UntrustedBox<unknown>);
+}
+
+/** Idempotently wraps a value in an opaque WeakMap-backed `Untrusted<T>` container. */
+export function markUntrusted<T>(value: Untrusted<T> | T): Untrusted<T> {
+  if (isUntrustedBox(value)) {
+    return value as Untrusted<T>;
+  }
+  return new UntrustedBox(value);
+}
+
+/** Wraps each element of an array in an opaque `Untrusted<T>` container. */
+export function markUntrustedList<T>(values: readonly (Untrusted<T> | T)[]): Array<Untrusted<T>> {
+  if (!Array.isArray(values)) {
+    return [];
+  }
+  return values.map((item) => markUntrusted(item));
+}
+
+function unboxForUntrustedString(value: unknown, seen = new WeakSet<object>()): string {
+  if (isSecret(value)) {
+    throw new RiksuError(
+      "SECRET_EXFILTRATION_BLOCKED",
+      "Law 5 violation: Secret<T> cannot be interpolated or concatenated into a string",
+    );
+  }
+  if (isUntrustedBox(value)) {
+    const raw = UNTRUSTED_VALUES.get(value as UntrustedBox<unknown>);
+    return unboxForUntrustedString(raw, seen);
+  }
+  if (value === null) {
+    return "null";
+  }
+  if (value === undefined) {
+    return "undefined";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") {
+    return String(value);
+  }
+  const safeVal = unboxForPromptOrAudit(value, seen);
+  const containsSecret = (v: unknown, s = new WeakSet<object>()): boolean => {
+    if (isSecret(v)) {
+      return true;
+    }
+    if (isUntrustedBox(v)) {
+      return containsSecret(UNTRUSTED_VALUES.get(v as UntrustedBox<unknown>), s);
+    }
+    if (v !== null && typeof v === "object") {
+      if (s.has(v)) {
+        return false;
+      }
+      s.add(v);
+      const hit = Array.isArray(v)
+        ? v.some((item) => containsSecret(item, s))
+        : Reflect.ownKeys(v).some((k) => {
+            const desc = Object.getOwnPropertyDescriptor(v, k);
+            return desc && "value" in desc ? containsSecret(desc.value, s) : false;
+          });
+      s.delete(v);
+      return hit;
+    }
+    return false;
+  };
+  if (containsSecret(value)) {
+    throw new RiksuError(
+      "SECRET_EXFILTRATION_BLOCKED",
+      "Law 5 violation: Secret<T> cannot be interpolated or concatenated into a string",
+    );
+  }
+  try {
+    return JSON.stringify(safeVal) ?? String(safeVal);
+  } catch {
+    return String(safeVal);
+  }
+}
+
+/**
+ * Safely evaluates a Riksu string template containing `Untrusted<T>` interpolations
+ * via the private `WeakMap`, hard-throwing on any `SecretBox`, and returning a fresh `Untrusted<string>`.
+ */
+export function untrustedTemplate(
+  strings: readonly string[],
+  values: readonly unknown[],
+): Untrusted<string> {
+  let out = "";
+  for (let i = 0; i < strings.length; i += 1) {
+    out += strings[i] ?? "";
+    if (i < values.length) {
+      out += unboxForUntrustedString(values[i]);
+    }
+  }
+  return markUntrusted(out);
+}
+
+/**
+ * Safely concatenates two values when either operand is `Untrusted<T>`,
+ * hard-throwing on any `SecretBox`, and returning a fresh `Untrusted<string>`.
+ */
+export function untrustedConcat(left: unknown, right: unknown): Untrusted<string> {
+  return markUntrusted(`${unboxForUntrustedString(left)}${unboxForUntrustedString(right)}`);
+}
+
+/**
+ * Safely reads an own property from an `Untrusted<T>` container via the private `WeakMap`,
+ * rejecting prototype-pollution keys and `Secret<T>` wrappers, and returning a fresh `Untrusted<...>` box.
+ */
+export function untrustedField<T, K extends keyof T & string>(
+  box: Untrusted<T> | T,
+  key: K,
+): Untrusted<T[K]>;
+export function untrustedField(
+  box: Untrusted<unknown> | unknown,
+  key: string,
+): Untrusted<unknown>;
+export function untrustedField(
+  box: Untrusted<unknown> | unknown,
+  key: string,
+): Untrusted<unknown> {
+  if (typeof key !== "string" || FORBIDDEN_PROTO_IDS.has(key)) {
+    throw new RiksuError(
+      "FORBIDDEN_FIELD_ACCESS",
+      `Access to forbidden property "${String(key)}" is blocked on Untrusted<T>`,
+    );
+  }
+  if (isSecret(box)) {
+    throw new RiksuError(
+      "SECRET_EXFILTRATION_BLOCKED",
+      "Cannot read field from Secret<T> via untrustedField()",
+    );
+  }
+  const target = isUntrustedBox(box)
+    ? UNTRUSTED_VALUES.get(box as UntrustedBox<unknown>)
+    : box;
+  if (isSecret(target)) {
+    throw new RiksuError(
+      "SECRET_EXFILTRATION_BLOCKED",
+      "Cannot read field from UntrustedBox wrapping Secret<T>",
+    );
+  }
+  if (target === null || target === undefined || typeof target !== "object") {
+    return markUntrusted(undefined);
+  }
+  const prop = Object.prototype.hasOwnProperty.call(target, key)
+    ? (target as Record<string, unknown>)[key]
+    : undefined;
+  return markUntrusted(prop);
+}
+
+function unboxForPromptOrAudit(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (isSecret(value)) {
+    return "[REDACTED]";
+  }
+  if (isUntrustedBox(value)) {
+    const raw = UNTRUSTED_VALUES.get(value as UntrustedBox<unknown>);
+    if (isSecret(raw)) {
+      return "[REDACTED]";
+    }
+    return unboxForPromptOrAudit(raw, seen);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => unboxForPromptOrAudit(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      if (FORBIDDEN_PROTO_IDS.has(key)) {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: unboxForPromptOrAudit(src[key], seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+const GENERIC_SECRET_PATTERNS: ReadonlyArray<{ regex: RegExp; replacement: string }> = [
+  // --- AI & LLM Providers ---
+  // Google AI Studio / Gemini Authentication Keys (`AQ.<base64url>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])AQ\.[A-Za-z0-9_-]{35,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Google / Gemini legacy API keys (`AIza...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Google OAuth2 access tokens (`ya29....`)
+  {
+    regex: /(?<![A-Za-z0-9_-])ya29\.[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Anthropic API keys (`sk-ant-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // OpenRouter API keys (`sk-or-v1-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sk-or-v1-[0-9a-fA-F]{32,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // OpenAI scoped API keys (`sk-proj-...`, `sk-svcacct-...`, `sk-admin-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // OpenAI legacy API keys (`sk-<32+ alphanumeric>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Groq API keys (`gsk_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Hugging Face access tokens (`hf_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Perplexity API keys (`pplx-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // xAI API keys (`xai-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Replicate API tokens (`r8_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])r8_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Fireworks AI API keys (`fw_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])fw_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // ElevenLabs API keys (`sk_<40+ hex>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sk_[0-9a-f]{40,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+
+  // --- Cloud & Infrastructure ---
+  // AWS access key IDs (`AKIA...`, `ASIA...`, `ABIA...`, `ACCA...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Supabase access / secret keys (`sbp_...`, `sb_secret_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])(?:sbp_[0-9a-f]{40}|sb_secret_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // DigitalOcean tokens (`dop_v1_...`, `doo_v1_...`, `dor_v1_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])do[por]_v1_[0-9a-f]{64}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Databricks personal access tokens (`dapi...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])dapi[0-9a-f]{32}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Doppler service/personal tokens (`dp.pt....`)
+  {
+    regex: /(?<![A-Za-z0-9_-])dp\.pt\.[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Grafana service account tokens (`glsa_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])glsa_[A-Za-z0-9]{32}_[0-9a-f]{8}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // OpenShift OAuth tokens (`sha256~...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sha256~[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Cloudflare user/account tokens (`cfut_...`, `cfat_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])cf[au]t_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+
+  // --- Payments ---
+  // Stripe / Paystack secret & restricted keys (`sk_live_...`, `rk_live_...`, `sk_test_...`, `rk_test_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Stripe webhook signing secrets (`whsec_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Square tokens (`sq0atp-...`, `sq0csp-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])sq0(?:atp|csp)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Shopify tokens (`shpat_...`, `shpca_...`, `shppa_...`, `shpss_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+
+  // --- VCS & Package Registries ---
+  // GitHub classic / OAuth / server / user / refresh tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`)
+  {
+    regex: /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // GitHub fine-grained PAT (`github_pat_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // GitLab tokens (`glpat-...`, `gloas-...`, `glrt-...`, `gldt-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])gl(?:pat|oas|rt|dt)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // npm access tokens (`npm_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // PyPI API tokens (`pypi-AgEIcHlwaS5vcmc...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // crates.io API tokens (`cio...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])cio[A-Za-z0-9]{32}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+
+  // --- Comms & SaaS Tools ---
+  // Slack tokens (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xapp-`)
+  {
+    regex: /(?<![A-Za-z0-9_-])(?:xox[bpars]|xapp)-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // SendGrid API keys (`SG.<22>.<43>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Resend API keys (`re_<8>_<24>` or `re_<24+ alphanumeric>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])re_(?:[A-Za-z0-9]{8}_[A-Za-z0-9]{24}|[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Twilio API keys (`SK<32 hex>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])SK[0-9a-f]{32}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Linear API keys (`lin_api_...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])lin_api_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Notion integration tokens (`ntn_<30+ alphanumeric>` and legacy `secret_<43 alphanumeric>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])ntn_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  {
+    regex: /(?<![A-Za-z0-9_-])secret_[A-Za-z0-9]{43}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Postman API keys (`PMAK-...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])PMAK-[0-9a-f]{24}-[0-9a-f]{34}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Telegram bot tokens (`<8-10 digits>:AA<33 base64url>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+
+  // --- Generic Auth & Private Keys ---
+  // PEM private key blocks (strictly linear `[^-]` body)
+  {
+    regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[^-]{1,8192}-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
+    replacement: "[REDACTED]",
+  },
+  // JWTs (`eyJ... . eyJ... . ...`)
+  {
+    regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
+    replacement: "[REDACTED]",
+  },
+  // Bearer tokens (`Bearer <token>`)
+  {
+    regex: /(?<![A-Za-z0-9_-])(Bearer)([ \t]+)[A-Za-z0-9._~+/=-]{16,}(?![A-Za-z0-9._~+/=-])/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+];
+
+/**
+ * Replaces every occurrence of explicit secret strings in `secrets` AND linear-time,
+ * prefix-anchored credential token patterns across AI/LLM (Google AI Studio `AQ.` / `AIza` /
+ * `ya29.`, OpenAI, Anthropic, OpenRouter, Groq, Hugging Face, Perplexity, xAI, Replicate,
+ * Fireworks, ElevenLabs), cloud/infra (AWS, Supabase, DigitalOcean, Databricks, Doppler,
+ * Grafana, OpenShift `sha256~`, Cloudflare), payments (Stripe/Paystack, Square, Shopify),
+ * VCS/packages (GitHub, GitLab, npm, PyPI, crates.io), comms/SaaS (Slack, SendGrid, Resend,
+ * Twilio, Linear, Notion, Postman, Telegram), PEM private keys, Bearer tokens, and JWTs
+ * with `"[REDACTED]"`, using strict token boundaries to avoid false positives.
+ *
+ * `GENERIC_SECRET_PATTERNS` is defense-in-depth backing Law 5's compile-time `Secret<T>` containment.
+ */
+export function scrubSecretStrings(text: string, secrets: readonly string[] = []): string {
+  if (!text) {
+    return text;
+  }
+  let out = text;
+  for (const secret of secrets) {
+    if (secret.length >= 6 && out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  for (const pattern of GENERIC_SECRET_PATTERNS) {
+    out = out.replace(pattern.regex, pattern.replacement);
+  }
+  return out;
+}
+
+/**
+ * Formats an `UntrustedBox` safely for logs, traces, and approval checkpoints without
+ * triggering `toJSON()` throws, while redacting nested `SecretBox`/credential patterns
+ * and bounding preview length to prevent log/trace flooding.
+ */
+export function formatUntrustedForAudit(
+  box: Untrusted<unknown>,
+  secrets: readonly string[] = [],
+  maxPreviewChars = MAX_UNTRUSTED_AUDIT_PREVIEW_CHARS,
+): "[REDACTED]" | { __untrusted: true; preview: string } {
+  const raw = UNTRUSTED_VALUES.get(box as UntrustedBox<unknown>);
+  if (isSecret(raw)) {
+    return "[REDACTED]";
+  }
+  const safeVal = unboxForPromptOrAudit(raw);
+  let serialized: string;
+  if (typeof safeVal === "string") {
+    serialized = safeVal;
+  } else {
+    try {
+      serialized = JSON.stringify(safeVal) ?? String(safeVal);
+    } catch {
+      serialized = String(safeVal);
+    }
+  }
+  const scrubbed = scrubSecretStrings(serialized, secrets);
+  const suffix = "…[truncated]";
+  const cap = Math.max(suffix.length + 1, maxPreviewChars);
+  const preview =
+    scrubbed.length > cap
+      ? `${scrubbed.slice(0, cap - suffix.length)}${suffix}`
+      : scrubbed;
+  return { __untrusted: true, preview };
+}
+
+/**
+ * Validates that an outbound MCP argument object is a safe plain container:
+ * rejects `Map`, `Set`, non-plain class instances (allowing only `Object.prototype`,
+ * `null`, `Array`, and `Date`), own/inherited `toJSON` functions on non-`Date` objects,
+ * and own accessor properties (`get`/`set`).
+ */
+export function assertSafeOutboundArgContainer(value: object, pathLabel: string): void {
+  if (value instanceof Map) {
+    throw new RiksuError(
+      "MCP_INPUT_VALIDATION_FAILED",
+      `Unsupported Map container in outbound argument "${pathLabel}"`,
+    );
+  }
+  if (value instanceof Set) {
+    throw new RiksuError(
+      "MCP_INPUT_VALIDATION_FAILED",
+      `Unsupported Set container in outbound argument "${pathLabel}"`,
+    );
+  }
+  const isArr = Array.isArray(value);
+  const isDate = value instanceof Date;
+  if (!isArr && !isDate) {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new RiksuError(
+        "MCP_INPUT_VALIDATION_FAILED",
+        `Unsupported non-plain object instance in outbound argument "${pathLabel}"`,
+      );
+    }
+    if ("toJSON" in value && typeof (value as { toJSON?: unknown }).toJSON === "function") {
+      throw new RiksuError(
+        "MCP_INPUT_VALIDATION_FAILED",
+        `Custom toJSON() method is forbidden in outbound argument "${pathLabel}"`,
+      );
+    }
+  }
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc && (desc.get !== undefined || desc.set !== undefined)) {
+      throw new RiksuError(
+        "MCP_INPUT_VALIDATION_FAILED",
+        `Accessor property "${String(key)}" is forbidden in outbound argument "${pathLabel}"`,
+      );
+    }
+  }
+}
+
+/**
+ * Internal helper (NOT re-exported from `index.ts`) used exclusively by `McpClient.call()`
+ * for `@read` tools: recursively rejects any nested `SecretBox` (even inside an `UntrustedBox`),
+ * rejects unsafe containers/accessors/`toJSON`, and unboxes `UntrustedBox` values for wire serialization.
+ */
+export function unwrapReadToolArgSafe(
+  value: unknown,
+  seen = new WeakSet<object>(),
+  pathLabel = "args",
+): unknown {
+  if (isSecret(value)) {
+    throw new RiksuError(
+      "SECRET_EXFILTRATION_BLOCKED",
+      "Secret<T> cannot be transmitted in MCP tool arguments",
+    );
+  }
+  if (isUntrustedBox(value)) {
+    const raw = UNTRUSTED_VALUES.get(value as UntrustedBox<unknown>);
+    return unwrapReadToolArgSafe(raw, seen, pathLabel);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      throw new RiksuError(
+        "MCP_INPUT_VALIDATION_FAILED",
+        "Circular reference detected in MCP tool arguments",
+      );
+    }
+    assertSafeOutboundArgContainer(value, pathLabel);
+    seen.add(value);
+    const out = value.map((item, idx) =>
+      unwrapReadToolArgSafe(item, seen, `${pathLabel}[${idx}]`),
+    );
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      throw new RiksuError(
+        "MCP_INPUT_VALIDATION_FAILED",
+        "Circular reference detected in MCP tool arguments",
+      );
+    }
+    assertSafeOutboundArgContainer(value, pathLabel);
+    if (value instanceof Date) {
+      return value;
+    }
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const key of Reflect.ownKeys(value)) {
+      const desc = Object.getOwnPropertyDescriptor(value, key);
+      if (!desc) {
+        continue;
+      }
+      if (typeof key === "string" && FORBIDDEN_PROTO_IDS.has(key)) {
+        continue;
+      }
+      if (typeof key === "string") {
+        Object.defineProperty(out, key, {
+          value: unwrapReadToolArgSafe(desc.value, seen, `${pathLabel}.${key}`),
+          enumerable: desc.enumerable,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        // Still recursively inspect symbol-keyed properties for nested SecretBox
+        unwrapReadToolArgSafe(desc.value, seen, `${pathLabel}[${String(key)}]`);
+      }
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Recursively redacts `Secret<T>` wrappers, formats `Untrusted<T>` boxes safely for audit,
+ * and scrubs known secret literals + credential prefixes from strings.
+ */
+export function scrubSecretsDeep(
+  value: unknown,
+  secrets: readonly string[] = [],
+  seen = new WeakSet<object>(),
+): unknown {
+  if (isSecret(value)) {
+    return "[REDACTED]";
+  }
+  if (isUntrustedBox(value)) {
+    return formatUntrustedForAudit(value, secrets);
+  }
+  if (typeof value === "string") {
+    return scrubSecretStrings(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => scrubSecretsDeep(item, secrets, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      if (FORBIDDEN_PROTO_IDS.has(key)) {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: scrubSecretsDeep(src[key], secrets, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
+function sanitizeParsedJson(value: unknown, depth: number): unknown {
+  if (depth >= MAX_JSON_DEPTH) {
+    throw new RiksuError(
+      "JSON_MAX_DEPTH_EXCEEDED",
+      `Maximum JSON nesting depth (${MAX_JSON_DEPTH}) exceeded`,
+    );
+  }
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = sanitizeParsedJson(value[i], depth + 1);
+    }
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(src)) {
+      if (FORBIDDEN_PROTO_IDS.has(key)) {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: sanitizeParsedJson(src[key], depth + 1),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
+}
+
+type StrictJsonFrame =
+  | { kind: "obj"; expect: "key_or_end" | "colon" | "value" | "comma_or_end"; keys: Set<string> }
+  | { kind: "arr"; expect: "value_or_end" | "comma_or_end" };
+
+function skipJsonWs(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function scanJsonStringEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x5c) {
+      i += 2;
+      continue;
+    }
+    if (ch === 0x22) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function validateStrictJsonTokens(text: string): void {
+  const stack: StrictJsonFrame[] = [];
+  let pos = skipJsonWs(text, 0);
+  let rootDone = false;
+
+  const markValueComplete = (): void => {
+    const top = stack[stack.length - 1];
+    if (!top) {
+      rootDone = true;
+    } else if (top.kind === "obj") {
+      top.expect = "comma_or_end";
+    } else {
+      top.expect = "comma_or_end";
+    }
+  };
+
+  while (pos < text.length) {
+    pos = skipJsonWs(text, pos);
+    if (pos >= text.length) {
+      break;
+    }
+    const ch = text[pos];
+    const top = stack[stack.length - 1];
+
+    if (rootDone && !top) {
+      return; // Let JSON.parse emit standard trailing-token SyntaxError
+    }
+
+    if (top?.kind === "obj") {
+      if (top.expect === "key_or_end") {
+        if (ch === "}") {
+          stack.pop();
+          pos += 1;
+          markValueComplete();
+          continue;
+        }
+        if (ch !== "\"") {
+          return;
+        }
+        const end = scanJsonStringEnd(text, pos);
+        if (end < 0) {
+          return;
+        }
+        const rawKeyToken = text.slice(pos, end);
+        let decodedKey: string;
+        try {
+          decodedKey = JSON.parse(rawKeyToken) as string;
+        } catch {
+          return;
+        }
+        if (FORBIDDEN_PROTO_IDS.has(decodedKey)) {
+          throw new RiksuError(
+            "FORBIDDEN_JSON_KEY",
+            `Forbidden prototype-pollution key "${decodedKey}" rejected in strict JSON`,
+          );
+        }
+        if (top.keys.has(decodedKey)) {
+          throw new RiksuError(
+            "DUPLICATE_JSON_KEY",
+            `Duplicate JSON object key "${decodedKey}" rejected in strict JSON`,
+          );
+        }
+        top.keys.add(decodedKey);
+        top.expect = "colon";
+        pos = end;
+        continue;
+      }
+      if (top.expect === "colon") {
+        if (ch !== ":") {
+          return;
+        }
+        top.expect = "value";
+        pos += 1;
+        continue;
+      }
+      if (top.expect === "comma_or_end") {
+        if (ch === ",") {
+          top.expect = "key_or_end";
+          pos += 1;
+          continue;
+        }
+        if (ch === "}") {
+          stack.pop();
+          pos += 1;
+          markValueComplete();
+          continue;
+        }
+        return;
+      }
+    } else if (top?.kind === "arr") {
+      if (top.expect === "comma_or_end") {
+        if (ch === ",") {
+          top.expect = "value_or_end";
+          pos += 1;
+          continue;
+        }
+        if (ch === "]") {
+          stack.pop();
+          pos += 1;
+          markValueComplete();
+          continue;
+        }
+        return;
+      }
+      if (ch === "]" && top.expect === "value_or_end") {
+        stack.pop();
+        pos += 1;
+        markValueComplete();
+        continue;
+      }
+    }
+
+    // Parsing a value (root, object property value, or array element)
+    if (stack.length >= MAX_JSON_DEPTH) {
+      throw new RiksuError(
+        "JSON_MAX_DEPTH_EXCEEDED",
+        `Maximum JSON nesting depth (${MAX_JSON_DEPTH}) exceeded`,
+      );
+    }
+
+    if (ch === "{") {
+      stack.push({ kind: "obj", expect: "key_or_end", keys: new Set() });
+      pos += 1;
+      continue;
+    }
+    if (ch === "[") {
+      stack.push({ kind: "arr", expect: "value_or_end" });
+      pos += 1;
+      continue;
+    }
+    if (ch === "\"") {
+      const end = scanJsonStringEnd(text, pos);
+      if (end < 0) {
+        return;
+      }
+      pos = end;
+      markValueComplete();
+      continue;
+    }
+    if (ch === "t" || ch === "f" || ch === "n") {
+      const lit = ch === "t" ? "true" : ch === "f" ? "false" : "null";
+      if (!text.startsWith(lit, pos)) {
+        return;
+      }
+      pos += lit.length;
+      markValueComplete();
+      continue;
+    }
+    if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) {
+      let end = pos;
+      while (end < text.length) {
+        const c = text[end];
+        if (
+          c !== undefined &&
+          ((c >= "0" && c <= "9") || c === "-" || c === "+" || c === "." || c === "e" || c === "E")
+        ) {
+          end += 1;
+        } else {
+          break;
+        }
+      }
+      pos = end;
+      markValueComplete();
+      continue;
+    }
+    return;
+  }
+}
+
+/**
+ * Parses JSON defensively: enforces `MAX_JSON_DEPTH` (128, rejecting depth >= 128 to match
+ * Rust `compiler/src/json.rs`) and recursively strips `__proto__`, `constructor`, and
+ * `prototype` keys to neutralize prototype pollution attacks.
+ */
+export function safeJsonParse(text: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    if (err instanceof RangeError && /stack|depth/i.test(err.message)) {
+      throw new RiksuError(
+        "JSON_MAX_DEPTH_EXCEEDED",
+        `Maximum JSON nesting depth (${MAX_JSON_DEPTH}) exceeded`,
+        err,
+      );
+    }
+    throw err;
+  }
+  return sanitizeParsedJson(parsed, 0);
+}
+
+/**
+ * Strict JSON parser for security-critical signed/pinned files (`.rktrace` and `riksu.lock`):
+ * rejects duplicate object keys (including Unicode-escaped duplicates like `"agent\u004eame"`),
+ * rejects `__proto__`/`constructor`/`prototype` keys instead of silently dropping them,
+ * and enforces `MAX_JSON_DEPTH` (128, rejecting depth >= 128) matching Rust `compiler/src/json.rs`.
+ */
+export function safeJsonParseStrict(text: string): unknown {
+  validateStrictJsonTokens(text);
+  return safeJsonParse(text);
 }
 
 const ANSI_ESCAPE_RE =
   /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 function stripUnsafeTextChars(raw: string): string {
-  // Strip ANSI CSI/OSC escapes, disallowed C0/C1 controls (keeping \t, \n, \r),
-  // Unicode BiDi overrides/marks, and zero-width characters.
+  // Always apply NFKC normalization FIRST so compatibility forms like fullwidth
+  // angle brackets (`＜script＞`) collapse before control/format/BiDi/tag stripping.
+  // Strips `\p{Cf}` (soft hyphen U+00AD, BiDi overrides, zero-width, Unicode Tags U+E0000..E007F),
+  // CGJ U+034F, Hangul fillers, and variation selectors while preserving combining diacritics (`\p{Mn}`).
   return raw
+    .normalize("NFKC")
     .replace(ANSI_ESCAPE_RE, "")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
-    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, "")
-    .replace(/[\u200B-\u200D\uFEFF\u2060]/g, "");
+    .replace(/\p{Cf}/gu, "")
+    .replace(/[\u034F\u115F\u1160\u180E\u3164\uFE00-\uFE0F\uFFA0]/g, "")
+    .replace(/[\u{E0100}-\u{E01EF}]/gu, "");
 }
 
 /**
- * Strips HTML/XML tags to a fixed point so nested payloads like `<scr<script>ipt>`
- * cannot survive a single pass, removes remaining raw `<`/`>` delimiters,
- * and removes ANSI escapes, disallowed C0/C1 control characters, BiDi overrides,
- * and zero-width characters.
+ * Strips HTML/XML tags in strict order:
+ *   1. NFKC Unicode normalization
+ *   2. ANSI / C0 / C1 / BiDi / zero-width stripping
+ *   3. Fixed-point `<[^<>]*>` and raw `<`/`>` removal
+ * so payloads like `＜script＞` and `<\u200Bscript>` cannot bypass sanitization.
  */
 export function strip_tags(raw: string): string {
   if (typeof raw !== "string") {
@@ -44,15 +1025,16 @@ export function strip_tags(raw: string): string {
   return stripUnsafeTextChars(cleaned);
 }
 
-/** Rejects non-strings, NUL bytes, and empty/invisible-only strings; strips unsafe controls/BiDi/zero-width chars. */
+/** Rejects non-strings, NUL bytes, and empty/invisible-only strings; applies NFKC + control/BiDi/zero-width stripping. */
 export function non_empty_text(raw: string): string {
   if (typeof raw !== "string") {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text expects a string input");
   }
-  if (raw.includes("\0")) {
+  const normalized = raw.normalize("NFKC");
+  if (raw.includes("\0") || normalized.includes("\0")) {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text rejects NUL bytes");
   }
-  const trimmed = stripUnsafeTextChars(raw).trim();
+  const trimmed = stripUnsafeTextChars(normalized).trim();
   if (trimmed.length === 0) {
     throw new RiksuError("SANITIZATION_FAILED", "non_empty_text requires non-whitespace content");
   }
@@ -60,14 +1042,17 @@ export function non_empty_text(raw: string): string {
 }
 
 const ALPHANUMERIC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const FORBIDDEN_PROTO_IDS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** Strictly validates trimmed identifier strings against `/^[A-Za-z0-9_-]{1,128}$/` and prototype keys. */
+/** Applies NFKC + invisible stripping, then validates `/^[A-Za-z0-9_-]{1,128}$/` and rejects prototype keys. */
 export function alphanumeric_id(raw: string): string {
   if (typeof raw !== "string") {
     throw new RiksuError("SANITIZATION_FAILED", "alphanumeric_id expects a string input");
   }
-  const trimmed = raw.trim();
+  const normalized = raw.normalize("NFKC");
+  if (raw.includes("\0") || normalized.includes("\0")) {
+    throw new RiksuError("SANITIZATION_FAILED", "alphanumeric_id rejects NUL bytes");
+  }
+  const trimmed = stripUnsafeTextChars(normalized).trim();
   if (!ALPHANUMERIC_ID_RE.test(trimmed) || FORBIDDEN_PROTO_IDS.has(trimmed)) {
     throw new RiksuError(
       "SANITIZATION_FAILED",
@@ -75,6 +1060,50 @@ export function alphanumeric_id(raw: string): string {
     );
   }
   return trimmed;
+}
+
+const HOMOGLYPH_TOKEN_SPLIT_RE = /[^\p{L}\p{N}_.@+-]+/u;
+const SCRIPT_LATIN_RE = /\p{Script=Latin}/u;
+const SCRIPT_CYRILLIC_RE = /\p{Script=Cyrillic}/u;
+const SCRIPT_GREEK_RE = /\p{Script=Greek}/u;
+const SCRIPT_ARMENIAN_RE = /\p{Script=Armenian}/u;
+const SCRIPT_CHEROKEE_RE = /\p{Script=Cherokee}/u;
+
+/**
+ * Applies NFKC + invisible/format-character stripping and rejects tokens mixing confusable scripts
+ * across `{Latin, Cyrillic, Greek, Armenian, Cherokee}`.
+ * Keeps `.`, `@`, `_`, `+`, and `-` inside tokens so IDN homograph attacks such as
+ * all-Cyrillic `раураl.com`, `user@аpple.com`, `gօօgle.com`, or `Ꭺpple.com` are detected
+ * while legitimate pure non-Latin text and bilingual sentences like `"Hello, Привет!"` pass cleanly.
+ */
+export function reject_homoglyphs(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new RiksuError("SANITIZATION_FAILED", "reject_homoglyphs expects a string input");
+  }
+  const normalized = raw.normalize("NFKC");
+  if (raw.includes("\0") || normalized.includes("\0")) {
+    throw new RiksuError("SANITIZATION_FAILED", "reject_homoglyphs rejects NUL bytes");
+  }
+  const cleaned = stripUnsafeTextChars(normalized);
+  const tokens = cleaned.split(HOMOGLYPH_TOKEN_SPLIT_RE);
+  for (const token of tokens) {
+    if (!token) {
+      continue;
+    }
+    let scriptCount = 0;
+    if (SCRIPT_LATIN_RE.test(token)) scriptCount += 1;
+    if (SCRIPT_CYRILLIC_RE.test(token)) scriptCount += 1;
+    if (SCRIPT_GREEK_RE.test(token)) scriptCount += 1;
+    if (SCRIPT_ARMENIAN_RE.test(token)) scriptCount += 1;
+    if (SCRIPT_CHEROKEE_RE.test(token)) scriptCount += 1;
+    if (scriptCount >= 2) {
+      throw new RiksuError(
+        "SANITIZATION_FAILED",
+        "reject_homoglyphs detected mixed-script confusable characters in token",
+      );
+    }
+  }
+  return cleaned;
 }
 
 const STRICT_INT_RE = /^-?\d+$/;
@@ -142,6 +1171,7 @@ export const validators = {
   strip_tags,
   non_empty_text,
   alphanumeric_id,
+  reject_homoglyphs,
   positive_int,
   non_negative_int,
   finite_float,
@@ -149,10 +1179,20 @@ export const validators = {
 
 /**
  * Sanitizes an `Untrusted<T>` value (or a tainted LLM-prompt field) with a mandatory validator/transform.
- * Throws `SECRET_SANITIZE_FORBIDDEN` for `Secret<T>` and `INVALID_SANITIZER` if `transform` is missing.
+ * Unboxes `UntrustedBox` internally via the private `WeakMap` while rejecting `Secret<T>`
+ * (both directly and nested inside an `UntrustedBox`) with `SECRET_SANITIZE_FORBIDDEN`.
  */
 export function sanitize<T, R = T>(value: Untrusted<T> | T, transform: (raw: T) => R): R {
   if (isSecret(value)) {
+    throw new RiksuError(
+      "SECRET_SANITIZE_FORBIDDEN",
+      "Law 5 violation: Secret<T> values cannot be passed through sanitize()",
+    );
+  }
+  const raw = isUntrustedBox(value)
+    ? UNTRUSTED_VALUES.get(value as UntrustedBox<unknown>)
+    : value;
+  if (isSecret(raw)) {
     throw new RiksuError(
       "SECRET_SANITIZE_FORBIDDEN",
       "Law 5 violation: Secret<T> values cannot be passed through sanitize()",
@@ -164,7 +1204,7 @@ export function sanitize<T, R = T>(value: Untrusted<T> | T, transform: (raw: T) 
       "sanitize() requires a validator function as its 2nd argument",
     );
   }
-  return transform(value as T);
+  return transform(raw as T);
 }
 
 /**
@@ -181,30 +1221,39 @@ export async function sanitizeAsync<T, R = T>(
       "Law 5 violation: Secret<T> values cannot be passed through sanitizeAsync()",
     );
   }
+  const raw = isUntrustedBox(value)
+    ? UNTRUSTED_VALUES.get(value as UntrustedBox<unknown>)
+    : value;
+  if (isSecret(raw)) {
+    throw new RiksuError(
+      "SECRET_SANITIZE_FORBIDDEN",
+      "Law 5 violation: Secret<T> values cannot be passed through sanitizeAsync()",
+    );
+  }
   if (typeof transform !== "function") {
     throw new RiksuError(
       "INVALID_SANITIZER",
       "sanitizeAsync() requires a validator function as its 2nd argument",
     );
   }
-  return await transform(value as T);
+  return await transform(raw as T);
 }
 
 /**
  * Wraps untrusted prompt interpolations in `<untrusted_data>...</untrusted_data>` delimiters,
- * escaping nested delimiter tags to prevent prompt-boundary breakout.
+ * safely unboxing `UntrustedBox` via the private `WeakMap`, redacting `Secret<T>`, and escaping
+ * nested delimiter tags to prevent prompt-boundary breakout.
  */
 export function wrapUntrusted(value: unknown): string {
+  const unboxed = unboxForPromptOrAudit(value);
   let serialized: string;
-  if (isSecret(value)) {
-    serialized = "[REDACTED]";
-  } else if (typeof value === "string") {
-    serialized = value;
+  if (typeof unboxed === "string") {
+    serialized = unboxed;
   } else {
     try {
-      serialized = JSON.stringify(value) ?? String(value);
+      serialized = JSON.stringify(unboxed) ?? String(unboxed);
     } catch {
-      serialized = String(value);
+      serialized = String(unboxed);
     }
   }
 

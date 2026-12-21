@@ -1,5 +1,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::constraints::{
+    format_canonical_type_expr, validate_constrained_type, validate_enum_type,
+};
 use crate::diagnostics::{
     Diagnostic, Span, ERR_ARITY, ERR_LAW1_UNKNOWN_USE, ERR_LAW1_UNLISTED_TOOL,
     ERR_LAW2_INVALID_BUDGET, ERR_LAW2_MISSING_BUDGET, ERR_LAW3_UNGATED_DESTRUCTIVE,
@@ -57,12 +60,14 @@ pub struct SchemaInfo {
     pub decl: SchemaDecl,
     pub fields: HashMap<String, SecurityType>,
     pub contains_secret: bool,
+    pub contains_untrusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptMeta {
     pub target_schema: Option<String>,
     pub untrusted_parts: Vec<bool>,
+    pub any_untrusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +152,13 @@ pub struct CheckedProgram {
     pub opaque_types: Vec<String>,
     pub prompt_meta: HashMap<(usize, usize), PromptMeta>,
     pub sanitize_meta: HashMap<(usize, usize), SanitizeValidatorKind>,
+    pub untrusted_field_accesses: HashSet<(usize, usize)>,
+    pub untrusted_let_stmts: HashSet<(usize, usize)>,
+    pub untrusted_return_methods: HashSet<(String, String)>,
+    pub untrusted_return_exprs: HashSet<(usize, usize)>,
+    pub template_untrusted_parts: HashMap<(usize, usize), Vec<bool>>,
+    pub untrusted_concats: HashSet<(usize, usize)>,
+    pub untrusted_audit_exprs: HashSet<(usize, usize)>,
     pub proofs: Vec<AgentProof>,
 }
 
@@ -263,6 +275,7 @@ struct TaintTraceCollector {
     var_origins: Vec<HashMap<String, Vec<String>>>,
     expr_origins: HashMap<Span, Vec<String>>,
     edge_dedup: HashSet<(String, String, String, Option<String>)>,
+    mcp_return_nodes: HashSet<String>,
 }
 
 impl TaintTraceCollector {
@@ -276,6 +289,23 @@ impl TaintTraceCollector {
             var_origins: Vec::new(),
             expr_origins: HashMap::new(),
             edge_dedup: HashSet::new(),
+            mcp_return_nodes: HashSet::new(),
+        }
+    }
+
+    fn prune_unused_mcp_return_nodes(&mut self) {
+        if self.mcp_return_nodes.is_empty() {
+            return;
+        }
+        let used_from: HashSet<&str> = self.edges.iter().map(|e| e.from.as_str()).collect();
+        let to_remove: HashSet<String> = self
+            .mcp_return_nodes
+            .iter()
+            .filter(|id| !used_from.contains(id.as_str()))
+            .cloned()
+            .collect();
+        if !to_remove.is_empty() {
+            self.nodes.retain(|n| !to_remove.contains(&n.id));
         }
     }
 
@@ -454,7 +484,10 @@ pub fn inspect_taint_graph(file: &str, program: Program) -> TaintInspection {
     };
     let ast_summary = Checker::build_ast_summary(&ast_summary_source, &checker.schemas);
     let (nodes, edges) = match checker.trace {
-        Some(t) => (t.nodes, t.edges),
+        Some(mut t) => {
+            t.prune_unused_mcp_return_nodes();
+            (t.nodes, t.edges)
+        }
         None => (Vec::new(), Vec::new()),
     };
     TaintInspection {
@@ -466,6 +499,28 @@ pub fn inspect_taint_graph(file: &str, program: Program) -> TaintInspection {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MethodReturnTaint {
+    untrusted: bool,
+    llm_taint: bool,
+}
+
+impl MethodReturnTaint {
+    fn clean() -> Self {
+        Self {
+            untrusted: false,
+            llm_taint: false,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            untrusted: self.untrusted || other.untrusted,
+            llm_taint: self.llm_taint || other.llm_taint,
+        }
+    }
+}
+
 struct Checker<'a> {
     file: &'a str,
     tools: HashMap<String, ToolInfo>,
@@ -473,6 +528,14 @@ struct Checker<'a> {
     opaque_types: BTreeSet<String>,
     prompt_meta: HashMap<(usize, usize), PromptMeta>,
     sanitize_meta: HashMap<(usize, usize), SanitizeValidatorKind>,
+    untrusted_field_accesses: HashSet<(usize, usize)>,
+    untrusted_let_stmts: HashSet<(usize, usize)>,
+    untrusted_return_methods: HashSet<(String, String)>,
+    untrusted_return_exprs: HashSet<(usize, usize)>,
+    template_untrusted_parts: HashMap<(usize, usize), Vec<bool>>,
+    untrusted_concats: HashSet<(usize, usize)>,
+    untrusted_audit_exprs: HashSet<(usize, usize)>,
+    current_agent_return_taint: HashMap<String, MethodReturnTaint>,
     proofs: Vec<AgentProof>,
     diagnostics: Vec<Diagnostic>,
     trace: Option<TaintTraceCollector>,
@@ -487,6 +550,14 @@ impl<'a> Checker<'a> {
             opaque_types: BTreeSet::new(),
             prompt_meta: HashMap::new(),
             sanitize_meta: HashMap::new(),
+            untrusted_field_accesses: HashSet::new(),
+            untrusted_let_stmts: HashSet::new(),
+            untrusted_return_methods: HashSet::new(),
+            untrusted_return_exprs: HashSet::new(),
+            template_untrusted_parts: HashMap::new(),
+            untrusted_concats: HashSet::new(),
+            untrusted_audit_exprs: HashSet::new(),
+            current_agent_return_taint: HashMap::new(),
             proofs: Vec::new(),
             diagnostics: Vec::new(),
             trace: if collect_trace {
@@ -567,7 +638,12 @@ impl<'a> Checker<'a> {
                         .unwrap_or_default();
                     let budget = agent.budget.as_ref().map(|b| {
                         let valid = match (b.max_cost, b.max_steps) {
-                            (Some(cost), Some(steps)) => cost.is_finite() && cost > 0.0 && steps > 0,
+                            (Some(cost), Some(steps)) => {
+                                cost.is_finite()
+                                    && cost > 0.0
+                                    && steps > 0
+                                    && steps <= Self::MAX_SAFE_JS_INT
+                            }
                             _ => false,
                         };
                         AstBudgetSummary {
@@ -642,21 +718,35 @@ impl<'a> Checker<'a> {
                     from_llm_prompt: resolved.from_llm_prompt,
                 }
             }
+            TypeExpr::Constrained(c) => {
+                let base_ty = match c.base.as_str() {
+                    "string" => BaseType::String,
+                    "int" => BaseType::Int,
+                    "float" => BaseType::Float,
+                    _ => BaseType::Any,
+                };
+                SecurityType::trusted(base_ty)
+            }
+            TypeExpr::Enum(_) => SecurityType::trusted(BaseType::String),
             TypeExpr::Named(name, _) => {
-                let (base, is_secret) = match name.as_str() {
-                    "string" => (BaseType::String, false),
-                    "bool" => (BaseType::Bool, false),
-                    "int" => (BaseType::Int, false),
-                    "float" => (BaseType::Float, false),
-                    "void" => (BaseType::Void, false),
+                let (base, is_secret, is_untrusted) = match name.as_str() {
+                    "string" => (BaseType::String, false, false),
+                    "bool" => (BaseType::Bool, false, false),
+                    "int" => (BaseType::Int, false, false),
+                    "float" => (BaseType::Float, false, false),
+                    "void" => (BaseType::Void, false, false),
                     _ => match self.schemas.get(name) {
-                        Some(info) => (BaseType::Schema(name.clone()), info.contains_secret),
-                        None => (BaseType::Opaque(name.clone()), false),
+                        Some(info) => (
+                            BaseType::Schema(name.clone()),
+                            info.contains_secret,
+                            info.contains_untrusted,
+                        ),
+                        None => (BaseType::Opaque(name.clone()), false, false),
                     },
                 };
                 SecurityType {
                     base,
-                    is_untrusted: false,
+                    is_untrusted,
                     is_secret,
                     has_tainted_prompt_fields: false,
                     from_llm_prompt: false,
@@ -687,19 +777,43 @@ impl<'a> Checker<'a> {
                     from_llm_prompt: resolved.from_llm_prompt,
                 }
             }
+            TypeExpr::Constrained(c) => {
+                let _ = validate_constrained_type(
+                    self.file,
+                    &c.base,
+                    &c.constraints,
+                    c.span,
+                    &mut self.diagnostics,
+                );
+                let base_ty = match c.base.as_str() {
+                    "string" => BaseType::String,
+                    "int" => BaseType::Int,
+                    "float" => BaseType::Float,
+                    _ => BaseType::Any,
+                };
+                SecurityType::trusted(base_ty)
+            }
+            TypeExpr::Enum(e) => {
+                let _ = validate_enum_type(self.file, &e.variants, e.span, &mut self.diagnostics);
+                SecurityType::trusted(BaseType::String)
+            }
             TypeExpr::Named(name, span) => {
-                let (base, is_secret) = match name.as_str() {
-                    "string" => (BaseType::String, false),
-                    "bool" => (BaseType::Bool, false),
-                    "int" => (BaseType::Int, false),
-                    "float" => (BaseType::Float, false),
-                    "void" => (BaseType::Void, false),
+                let (base, is_secret, is_untrusted) = match name.as_str() {
+                    "string" => (BaseType::String, false, false),
+                    "bool" => (BaseType::Bool, false, false),
+                    "int" => (BaseType::Int, false, false),
+                    "float" => (BaseType::Float, false, false),
+                    "void" => (BaseType::Void, false, false),
                     _ => match self.schemas.get(name) {
-                        Some(info) => (BaseType::Schema(name.clone()), info.contains_secret),
+                        Some(info) => (
+                            BaseType::Schema(name.clone()),
+                            info.contains_secret,
+                            info.contains_untrusted,
+                        ),
                         None => {
                             if record_opaque {
                                 self.opaque_types.insert(name.clone());
-                                (BaseType::Opaque(name.clone()), false)
+                                (BaseType::Opaque(name.clone()), false, false)
                             } else {
                                 self.diagnostics.push(Diagnostic::error(
                                     ERR_TYPE,
@@ -707,14 +821,14 @@ impl<'a> Checker<'a> {
                                     self.file,
                                     *span,
                                 ));
-                                (BaseType::Any, false)
+                                (BaseType::Any, false, false)
                             }
                         }
                     },
                 };
                 SecurityType {
                     base,
-                    is_untrusted: false,
+                    is_untrusted,
                     is_secret,
                     has_tainted_prompt_fields: false,
                     from_llm_prompt: false,
@@ -722,6 +836,8 @@ impl<'a> Checker<'a> {
             }
         }
     }
+
+    const MAX_SAFE_JS_INT: u64 = 9_007_199_254_740_991;
 
     fn is_reserved_js_ident(name: &str) -> bool {
         matches!(
@@ -747,11 +863,64 @@ impl<'a> Checker<'a> {
                 | "yield"
                 | "await"
                 | "async"
+                | "break"
+                | "case"
+                | "catch"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "do"
+                | "enum"
+                | "extends"
+                | "finally"
+                | "for"
+                | "implements"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "null"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "static"
+                | "switch"
+                | "throw"
+                | "try"
+                | "while"
+                | "BudgetGuard"
+                | "RiksuRuntime"
+                | "McpClient"
+                | "Untrusted"
+                | "Secret"
+                | "markUntrusted"
+                | "markUntrustedList"
+                | "untrustedField"
+                | "untrustedTemplate"
+                | "untrustedConcat"
+                | "wrapUntrusted"
+                | "formatUntrustedForAudit"
+                | "sanitize"
+                | "sanitizeAsync"
+                | "providers"
+                | "z"
         )
     }
 
     fn is_reserved_agent_member(name: &str) -> bool {
         matches!(name, "budget" | "runtime")
+    }
+
+    fn to_upper_snake_key(name: &str) -> String {
+        let mut out = String::new();
+        for (idx, ch) in name.chars().enumerate() {
+            if ch.is_uppercase() && idx > 0 {
+                out.push('_');
+            }
+            out.extend(ch.to_uppercase());
+        }
+        out
     }
 
     fn check_ident_name(
@@ -796,6 +965,18 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn base_contains_untrusted(&self, base: &BaseType) -> bool {
+        match base {
+            BaseType::Schema(name) => self
+                .schemas
+                .get(name)
+                .map(|info| info.contains_untrusted)
+                .unwrap_or(false),
+            BaseType::List(inner) => self.base_contains_untrusted(inner),
+            _ => false,
+        }
+    }
+
     fn check_program(&mut self, program: Program) -> Result<CheckedProgram, Vec<Diagnostic>> {
         // Pass 1: Register schemas first so tool signatures can reference them.
         for item in &program.items {
@@ -816,6 +997,7 @@ impl<'a> Checker<'a> {
                         decl: schema.clone(),
                         fields: HashMap::new(),
                         contains_secret: false,
+                        contains_untrusted: false,
                     },
                 );
             }
@@ -839,32 +1021,48 @@ impl<'a> Checker<'a> {
             }
         }
 
-        // Transitively compute SchemaInfo.contains_secret across nested schemas and lists.
+        // Transitively compute SchemaInfo.contains_secret and contains_untrusted across nested schemas and lists.
         let schema_names: Vec<String> = self.schemas.keys().cloned().collect();
         loop {
             let mut changed = false;
             for name in &schema_names {
-                let already_secret = self
+                let (already_secret, already_untrusted) = self
                     .schemas
                     .get(name)
-                    .map(|info| info.contains_secret)
-                    .unwrap_or(false);
-                if already_secret {
-                    continue;
+                    .map(|info| (info.contains_secret, info.contains_untrusted))
+                    .unwrap_or((false, false));
+                if !already_secret {
+                    let has_secret_field = self
+                        .schemas
+                        .get(name)
+                        .map(|info| {
+                            info.fields
+                                .values()
+                                .any(|fty| fty.is_secret || self.base_contains_secret(&fty.base))
+                        })
+                        .unwrap_or(false);
+                    if has_secret_field {
+                        if let Some(info) = self.schemas.get_mut(name) {
+                            info.contains_secret = true;
+                            changed = true;
+                        }
+                    }
                 }
-                let has_secret_field = self
-                    .schemas
-                    .get(name)
-                    .map(|info| {
-                        info.fields
-                            .values()
-                            .any(|fty| fty.is_secret || self.base_contains_secret(&fty.base))
-                    })
-                    .unwrap_or(false);
-                if has_secret_field {
-                    if let Some(info) = self.schemas.get_mut(name) {
-                        info.contains_secret = true;
-                        changed = true;
+                if !already_untrusted {
+                    let has_untrusted_field = self
+                        .schemas
+                        .get(name)
+                        .map(|info| {
+                            info.fields
+                                .values()
+                                .any(|fty| fty.is_untrusted || self.base_contains_untrusted(&fty.base))
+                        })
+                        .unwrap_or(false);
+                    if has_untrusted_field {
+                        if let Some(info) = self.schemas.get_mut(name) {
+                            info.contains_untrusted = true;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -877,22 +1075,31 @@ impl<'a> Checker<'a> {
             .iter()
             .filter_map(|(name, info)| if info.contains_secret { Some(name.clone()) } else { None })
             .collect();
+        let untrusted_schema_names: HashSet<String> = self
+            .schemas
+            .iter()
+            .filter_map(|(name, info)| if info.contains_untrusted { Some(name.clone()) } else { None })
+            .collect();
         for info in self.schemas.values_mut() {
             for fty in info.fields.values_mut() {
-                fn base_has_secret(base: &BaseType, secret_schemas: &HashSet<String>) -> bool {
+                fn base_has_flag(base: &BaseType, names: &HashSet<String>) -> bool {
                     match base {
-                        BaseType::Schema(s) => secret_schemas.contains(s),
-                        BaseType::List(inner) => base_has_secret(inner, secret_schemas),
+                        BaseType::Schema(s) => names.contains(s),
+                        BaseType::List(inner) => base_has_flag(inner, names),
                         _ => false,
                     }
                 }
-                if base_has_secret(&fty.base, &secret_schema_names) {
+                if base_has_flag(&fty.base, &secret_schema_names) {
                     fty.is_secret = true;
+                }
+                if base_has_flag(&fty.base, &untrusted_schema_names) {
+                    fty.is_untrusted = true;
                 }
             }
         }
 
-        // Register tools and their functions.
+        // Register tools and their functions (also rejecting *_MCP_URL constant collisions).
+        let mut tool_upper_names: HashMap<String, String> = HashMap::new();
         for item in &program.items {
             if let Item::Tool(tool) = item {
                 self.check_ident_name(&tool.name, "a tool name", tool.span, true);
@@ -904,6 +1111,20 @@ impl<'a> Checker<'a> {
                         tool.span,
                     ));
                     continue;
+                }
+                let upper_key = Self::to_upper_snake_key(&tool.name);
+                if let Some(prev_tool) = tool_upper_names.get(&upper_key) {
+                    self.diagnostics.push(Diagnostic::error(
+                        ERR_TYPE,
+                        format!(
+                            "tool name `{}` collides with `{}` in generated constant `{}_MCP_URL`",
+                            tool.name, prev_tool, upper_key
+                        ),
+                        self.file,
+                        tool.span,
+                    ));
+                } else {
+                    tool_upper_names.insert(upper_key, tool.name.clone());
                 }
                 let mut fn_map = HashMap::new();
                 for f in &tool.functions {
@@ -952,6 +1173,13 @@ impl<'a> Checker<'a> {
                 opaque_types: self.opaque_types.iter().cloned().collect(),
                 prompt_meta: std::mem::take(&mut self.prompt_meta),
                 sanitize_meta: std::mem::take(&mut self.sanitize_meta),
+                untrusted_field_accesses: std::mem::take(&mut self.untrusted_field_accesses),
+                untrusted_let_stmts: std::mem::take(&mut self.untrusted_let_stmts),
+                untrusted_return_methods: std::mem::take(&mut self.untrusted_return_methods),
+                untrusted_return_exprs: std::mem::take(&mut self.untrusted_return_exprs),
+                template_untrusted_parts: std::mem::take(&mut self.template_untrusted_parts),
+                untrusted_concats: std::mem::take(&mut self.untrusted_concats),
+                untrusted_audit_exprs: std::mem::take(&mut self.untrusted_audit_exprs),
                 proofs: std::mem::take(&mut self.proofs),
             })
         } else {
@@ -977,12 +1205,7 @@ impl<'a> Checker<'a> {
     }
 
     fn format_type_expr(ty: &TypeExpr) -> String {
-        match ty {
-            TypeExpr::Named(n, _) => n.clone(),
-            TypeExpr::Untrusted(inner, _) => format!("Untrusted<{}>", Self::format_type_expr(inner)),
-            TypeExpr::Secret(inner, _) => format!("Secret<{}>", Self::format_type_expr(inner)),
-            TypeExpr::List(inner, _) => format!("List<{}>", Self::format_type_expr(inner)),
-        }
+        format_canonical_type_expr(ty)
     }
 
     fn check_agent(&mut self, agent: &AgentDecl) {
@@ -1085,18 +1308,18 @@ impl<'a> Checker<'a> {
                     );
                 }
                 (Some(cost), Some(steps)) => {
-                    if !cost.is_finite() || cost <= 0.0 || steps == 0 {
+                    if !cost.is_finite() || cost <= 0.0 || steps == 0 || steps > Self::MAX_SAFE_JS_INT {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 ERR_LAW2_INVALID_BUDGET,
                                 format!(
-                                    "Law 2 (Budget Law): agent `{}` has invalid budget (max_cost={}, max_steps={}); both must be positive",
-                                    agent.name, cost, steps
+                                    "Law 2 (Budget Law): agent `{}` has invalid budget (max_cost={}, max_steps={}); max_cost must be positive finite and max_steps must be in 1..={}",
+                                    agent.name, cost, steps, Self::MAX_SAFE_JS_INT
                                 ),
                                 self.file,
                                 budget.span,
                             )
-                            .with_hint("set `max_cost > 0.0` and `max_steps >= 1`"),
+                            .with_hint("set `max_cost > 0.0` and `1 <= max_steps <= 9007199254740991`"),
                         );
                     } else {
                         budget_witness = BudgetWitness {
@@ -1165,9 +1388,24 @@ impl<'a> Checker<'a> {
             secret_params: Vec::new(),
         };
 
+        let used_tool_names: HashSet<String> = allowed_tools
+            .iter()
+            .map(|(tool_name, _)| tool_name.clone())
+            .collect();
         let mut agent_methods: HashMap<String, FnDecl> = HashMap::new();
         for m in &agent.methods {
             self.check_ident_name(&m.name, "an agent method name", m.span, true);
+            if used_tool_names.contains(&m.name) {
+                self.diagnostics.push(Diagnostic::error(
+                    ERR_TYPE,
+                    format!(
+                        "method `{}` in agent `{}` collides with tool field `this.{}`",
+                        m.name, agent.name, m.name
+                    ),
+                    self.file,
+                    m.span,
+                ));
+            }
             if agent_methods.contains_key(&m.name) {
                 self.diagnostics.push(Diagnostic::error(
                     ERR_TYPE,
@@ -1180,11 +1418,339 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // Compute monotonic interprocedural return taint summaries across sibling methods
+        // so `fn fetch(id) -> T { let x = mcp.get(id); return x }` cannot launder MCP/LLM taint.
+        self.current_agent_return_taint =
+            self.compute_method_return_taint(&agent.methods, &agent_methods);
+
         for method in &agent.methods {
+            let summary = self
+                .current_agent_return_taint
+                .get(&method.name)
+                .copied()
+                .unwrap_or_default();
+            if let Some(ret) = &method.return_type {
+                let resolved_ret = self.resolve_type_readonly(ret);
+                let is_void = matches!(resolved_ret.base, BaseType::Void);
+                let is_schema = matches!(resolved_ret.base, BaseType::Schema(_));
+                let returns_untrusted = summary.untrusted || (summary.llm_taint && !is_schema);
+                if returns_untrusted && !is_void && !resolved_ret.is_untrusted {
+                    self.untrusted_return_methods
+                        .insert((agent.name.clone(), method.name.clone()));
+                }
+            }
             self.check_method(method, &allowed_tools, &agent_methods, &mut proof_builder);
         }
 
+        self.current_agent_return_taint.clear();
         self.proofs.push(proof_builder.build());
+    }
+
+    fn compute_method_return_taint(
+        &self,
+        methods: &[FnDecl],
+        agent_methods: &HashMap<String, FnDecl>,
+    ) -> HashMap<String, MethodReturnTaint> {
+        let mut summaries: HashMap<String, MethodReturnTaint> = HashMap::new();
+        for m in methods {
+            summaries.insert(m.name.clone(), MethodReturnTaint::clean());
+        }
+
+        let max_iters = methods.len().saturating_add(1);
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for method in methods {
+                let mut scopes: Vec<HashMap<String, (BaseType, MethodReturnTaint)>> =
+                    vec![HashMap::new()];
+                if let Some(root) = scopes.first_mut() {
+                    for p in &method.params {
+                        let resolved = self.resolve_type_readonly(&p.ty);
+                        root.insert(
+                            p.name.clone(),
+                            (
+                                resolved.base,
+                                MethodReturnTaint {
+                                    untrusted: resolved.is_untrusted,
+                                    llm_taint: false,
+                                },
+                            ),
+                        );
+                    }
+                }
+                let ret_acc = self.eval_return_taint_block(
+                    &method.body,
+                    &mut scopes,
+                    agent_methods,
+                    &summaries,
+                );
+                let prev = summaries.get(&method.name).copied().unwrap_or_default();
+                let next = prev.union(ret_acc);
+                if next != prev {
+                    summaries.insert(method.name.clone(), next);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        summaries
+    }
+
+    fn eval_return_taint_block(
+        &self,
+        block: &Block,
+        scopes: &mut Vec<HashMap<String, (BaseType, MethodReturnTaint)>>,
+        agent_methods: &HashMap<String, FnDecl>,
+        summaries: &HashMap<String, MethodReturnTaint>,
+    ) -> MethodReturnTaint {
+        scopes.push(HashMap::new());
+        let mut acc = MethodReturnTaint::clean();
+        for stmt in &block.stmts {
+            match stmt {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    let (mut v_base, mut v_taint) =
+                        self.eval_return_taint_expr(value, scopes, agent_methods, summaries);
+                    if let Some(ann_ty) = ty {
+                        let ann = self.resolve_type_readonly(ann_ty);
+                        v_base = ann.base;
+                        v_taint.untrusted |= ann.is_untrusted;
+                    }
+                    if let Some(top) = scopes.last_mut() {
+                        top.insert(name.clone(), (v_base, v_taint));
+                    }
+                }
+                Stmt::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    let _ = self.eval_return_taint_expr(condition, scopes, agent_methods, summaries);
+                    let mut then_scopes = scopes.clone();
+                    let then_taint = self.eval_return_taint_block(
+                        then_branch,
+                        &mut then_scopes,
+                        agent_methods,
+                        summaries,
+                    );
+                    acc = acc.union(then_taint);
+                    if let Some(eb) = else_branch {
+                        let mut else_scopes = scopes.clone();
+                        let else_taint = self.eval_return_taint_block(
+                            eb,
+                            &mut else_scopes,
+                            agent_methods,
+                            summaries,
+                        );
+                        acc = acc.union(else_taint);
+                    }
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(expr) = value {
+                        let (_, r_taint) =
+                            self.eval_return_taint_expr(expr, scopes, agent_methods, summaries);
+                        acc = acc.union(r_taint);
+                    }
+                }
+                Stmt::RequireHuman { message, .. } => {
+                    let _ = self.eval_return_taint_expr(message, scopes, agent_methods, summaries);
+                }
+                Stmt::ExprStmt { expr, .. } => {
+                    let _ = self.eval_return_taint_expr(expr, scopes, agent_methods, summaries);
+                }
+            }
+        }
+        scopes.pop();
+        acc
+    }
+
+    fn eval_return_taint_expr(
+        &self,
+        expr: &Expr,
+        scopes: &[HashMap<String, (BaseType, MethodReturnTaint)>],
+        agent_methods: &HashMap<String, FnDecl>,
+        summaries: &HashMap<String, MethodReturnTaint>,
+    ) -> (BaseType, MethodReturnTaint) {
+        match expr {
+            Expr::Int(_, _) => (BaseType::Int, MethodReturnTaint::clean()),
+            Expr::Float(_, _) => (BaseType::Float, MethodReturnTaint::clean()),
+            Expr::Bool(_, _) => (BaseType::Bool, MethodReturnTaint::clean()),
+            Expr::Ident(name, _) => {
+                for scope in scopes.iter().rev() {
+                    if let Some(entry) = scope.get(name) {
+                        return entry.clone();
+                    }
+                }
+                (BaseType::Any, MethodReturnTaint::clean())
+            }
+            Expr::StringTemplate { parts, .. } => {
+                let mut acc = MethodReturnTaint::clean();
+                for part in parts {
+                    if let TemplatePart::Expr(inner) = part {
+                        let (_, t) =
+                            self.eval_return_taint_expr(inner, scopes, agent_methods, summaries);
+                        acc = acc.union(t);
+                    }
+                }
+                (BaseType::String, acc)
+            }
+            Expr::Prompt { parts, .. } => {
+                let mut any_tainted = false;
+                for part in parts {
+                    if let TemplatePart::Expr(inner) = part {
+                        let (_, t) =
+                            self.eval_return_taint_expr(inner, scopes, agent_methods, summaries);
+                        if t.untrusted || t.llm_taint {
+                            any_tainted = true;
+                        }
+                    }
+                }
+                let taint = if any_tainted {
+                    MethodReturnTaint {
+                        untrusted: false,
+                        llm_taint: true,
+                    }
+                } else {
+                    MethodReturnTaint::clean()
+                };
+                (BaseType::Any, taint)
+            }
+            Expr::FieldAccess { object, field, .. } => {
+                let (obj_base, obj_taint) =
+                    self.eval_return_taint_expr(object, scopes, agent_methods, summaries);
+                match &obj_base {
+                    BaseType::Schema(schema_name) => {
+                        if let Some(info) = self.schemas.get(schema_name) {
+                            if let Some(ft) = info.fields.get(field) {
+                                let mut out_taint = obj_taint;
+                                if ft.is_untrusted {
+                                    out_taint.untrusted = true;
+                                }
+                                if ft.from_llm_prompt || ft.has_tainted_prompt_fields {
+                                    out_taint.llm_taint = true;
+                                }
+                                if out_taint.llm_taint
+                                    && matches!(ft.base, BaseType::Bool)
+                                    && !obj_taint.untrusted
+                                    && !ft.is_untrusted
+                                {
+                                    return (BaseType::Bool, MethodReturnTaint::clean());
+                                }
+                                return (ft.base.clone(), out_taint);
+                            }
+                        }
+                        (BaseType::Any, obj_taint)
+                    }
+                    _ => (BaseType::Any, obj_taint),
+                }
+            }
+            Expr::Unary { expr: inner, .. } => {
+                self.eval_return_taint_expr(inner, scopes, agent_methods, summaries)
+            }
+            Expr::Binary {
+                left, op, right, ..
+            } => {
+                let (lb, lt) = self.eval_return_taint_expr(left, scopes, agent_methods, summaries);
+                let (rb, rt) = self.eval_return_taint_expr(right, scopes, agent_methods, summaries);
+                let base = match op {
+                    BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lte
+                    | BinaryOp::Gt
+                    | BinaryOp::Gte
+                    | BinaryOp::And
+                    | BinaryOp::Or => BaseType::Bool,
+                    BinaryOp::Add => {
+                        if matches!(lb, BaseType::String) || matches!(rb, BaseType::String) {
+                            BaseType::String
+                        } else if matches!(lb, BaseType::Float) || matches!(rb, BaseType::Float) {
+                            BaseType::Float
+                        } else {
+                            lb
+                        }
+                    }
+                    BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+                        if matches!(lb, BaseType::Float) || matches!(rb, BaseType::Float) {
+                            BaseType::Float
+                        } else {
+                            lb
+                        }
+                    }
+                };
+                (base, lt.union(rt))
+            }
+            Expr::Call { callee, args, .. } => {
+                if let Expr::Ident(fn_name, _) = callee.as_ref() {
+                    if fn_name == "sanitize" {
+                        let out_base = args
+                            .first()
+                            .map(|a| {
+                                self.eval_return_taint_expr(a, scopes, agent_methods, summaries).0
+                            })
+                            .unwrap_or(BaseType::Any);
+                        return (out_base, MethodReturnTaint::clean());
+                    }
+                    if fn_name == "log" {
+                        return (BaseType::Void, MethodReturnTaint::clean());
+                    }
+                    if let Some(sibling) = agent_methods.get(fn_name) {
+                        let mut acc = summaries.get(fn_name).copied().unwrap_or_default();
+                        for a in args {
+                            let (_, t) =
+                                self.eval_return_taint_expr(a, scopes, agent_methods, summaries);
+                            acc = acc.union(t);
+                        }
+                        let ret_base = sibling
+                            .return_type
+                            .as_ref()
+                            .map(|t| self.resolve_type_readonly(t).base)
+                            .unwrap_or(BaseType::Void);
+                        return (ret_base, acc);
+                    }
+                }
+                if let Expr::FieldAccess {
+                    object,
+                    field: fn_name,
+                    ..
+                } = callee.as_ref()
+                {
+                    if let Expr::Ident(tool_name, _) = object.as_ref() {
+                        if let Some(tool_fn) = self
+                            .tools
+                            .get(tool_name)
+                            .and_then(|info| info.functions.get(fn_name))
+                        {
+                            let ret_base = tool_fn
+                                .return_type
+                                .as_ref()
+                                .map(|t| self.resolve_type_readonly(t).base)
+                                .unwrap_or(BaseType::Void);
+                            let taint = if !matches!(ret_base, BaseType::Void) {
+                                MethodReturnTaint {
+                                    untrusted: true,
+                                    llm_taint: false,
+                                }
+                            } else {
+                                MethodReturnTaint::clean()
+                            };
+                            return (ret_base, taint);
+                        }
+                    }
+                }
+                let (_, mut acc) =
+                    self.eval_return_taint_expr(callee, scopes, agent_methods, summaries);
+                for a in args {
+                    let (_, t) =
+                        self.eval_return_taint_expr(a, scopes, agent_methods, summaries);
+                    acc = acc.union(t);
+                }
+                (BaseType::Any, acc)
+            }
+        }
     }
 
     fn check_method(
@@ -1348,18 +1914,26 @@ impl<'a> Checker<'a> {
                     proof_builder,
                 );
                 let final_ty = match annotated {
-                    Some(ann) => SecurityType {
-                        base: if matches!(val_ty.base, BaseType::Any) {
-                            ann.base
-                        } else {
-                            ann.base
-                        },
-                        is_untrusted: ann.is_untrusted || val_ty.is_untrusted,
-                        is_secret: ann.is_secret || val_ty.is_secret,
-                        has_tainted_prompt_fields: ann.has_tainted_prompt_fields
-                            || val_ty.has_tainted_prompt_fields,
-                        from_llm_prompt: ann.from_llm_prompt || val_ty.from_llm_prompt,
-                    },
+                    Some(ann) => {
+                        if !matches!(ty.as_ref(), Some(TypeExpr::Untrusted(_, _)))
+                            && val_ty.is_untrusted
+                        {
+                            self.untrusted_let_stmts
+                                .insert((span.start_line, span.start_col));
+                        }
+                        SecurityType {
+                            base: if matches!(val_ty.base, BaseType::Any) {
+                                ann.base
+                            } else {
+                                ann.base
+                            },
+                            is_untrusted: ann.is_untrusted || val_ty.is_untrusted,
+                            is_secret: ann.is_secret || val_ty.is_secret,
+                            has_tainted_prompt_fields: ann.has_tainted_prompt_fields
+                                || val_ty.has_tainted_prompt_fields,
+                            from_llm_prompt: ann.from_llm_prompt || val_ty.from_llm_prompt,
+                        }
+                    }
                     None => val_ty,
                 };
 
@@ -1384,6 +1958,11 @@ impl<'a> Checker<'a> {
                     None,
                     proof_builder,
                 );
+                if msg_ty.is_untrusted || msg_ty.has_tainted_prompt_fields || msg_ty.from_llm_prompt {
+                    let mspan = message.span();
+                    self.untrusted_audit_exprs
+                        .insert((mspan.start_line, mspan.start_col));
+                }
                 if msg_ty.is_secret {
                     if let Some(t) = self.trace.as_mut() {
                         let origins = t.get_expr_origins(message.span());
@@ -1501,6 +2080,11 @@ impl<'a> Checker<'a> {
                         expected_return_schema,
                         proof_builder,
                     );
+                    if ret_ty.is_untrusted {
+                        let expr_span = expr.span();
+                        self.untrusted_return_exprs
+                            .insert((expr_span.start_line, expr_span.start_col));
+                    }
                     // Law 5: Secret<T> cannot be returned from an agent function.
                     if ret_ty.is_secret {
                         if let Some(t) = self.trace.as_mut() {
@@ -1603,26 +2187,38 @@ impl<'a> Checker<'a> {
                 let mut is_secret = false;
                 let mut from_llm_prompt = false;
                 let mut origin_groups = Vec::new();
+                let mut part_untrusted = Vec::with_capacity(parts.len());
                 for part in parts {
-                    if let TemplatePart::Expr(inner) = part {
-                        let inner_ty = self.check_expr(
-                            method_name,
-                            inner,
-                            scopes,
-                            flow,
-                            allowed_tools,
-                            agent_methods,
-                            None,
-                            proof_builder,
-                        );
-                        if let Some(t) = self.trace.as_ref() {
-                            origin_groups.push(t.get_expr_origins(inner.span()));
+                    match part {
+                        TemplatePart::Literal(_, _) => part_untrusted.push(false),
+                        TemplatePart::Expr(inner) => {
+                            let inner_ty = self.check_expr(
+                                method_name,
+                                inner,
+                                scopes,
+                                flow,
+                                allowed_tools,
+                                agent_methods,
+                                None,
+                                proof_builder,
+                            );
+                            if let Some(t) = self.trace.as_ref() {
+                                origin_groups.push(t.get_expr_origins(inner.span()));
+                            }
+                            let p_u = inner_ty.is_untrusted
+                                || inner_ty.has_tainted_prompt_fields
+                                || inner_ty.from_llm_prompt;
+                            part_untrusted.push(p_u);
+                            is_untrusted |= p_u;
+                            is_secret |= inner_ty.is_secret;
+                            from_llm_prompt |=
+                                inner_ty.from_llm_prompt || inner_ty.has_tainted_prompt_fields;
                         }
-                        is_untrusted |= inner_ty.is_untrusted || inner_ty.has_tainted_prompt_fields;
-                        is_secret |= inner_ty.is_secret;
-                        from_llm_prompt |=
-                            inner_ty.from_llm_prompt || inner_ty.has_tainted_prompt_fields;
                     }
+                }
+                if is_untrusted {
+                    self.template_untrusted_parts
+                        .insert((span.start_line, span.start_col), part_untrusted);
                 }
                 if let Some(t) = self.trace.as_mut() {
                     let merged = TaintTraceCollector::merge_origins(origin_groups);
@@ -1665,8 +2261,9 @@ impl<'a> Checker<'a> {
                                     .with_hint("remove the secret expression from the prompt template"),
                                 );
                             }
-                            let inner_untrusted =
-                                inner_ty.is_untrusted || inner_ty.has_tainted_prompt_fields;
+                            let inner_untrusted = inner_ty.is_untrusted
+                                || inner_ty.has_tainted_prompt_fields
+                                || inner_ty.from_llm_prompt;
                             if inner_untrusted {
                                 proof_builder.wrapped_prompt_interpolations += 1;
                             }
@@ -1693,6 +2290,7 @@ impl<'a> Checker<'a> {
                     PromptMeta {
                         target_schema: target_schema.clone(),
                         untrusted_parts,
+                        any_untrusted,
                     },
                 );
 
@@ -1789,6 +2387,10 @@ impl<'a> Checker<'a> {
                     None,
                     proof_builder,
                 );
+                if obj_ty.is_untrusted {
+                    self.untrusted_field_accesses
+                        .insert((span.start_line, span.start_col));
+                }
                 match &obj_ty.base {
                     BaseType::Schema(schema_name) => {
                         if let Some(info) = self.schemas.get(schema_name) {
@@ -1861,13 +2463,20 @@ impl<'a> Checker<'a> {
                             }
                         }
                     }
-                    BaseType::Opaque(_) | BaseType::Any => SecurityType {
-                        base: BaseType::Any,
-                        is_untrusted: obj_ty.is_untrusted || obj_ty.has_tainted_prompt_fields,
-                        is_secret: obj_ty.is_secret,
-                        has_tainted_prompt_fields: false,
-                        from_llm_prompt: obj_ty.from_llm_prompt || obj_ty.has_tainted_prompt_fields,
-                    },
+                    BaseType::Opaque(_) | BaseType::Any => {
+                        if let Some(t) = self.trace.as_mut() {
+                            let obj_origins = t.get_expr_origins(object.span());
+                            t.set_expr_origins(*span, obj_origins);
+                        }
+                        SecurityType {
+                            base: BaseType::Any,
+                            is_untrusted: obj_ty.is_untrusted || obj_ty.has_tainted_prompt_fields,
+                            is_secret: obj_ty.is_secret,
+                            has_tainted_prompt_fields: false,
+                            from_llm_prompt: obj_ty.from_llm_prompt
+                                || obj_ty.has_tainted_prompt_fields,
+                        }
+                    }
                     other => {
                         self.diagnostics.push(Diagnostic::error(
                             ERR_TYPE,
@@ -1978,18 +2587,27 @@ impl<'a> Checker<'a> {
                         }
                     }
                 };
+                let out_untrusted = l_ty.is_untrusted
+                    || r_ty.is_untrusted
+                    || l_ty.has_tainted_prompt_fields
+                    || r_ty.has_tainted_prompt_fields;
+                let out_from_llm = l_ty.from_llm_prompt
+                    || r_ty.from_llm_prompt
+                    || l_ty.has_tainted_prompt_fields
+                    || r_ty.has_tainted_prompt_fields;
+                if matches!(op, BinaryOp::Add)
+                    && matches!(base, BaseType::String)
+                    && (out_untrusted || out_from_llm)
+                {
+                    self.untrusted_concats
+                        .insert((span.start_line, span.start_col));
+                }
                 SecurityType {
                     base,
-                    is_untrusted: l_ty.is_untrusted
-                        || r_ty.is_untrusted
-                        || l_ty.has_tainted_prompt_fields
-                        || r_ty.has_tainted_prompt_fields,
+                    is_untrusted: out_untrusted,
                     is_secret: l_ty.is_secret || r_ty.is_secret,
                     has_tainted_prompt_fields: false,
-                    from_llm_prompt: l_ty.from_llm_prompt
-                        || r_ty.from_llm_prompt
-                        || l_ty.has_tainted_prompt_fields
-                        || r_ty.has_tainted_prompt_fields,
+                    from_llm_prompt: out_from_llm,
                 }
             }
         }
@@ -2011,7 +2629,7 @@ impl<'a> Checker<'a> {
         // Case A & B: Built-ins `sanitize(...)` and `log(...)`
         if let Expr::Ident(fn_name, _) = callee {
             if fn_name == "sanitize" {
-                const SANITIZE_HINT: &str = "pass a built-in validator (strip_tags, non_empty_text, alphanumeric_id, positive_int, non_negative_int, finite_float) or a pure 1-argument agent helper method";
+                const SANITIZE_HINT: &str = "pass a built-in validator (strip_tags, non_empty_text, alphanumeric_id, reject_homoglyphs, positive_int, non_negative_int, finite_float) or a pure 1-argument agent helper method";
 
                 let Some(first_arg) = args.first() else {
                     self.diagnostics.push(
@@ -2465,6 +3083,14 @@ impl<'a> Checker<'a> {
                         None,
                         proof_builder,
                     );
+                    if arg_ty.is_untrusted
+                        || arg_ty.has_tainted_prompt_fields
+                        || arg_ty.from_llm_prompt
+                    {
+                        let aspan = a.span();
+                        self.untrusted_audit_exprs
+                            .insert((aspan.start_line, aspan.start_col));
+                    }
                     // Law 5: Secret<T> can never be passed to `log(...)`.
                     if arg_ty.is_secret {
                         if let Some(t) = self.trace.as_mut() {
@@ -2609,8 +3235,21 @@ impl<'a> Checker<'a> {
                 let mut ret = sibling
                     .return_type
                     .as_ref()
-                    .map(|t| self.resolve_type(t, true))
+                    .map(|t| self.resolve_type_readonly(t))
                     .unwrap_or_else(|| SecurityType::trusted(BaseType::Void));
+                if let Some(summary) = self.current_agent_return_taint.get(fn_name).copied() {
+                    if summary.untrusted {
+                        ret.is_untrusted = true;
+                    }
+                    if summary.llm_taint {
+                        ret.from_llm_prompt = true;
+                        if matches!(ret.base, BaseType::Schema(_)) {
+                            ret.has_tainted_prompt_fields = true;
+                        } else {
+                            ret.is_untrusted = true;
+                        }
+                    }
+                }
                 if arg_types.iter().any(|t| t.is_untrusted) {
                     ret.is_untrusted = true;
                 }
@@ -2888,11 +3527,44 @@ impl<'a> Checker<'a> {
                                 }
                             }
 
-                            return tool_fn
+                            // Law 4 (v0.2.0): All non-void external MCP tool returns default to Untrusted<T>
+                            // without double-wrapping if already declared as Untrusted<T>.
+                            let mut ret = tool_fn
                                 .return_type
                                 .as_ref()
-                                .map(|t| self.resolve_type(t, true))
+                                .map(|t| self.resolve_type_readonly(t))
                                 .unwrap_or_else(|| SecurityType::trusted(BaseType::Void));
+                            if !matches!(ret.base, BaseType::Void) {
+                                ret.is_untrusted = true;
+                                if let Some(t) = self.trace.as_mut() {
+                                    let detail = match &tool_fn.return_type {
+                                        Some(TypeExpr::Untrusted(_, _)) => {
+                                            tool_fn
+                                                .return_type
+                                                .as_ref()
+                                                .map(Self::format_type_expr)
+                                                .unwrap_or_else(|| "Untrusted<any>".to_string())
+                                        }
+                                        Some(other) => {
+                                            format!(
+                                                "Untrusted<{}> (MCP default)",
+                                                Self::format_type_expr(other)
+                                            )
+                                        }
+                                        None => "Untrusted<any> (MCP default)".to_string(),
+                                    };
+                                    let nid = t.add_node(
+                                        "untrusted",
+                                        format!("{}.{}()", tool_name, fn_name),
+                                        detail,
+                                        method_name,
+                                        call_span,
+                                    );
+                                    t.mcp_return_nodes.insert(nid.clone());
+                                    t.set_expr_origins(call_span, vec![nid]);
+                                }
+                            }
+                            return ret;
                         }
                     }
                 }
@@ -2978,6 +3650,7 @@ impl<'a> Checker<'a> {
             "strip_tags"
                 | "non_empty_text"
                 | "alphanumeric_id"
+                | "reject_homoglyphs"
                 | "positive_int"
                 | "non_negative_int"
                 | "finite_float"
@@ -2986,7 +3659,7 @@ impl<'a> Checker<'a> {
 
     fn resolve_builtin_validator(name: &str, input_base: &BaseType) -> Result<BaseType, &'static str> {
         match name {
-            "strip_tags" | "non_empty_text" | "alphanumeric_id" => {
+            "strip_tags" | "non_empty_text" | "alphanumeric_id" | "reject_homoglyphs" => {
                 if matches!(input_base, BaseType::String) {
                     Ok(BaseType::String)
                 } else {

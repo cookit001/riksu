@@ -32,7 +32,7 @@ try {
   const lockPath = path.join(tmpDir, "riksu.lock");
   const supportRk = path.join(repoRoot, "tests", "valid", "support_agent.rk");
 
-  execFileSync(riksuBin, ["lock", supportRk, "--out", lockPath], {
+  execFileSync(riksuBin, ["lock", supportRk, "--out", lockPath, "--allow-outside-workspace"], {
     cwd: repoRoot,
     encoding: "utf8",
   });

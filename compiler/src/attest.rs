@@ -1,12 +1,24 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use crate::checker::{AgentProof, CheckedProgram};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::diagnostics::{Diagnostic, Span, ERR_ATTEST};
-use crate::json::{canonical_json, parse_json, pretty_json, JsonVal};
-use crate::sha256::{constant_time_eq_bytes, hmac_sha256_hex, sha256_hex};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::io_safety::{
+    read_file_bounded_bytes, read_file_bounded_utf8, MAX_ATTESTED_ARTIFACT_BYTES,
+    MAX_JSON_FILE_BYTES,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::json::parse_json;
+use crate::json::{canonical_json, pretty_json, JsonVal};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::sha256::constant_time_eq_bytes;
+use crate::sha256::{hmac_sha256_hex, sha256_hex};
 
 pub const ATTESTATION_VERSION: u64 = 1;
 pub const COMPILER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -78,14 +90,14 @@ fn to_lexical_parts(path: &Path, cwd: Option<&Path>) -> LexicalParts {
 
     for comp in joined.components() {
         match comp {
-            Component::Prefix(p) => {
+            std::path::Component::Prefix(p) => {
                 prefix = Some(p.as_os_str().to_string_lossy().to_ascii_uppercase());
             }
-            Component::RootDir => {
+            std::path::Component::RootDir => {
                 has_root = true;
             }
-            Component::CurDir => {}
-            Component::ParentDir => {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
                 if let Some(last) = segments.last() {
                     if last != ".." {
                         segments.pop();
@@ -96,7 +108,7 @@ fn to_lexical_parts(path: &Path, cwd: Option<&Path>) -> LexicalParts {
                     segments.push("..".to_string());
                 }
             }
-            Component::Normal(seg) => {
+            std::path::Component::Normal(seg) => {
                 segments.push(seg.to_string_lossy().to_string());
             }
         }
@@ -401,6 +413,7 @@ pub fn generate_attestation(inputs: &AttestInputs<'_>) -> AttestResult {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn get_obj_field<'a>(
     obj: &'a BTreeMap<String, (JsonVal, Span)>,
     key: &str,
@@ -417,6 +430,7 @@ fn get_obj_field<'a>(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn expect_str<'a>(
     val: &'a JsonVal,
     span: Span,
@@ -434,6 +448,7 @@ fn expect_str<'a>(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_artifact_path(
     base_dir: &Path,
     raw_posix: &str,
@@ -528,6 +543,7 @@ fn resolve_artifact_path(
     Ok(resolved)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 fn verify_artifact_hash(
     base_dir: &Path,
@@ -547,20 +563,13 @@ fn verify_artifact_hash(
         file,
         span,
     )?;
-    let bytes = fs::read(&target).map_err(|err| {
-        Diagnostic::error(
-            ERR_ATTEST,
-            format!(
-                "failed to read attested {} `{}` ({}): {}",
-                label,
-                raw_path,
-                target.display(),
-                err
-            ),
-            file,
-            span,
-        )
-    })?;
+    let bytes = read_file_bounded_bytes(
+        &target,
+        MAX_ATTESTED_ARTIFACT_BYTES,
+        &format!("attested {}", label),
+        ERR_ATTEST,
+    )
+    .map_err(|d| Diagnostic::error(ERR_ATTEST, d.message, file, span))?;
     let actual_hash = sha256_hex(&bytes);
     if !constant_time_eq_bytes(actual_hash.as_bytes(), expected_hash.as_bytes()) {
         return Err(Diagnostic::error(
@@ -576,20 +585,20 @@ fn verify_artifact_hash(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_attestation(
     attest_path: &Path,
     signing_key: Option<(&str, &[u8])>,
     allow_absolute_paths: bool,
 ) -> Result<VerifyReport, Vec<Diagnostic>> {
     let file_label = attest_path.to_string_lossy().to_string();
-    let raw = fs::read_to_string(attest_path).map_err(|err| {
-        vec![Diagnostic::error(
-            ERR_ATTEST,
-            format!("failed to read attestation `{}`: {}", attest_path.display(), err),
-            &file_label,
-            Span::point(1, 1),
-        )]
-    })?;
+    let raw = read_file_bounded_utf8(
+        attest_path,
+        MAX_JSON_FILE_BYTES,
+        "attestation",
+        ERR_ATTEST,
+    )
+    .map_err(|d| vec![d])?;
 
     let (root_val, root_span) =
         parse_json(&file_label, &raw, ERR_ATTEST).map_err(|d| vec![d])?;

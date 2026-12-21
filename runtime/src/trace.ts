@@ -1,3 +1,4 @@
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
@@ -12,11 +13,20 @@ import {
   type LlmRequest,
   type LlmResponse,
 } from "./llm.js";
-import type { McpBeforeCallHook, McpToolHandler, RiskTier } from "./mcp.js";
-import { scrubSecretStrings, scrubSecretsDeep } from "./mcp.js";
+import { canonicalJson, type McpBeforeCallHook, type McpToolHandler, type RiskTier } from "./mcp.js";
 import { promptWithSchema, validateJsonAgainstSchema } from "./prompt.js";
 import { RiksuRuntime, type RiksuRuntimeOptions } from "./runtime.js";
-import { isSecret } from "./security.js";
+import {
+  formatUntrustedForAudit,
+  isSecret,
+  isUntrustedBox,
+  safeJsonParseStrict,
+  scrubSecretStrings,
+  scrubSecretsDeep,
+} from "./security.js";
+
+export const TRACE_GENESIS_HASH = "0".repeat(64);
+const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 
 export interface LlmTraceEvent {
   step: number;
@@ -30,6 +40,8 @@ export interface LlmTraceEvent {
   response: string;
   costUsd: number;
   budgetAfter?: BudgetSnapshot;
+  prevHash?: string;
+  eventSha256?: string;
 }
 
 export interface McpTraceEvent {
@@ -43,6 +55,8 @@ export interface McpTraceEvent {
   result: unknown;
   costUsd: number;
   budgetAfter?: BudgetSnapshot;
+  prevHash?: string;
+  eventSha256?: string;
 }
 
 export type TraceEvent = LlmTraceEvent | McpTraceEvent;
@@ -53,6 +67,9 @@ export interface RiksuTrace {
   model: string;
   recordedAt: string;
   events: TraceEvent[];
+  integrityKeyId?: string;
+  integritySha256?: string;
+  integrityHmacSha256?: string;
 }
 
 export interface DryRunMockedCall {
@@ -67,6 +84,7 @@ export interface ReplayRunnerOptions {
   fromStep?: number;
   dryRun?: boolean;
   liveLlm?: LlmProvider;
+  signingKey?: string | Uint8Array;
   dryRunMockResult?: (event: {
     step: number;
     serverUrl: string;
@@ -88,16 +106,23 @@ export interface ReplayCassetteResult {
   durationMs: number;
 }
 
-function redactTraceValue(value: unknown, seen = new WeakSet<object>()): unknown {
+function redactTraceValue(
+  value: unknown,
+  secrets: readonly string[] = [],
+  seen = new WeakSet<object>(),
+): unknown {
   if (isSecret(value)) {
     return "[REDACTED]";
+  }
+  if (isUntrustedBox(value)) {
+    return formatUntrustedForAudit(value, secrets);
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) {
       return "[Circular]";
     }
     seen.add(value);
-    const out = value.map((item) => redactTraceValue(item, seen));
+    const out = value.map((item) => redactTraceValue(item, secrets, seen));
     seen.delete(value);
     return out;
   }
@@ -108,7 +133,15 @@ function redactTraceValue(value: unknown, seen = new WeakSet<object>()): unknown
     seen.add(value);
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = redactTraceValue(v, seen);
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        continue;
+      }
+      Object.defineProperty(out, k, {
+        value: redactTraceValue(v, secrets, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     seen.delete(value);
     return out;
@@ -116,14 +149,223 @@ function redactTraceValue(value: unknown, seen = new WeakSet<object>()): unknown
   return value;
 }
 
+function finalizeChainedEvents(rawEvents: readonly TraceEvent[]): TraceEvent[] {
+  let prevHash = TRACE_GENESIS_HASH;
+  return rawEvents.map((ev) => {
+    const withoutHashes: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ev as unknown as Record<string, unknown>)) {
+      if (k === "prevHash" || k === "eventSha256" || v === undefined) {
+        continue;
+      }
+      withoutHashes[k] = v;
+    }
+    withoutHashes.prevHash = prevHash;
+    const eventSha256 = createHash("sha256")
+      .update(canonicalJson(withoutHashes), "utf8")
+      .digest("hex");
+    prevHash = eventSha256;
+    return {
+      ...withoutHashes,
+      eventSha256,
+    } as unknown as TraceEvent;
+  });
+}
+
+function buildRootForIntegrityHash(trace: RiksuTrace): Record<string, unknown> {
+  // Exclude ONLY `integritySha256` and `integrityHmacSha256` so `integrityKeyId`
+  // (when present) is cryptographically bound into both digests.
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(trace as unknown as Record<string, unknown>)) {
+    if (k === "integritySha256" || k === "integrityHmacSha256" || v === undefined) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function normalizeSigningKey(key: string | Uint8Array): Buffer {
+  return typeof key === "string" ? Buffer.from(key, "utf8") : Buffer.from(key);
+}
+
+/**
+ * Verifies the per-event SHA-256 hash chain, top-level `integritySha256` (including
+ * `integrityKeyId` when present), and optional HMAC-SHA256 signature on a `.rktrace` object.
+ * Fails closed (`TRACE_INTEGRITY_ERROR`) if integrity fields are missing, tampered, truncated,
+ * or if `signingKey` is supplied against an unsigned trace.
+ */
+export function verifyTraceIntegrity(
+  trace: RiksuTrace,
+  options: { signingKey?: string | Uint8Array } = {},
+): void {
+  if (!Array.isArray(trace.events)) {
+    throw new RiksuError("TRACE_INTEGRITY_ERROR", "Trace is missing events array");
+  }
+
+  let expectedPrev = TRACE_GENESIS_HASH;
+  let prevStep = 0;
+  for (let i = 0; i < trace.events.length; i += 1) {
+    const ev = trace.events[i] as unknown as Record<string, unknown> | null;
+    if (ev === null || typeof ev !== "object" || Array.isArray(ev)) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} must be a JSON object`,
+      );
+    }
+    // Structural parity with Rust compiler/src/replay.rs
+    if (
+      typeof ev.step !== "number" ||
+      !Number.isSafeInteger(ev.step) ||
+      ev.step < 1 ||
+      ev.step <= prevStep
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} step must be a strictly ascending positive safe integer`,
+      );
+    }
+    prevStep = ev.step;
+    if (ev.kind === "mcp") {
+      if (typeof ev.toolName !== "string" || ev.toolName.length === 0) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace mcp event at index ${i} must include non-empty toolName`,
+        );
+      }
+      if (ev.riskTier !== "read" && ev.riskTier !== "write" && ev.riskTier !== "destructive") {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace mcp event at index ${i} riskTier must be "read", "write", or "destructive"`,
+        );
+      }
+    } else if (ev.kind !== "llm") {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} has unknown kind "${String(ev.kind)}" (expected "llm" or "mcp")`,
+      );
+    }
+    if (typeof ev.prevHash !== "string" || !HEX_64_RE.test(ev.prevHash)) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} is missing valid prevHash`,
+      );
+    }
+    const providedPrevBuf = Buffer.from(ev.prevHash.toLowerCase(), "hex");
+    const expectedPrevBuf = Buffer.from(expectedPrev.toLowerCase(), "hex");
+    if (
+      providedPrevBuf.length !== expectedPrevBuf.length ||
+      !timingSafeEqual(providedPrevBuf, expectedPrevBuf)
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event hash chain broken at index ${i} (prevHash mismatch)`,
+      );
+    }
+
+    if (typeof ev.eventSha256 !== "string" || !HEX_64_RE.test(ev.eventSha256)) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} is missing valid eventSha256`,
+      );
+    }
+    const evWithoutHash: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(ev)) {
+      if (k === "eventSha256" || v === undefined) {
+        continue;
+      }
+      evWithoutHash[k] = v;
+    }
+    const expectedEventDigest = createHash("sha256")
+      .update(canonicalJson(evWithoutHash), "utf8")
+      .digest();
+    const providedEventDigest = Buffer.from(ev.eventSha256.toLowerCase(), "hex");
+    if (
+      providedEventDigest.length !== expectedEventDigest.length ||
+      !timingSafeEqual(providedEventDigest, expectedEventDigest)
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} failed eventSha256 integrity verification`,
+      );
+    }
+    expectedPrev = expectedEventDigest.toString("hex");
+  }
+
+  if (typeof trace.integritySha256 !== "string" || !HEX_64_RE.test(trace.integritySha256)) {
+    throw new RiksuError(
+      "TRACE_INTEGRITY_ERROR",
+      "Trace is missing required integritySha256 field",
+    );
+  }
+
+  const canonicalRoot = canonicalJson(buildRootForIntegrityHash(trace));
+  const expectedRootDigest = createHash("sha256").update(canonicalRoot, "utf8").digest();
+  const providedRootDigest = Buffer.from(trace.integritySha256.toLowerCase(), "hex");
+  if (
+    providedRootDigest.length !== expectedRootDigest.length ||
+    !timingSafeEqual(providedRootDigest, expectedRootDigest)
+  ) {
+    throw new RiksuError(
+      "TRACE_INTEGRITY_ERROR",
+      "Trace failed top-level integritySha256 verification",
+    );
+  }
+
+  if (options.signingKey !== undefined) {
+    const keyBuf = normalizeSigningKey(options.signingKey);
+    if (keyBuf.length === 0) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        "Trace signing key must not be empty",
+      );
+    }
+    if (
+      typeof trace.integrityHmacSha256 !== "string" ||
+      !HEX_64_RE.test(trace.integrityHmacSha256)
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        "Unsigned trace rejected: --signing-key requires valid integrityHmacSha256",
+      );
+    }
+    const expectedHmacDigest = createHmac("sha256", keyBuf)
+      .update(canonicalRoot, "utf8")
+      .digest();
+    const providedHmacDigest = Buffer.from(trace.integrityHmacSha256.toLowerCase(), "hex");
+    if (
+      providedHmacDigest.length !== expectedHmacDigest.length ||
+      !timingSafeEqual(providedHmacDigest, expectedHmacDigest)
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        "Trace failed integrityHmacSha256 signature verification",
+      );
+    }
+  } else if (trace.integrityHmacSha256 !== undefined) {
+    if (
+      typeof trace.integrityHmacSha256 !== "string" ||
+      !HEX_64_RE.test(trace.integrityHmacSha256)
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        "Trace integrityHmacSha256 must be a 64-character hex string",
+      );
+    }
+  }
+}
+
 export interface TraceRecorderOptions {
   agentName?: string;
   model?: string;
+  signingKey?: string | Uint8Array;
+  signingKeyId?: string;
 }
 
 /**
  * Records `.rktrace` JSON cassettes capturing prompts, LLM responses, MCP calls,
- * and `BudgetSnapshot` state while automatically redacting any `Secret<T>`.
+ * and `BudgetSnapshot` state while automatically redacting `Secret<T>`, scrubbing
+ * credential prefixes, safely formatting `Untrusted<T>`, and computing a SHA-256
+ * hash chain (+ optional HMAC-SHA256 signature).
  */
 export class TraceRecorder {
   readonly agentName: string;
@@ -131,11 +373,24 @@ export class TraceRecorder {
   readonly recordedAt: string;
   private readonly events: TraceEvent[] = [];
   #redactedSecrets: string[] = [];
+  #signingKey?: Buffer;
+  #signingKeyId?: string;
 
   constructor(options: TraceRecorderOptions = {}) {
     this.agentName = options.agentName ?? "RiksuAgent";
     this.model = options.model ?? "fast";
     this.recordedAt = new Date().toISOString();
+    if (options.signingKey !== undefined) {
+      const buf = normalizeSigningKey(options.signingKey);
+      if (buf.length === 0) {
+        throw new RiksuError("INVALID_SIGNING_KEY", "TraceRecorder signingKey must not be empty");
+      }
+      this.#signingKey = buf;
+      this.#signingKeyId = options.signingKeyId;
+      if (typeof options.signingKey === "string" && options.signingKey.length >= 6) {
+        this.addRedactedSecrets([options.signingKey]);
+      }
+    }
   }
 
   /** Registers additional sensitive literal strings (e.g. header tokens) to scrub from recorded events. */
@@ -171,6 +426,17 @@ export class TraceRecorder {
     return event;
   }
 
+  /** Updates the most recent LLM event's `budgetAfter` before `toTrace()` finalizes integrity hashes. */
+  updateLastLlmBudget(snapshot: BudgetSnapshot): void {
+    for (let i = this.events.length - 1; i >= 0; i -= 1) {
+      const ev = this.events[i];
+      if (ev && ev.kind === "llm") {
+        ev.budgetAfter = { ...snapshot };
+        return;
+      }
+    }
+  }
+
   recordMcp(entry: Omit<McpTraceEvent, "step" | "kind" | "timestamp">): McpTraceEvent {
     const secrets = this.#redactedSecrets;
     const event: McpTraceEvent = {
@@ -180,8 +446,11 @@ export class TraceRecorder {
       serverUrl: scrubSecretStrings(entry.serverUrl, secrets),
       toolName: entry.toolName,
       riskTier: entry.riskTier,
-      args: scrubSecretsDeep(redactTraceValue(entry.args), secrets) as Record<string, unknown>,
-      result: scrubSecretsDeep(redactTraceValue(entry.result), secrets),
+      args: scrubSecretsDeep(redactTraceValue(entry.args, secrets), secrets) as Record<
+        string,
+        unknown
+      >,
+      result: scrubSecretsDeep(redactTraceValue(entry.result, secrets), secrets),
       costUsd: entry.costUsd,
       budgetAfter: entry.budgetAfter ? { ...entry.budgetAfter } : undefined,
     };
@@ -190,16 +459,38 @@ export class TraceRecorder {
   }
 
   getEvents(): readonly TraceEvent[] {
-    return this.events;
+    return finalizeChainedEvents(this.events);
   }
 
   toTrace(): RiksuTrace {
-    return {
+    const chainedEvents = finalizeChainedEvents(this.events);
+    const base: RiksuTrace = {
       traceVersion: 1,
       agentName: this.agentName,
       model: this.model,
       recordedAt: this.recordedAt,
-      events: [...this.events],
+      events: chainedEvents,
+      ...(this.#signingKey && this.#signingKeyId !== undefined
+        ? { integrityKeyId: this.#signingKeyId }
+        : {}),
+    };
+    const canonicalRoot = canonicalJson(buildRootForIntegrityHash(base));
+    const integritySha256 = createHash("sha256")
+      .update(canonicalRoot, "utf8")
+      .digest("hex");
+    if (this.#signingKey) {
+      const integrityHmacSha256 = createHmac("sha256", this.#signingKey)
+        .update(canonicalRoot, "utf8")
+        .digest("hex");
+      return {
+        ...base,
+        integritySha256,
+        integrityHmacSha256,
+      };
+    }
+    return {
+      ...base,
+      integritySha256,
     };
   }
 
@@ -216,10 +507,28 @@ export class TraceRecorder {
   }
 }
 
-/** Parses and validates a `.rktrace` JSON string. */
-export function parseTrace(raw: string): RiksuTrace {
+export interface ParseTraceOptions {
+  signingKey?: string | Uint8Array;
+  verifyIntegrity?: boolean;
+}
+
+/** Parses, validates structure, and verifies integrity hashes/signatures of a `.rktrace` JSON string. */
+export function parseTrace(raw: string, options: ParseTraceOptions = {}): RiksuTrace {
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
-  const parsed = JSON.parse(clean) as Partial<RiksuTrace> | null;
+  let parsed: Partial<RiksuTrace> | null;
+  try {
+    parsed = safeJsonParseStrict(clean) as Partial<RiksuTrace> | null;
+  } catch (err) {
+    if (
+      err instanceof RiksuError &&
+      (err.code === "DUPLICATE_JSON_KEY" ||
+        err.code === "FORBIDDEN_JSON_KEY" ||
+        err.code === "JSON_MAX_DEPTH_EXCEEDED")
+    ) {
+      throw new RiksuError("TRACE_INTEGRITY_ERROR", err.message, err);
+    }
+    throw err;
+  }
   if (
     parsed === null ||
     typeof parsed !== "object" ||
@@ -233,7 +542,11 @@ export function parseTrace(raw: string): RiksuTrace {
       "Invalid .rktrace cassette: expected traceVersion === 1, agentName, and events array",
     );
   }
-  return parsed as RiksuTrace;
+  const trace = parsed as RiksuTrace;
+  if (options.verifyIntegrity !== false) {
+    verifyTraceIntegrity(trace, { signingKey: options.signingKey });
+  }
+  return trace;
 }
 
 /**
@@ -264,7 +577,7 @@ export class ReplayRunner {
 
   static async fromFile(filePath: string, options: ReplayRunnerOptions = {}): Promise<ReplayRunner> {
     const raw = await readFile(filePath, "utf8");
-    return new ReplayRunner(parseTrace(raw), options);
+    return new ReplayRunner(parseTrace(raw, { signingKey: options.signingKey }), options);
   }
 
   /**
@@ -501,7 +814,9 @@ export class ReplayRunner {
             args: { ...ev.args },
           });
         } else {
-          const handler = liveHandlers[ev.toolName];
+          const handler = Object.prototype.hasOwnProperty.call(liveHandlers, ev.toolName)
+            ? liveHandlers[ev.toolName]
+            : undefined;
           if (handler) {
             await handler(ev.args, {
               serverUrl: ev.serverUrl,

@@ -244,8 +244,8 @@ async function waitForE401(page) {
   });
 }
 
-async function buildOverlayInitScript(enableCaptions) {
-  return ({ captionsEnabled }) => {
+async function buildOverlayInitScript(enableCaptions, wasmSizeLabel = "401 KB") {
+  return ({ captionsEnabled, wasmKb }) => {
     const style = document.createElement("style");
     style.id = "demo-engine-style";
     style.textContent = `
@@ -335,11 +335,12 @@ async function buildOverlayInitScript(enableCaptions) {
         position: fixed;
         left: 0;
         right: 0;
-        bottom: 14px;
+        bottom: 0;
         display: flex;
         justify-content: center;
-        align-items: center;
-        padding: 0 28px;
+        align-items: flex-end;
+        padding: 42px 28px 16px;
+        background: linear-gradient(to top, rgba(5, 7, 11, 0.86) 0%, rgba(5, 7, 11, 0.45) 55%, rgba(5, 7, 11, 0) 100%);
         z-index: 10;
       }
 
@@ -516,8 +517,8 @@ async function buildOverlayInitScript(enableCaptions) {
         const endcard = document.createElement("div");
         endcard.id = "demo-endcard";
         endcard.innerHTML = `
-          <div class="ec-eyebrow">Riksu v0.1.5 · 5 Compile-Time Security Laws</div>
-          <h1 class="ec-headline"><span class="ec-yellow">402 KB</span> Rust WASM.<br/><span class="ec-green">Zero Backend.</span></h1>
+          <div class="ec-eyebrow">Riksu v0.2.0 · 5 Compile-Time Security Laws</div>
+          <h1 class="ec-headline"><span class="ec-yellow">${wasmKb}</span> Rust WASM.<br/><span class="ec-green">Zero Backend.</span></h1>
           <p class="ec-subline">Try it in 1 click → <strong>cookit001.github.io/riksu</strong></p>
           <div class="ec-pill"><span>$</span> npx riksu init .</div>
         `;
@@ -685,8 +686,83 @@ async function buildOverlayInitScript(enableCaptions) {
           out.scrollTo({ top: 0, behavior: "smooth" });
         }
       },
+
+      scrollCodeOutToText(needle, topOffset = 18) {
+        const out = document.querySelector(".output-body");
+        const pre = document.querySelector("pre.code-out");
+        if (!out || !pre) return false;
+        const text = pre.textContent || "";
+        const idx = text.indexOf(needle);
+        if (idx < 0) return false;
+        const lineIndex = text.slice(0, idx).split("\n").length - 1;
+        const totalLines = Math.max(1, text.split("\n").length);
+        const targetY = (lineIndex / totalLines) * pre.scrollHeight - topOffset;
+        out.scrollTo({ top: Math.max(0, targetY), behavior: "smooth" });
+        return true;
+      },
     };
   };
+}
+
+const V020_BOUNDS_SNIPPET = `tool payments from mcp("https://mcp.pay.example.com") {
+    @write fn charge(
+        amount: int(min: 1, max: 500),
+        currency: enum("USD", "EUR"),
+        account: string(min: 2, max: 64, pattern: "^[a-z0-9_]+$"),
+        note: string
+    ) -> bool
+}
+
+schema PaymentReq {
+    amount: int(min: 1, max: 500)
+    currency: enum("USD", "EUR")
+    account: string(min: 2, max: 64, pattern: "^[a-z0-9_]+$")
+}
+
+agent PayAgent(model: "fast") {
+    uses [payments.charge]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn submit(req: PaymentReq, note: Untrusted<string>) -> bool {
+        let safe_note = sanitize(note, reject_homoglyphs)
+        return payments.charge(req.amount, req.currency, req.account, safe_note)
+    }
+}`;
+
+const V020_MCP_RETURN_SNIPPET = `tool mail from mcp("https://mcp.mail.example.com") {
+    @read fn fetch_latest_note(id: string) -> string
+    @write fn post_note(id: string, body: string) -> bool
+}
+
+agent MailRelay(model: "fast") {
+    uses [mail.fetch_latest_note, mail.post_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn forward_raw(id: string) -> bool {
+        let raw_body = mail.fetch_latest_note(id)
+        return mail.post_note(id, raw_body)
+    }
+}`;
+
+async function setEditorCode(page, code) {
+  const usedDirect = await page.evaluate((text) => {
+    const content = document.querySelector(".cm-content");
+    const view = content?.cmView?.view;
+    if (view && view.state && typeof view.dispatch === "function") {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: text },
+      });
+      return true;
+    }
+    return false;
+  }, code);
+  if (usedDirect) return;
+  await page.evaluate(async (text) => {
+    await navigator.clipboard.writeText(text);
+  }, code);
+  await page.locator(".cm-content").click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Control+v");
 }
 
 async function setCaption(page, captionsEnabled, tokens) {
@@ -859,6 +935,19 @@ async function runVerifyOnly(baseUrl) {
   }
 }
 
+async function humanType(page, text, delayMs = 34) {
+  for (const ch of text) {
+    await page.keyboard.type(ch);
+    await sleep(delayMs + Math.floor(ch === " " || ch === "," ? 18 : 0));
+  }
+}
+
+async function moveCursorToSelector(page, selector) {
+  const box = await page.locator(selector).first().boundingBox();
+  if (!box) return;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 16 });
+}
+
 async function recordVideo(baseUrl, mode) {
   const captionsEnabled = mode === "captions";
   fs.mkdirSync(OUT_DIR, { recursive: true });
@@ -868,19 +957,25 @@ async function recordVideo(baseUrl, mode) {
     captionsEnabled ? "riksu-demo-hormozi.mp4" : "riksu-demo-raw.mp4",
   );
 
+  const wasmPath = path.join(REPO_ROOT, "playground", "riksu_wasm.wasm");
+  const wasmSizeLabel = fs.existsSync(wasmPath)
+    ? `${Math.round(fs.statSync(wasmPath).size / 1024)} KB`
+    : "401 KB";
+
   const browser = await launchChromium();
   const context = await browser.newContext({
     viewport: VIEWPORT,
     deviceScaleFactor: 1,
     colorScheme: "dark",
+    permissions: ["clipboard-read", "clipboard-write"],
     recordVideo: {
       dir: tmpDir,
       size: VIEWPORT,
     },
   });
 
-  const initFn = await buildOverlayInitScript(captionsEnabled);
-  await context.addInitScript(initFn, { captionsEnabled });
+  const initFn = await buildOverlayInitScript(captionsEnabled, wasmSizeLabel);
+  await context.addInitScript(initFn, { captionsEnabled, wasmKb: wasmSizeLabel });
 
   const page = await context.newPage();
   const keyframeTimes = {};
@@ -906,36 +1001,169 @@ async function recordVideo(baseUrl, mode) {
     readyEpochMs = Date.now();
 
     // ------------------------------------------------------------------
-    // 1. 0:00–0:04.8 · THE HOOK (Tier 1 E401)
+    // 1. 0:00–0:15 · THE HOOK (E401) + LIVE-TYPED 1-LINE FIX
     // ------------------------------------------------------------------
     await setCaption(page, captionsEnabled, [
       "PROMPT",
       { text: "INJECTION.", tone: "red" },
     ]);
-    await sleep(950);
+    await sleep(1300);
 
     await setCaption(page, captionsEnabled, [
       { text: "BLOCKED", tone: "red" },
       "AT",
       { text: "COMPILE TIME.", tone: "yellow" },
     ]);
-    await punchZoom(page, captionsEnabled, ".diag-card", 1.15, "err");
-    await sleep(550);
+    await punchZoom(page, captionsEnabled, ".diag-card", 1.13, "err");
+    await sleep(1050);
     mark("frame1_hook");
-    await sleep(750);
+    await sleep(950);
 
     await resetZoom(page, captionsEnabled);
-    await setCaption(page, captionsEnabled, ["ONE LINE FIX."]);
-    await smoothClick(page, page.getByRole("button", { name: "Fix It" }), captionsEnabled);
-    await page.waitForSelector(".pass-card", { timeout: 10000 });
-    await sleep(620);
     await setCaption(page, captionsEnabled, [
+      "WATCH A",
+      { text: "LIVE FIX.", tone: "yellow" },
+    ]);
+
+    // Click line 10 inside CodeMirror and live-type the sanitizer fix
+    const line10 = page.locator(".cm-line").nth(9);
+    await line10.scrollIntoViewIfNeeded();
+    const l10Box = await line10.boundingBox();
+    if (l10Box) {
+      await page.mouse.move(l10Box.x + 120, l10Box.y + l10Box.height / 2, { steps: 16 });
+      await page.mouse.click(l10Box.x + 120, l10Box.y + l10Box.height / 2);
+    }
+    await sleep(140);
+    await page.keyboard.press("Home");
+    await sleep(140);
+    await humanType(page, "let clean = sanitize(msg, strip_tags)", 34);
+    await page.keyboard.press("Enter");
+    await sleep(160);
+    await page.keyboard.press("End");
+    await sleep(120);
+    for (let i = 0; i < 4; i++) {
+      await page.keyboard.press("Backspace");
+      await sleep(75);
+    }
+    await humanType(page, "clean)", 44);
+
+    await page.waitForSelector(".pass-card", { timeout: 12000 });
+    await setCaption(page, captionsEnabled, [
+      "LIVE TYPED →",
       { text: "PASS · 5 LAWS.", tone: "green" },
     ]);
-    await sleep(1250);
+    await sleep(1500);
+    mark("frame2_live_fix");
+    await sleep(950);
 
     // ------------------------------------------------------------------
-    // 2. 0:04.8–0:11.6 · RUNAWAY COST STOP (Tier 2 Budget Sim)
+    // 2. 0:15–0:24 · NEW v0.2.0 PRESET #3: MCP RETURN TAINT
+    // ------------------------------------------------------------------
+    await setCaption(page, captionsEnabled, []);
+    await smoothClick(
+      page,
+      page.locator(".scenario-chip", { hasText: "3. MCP Return Taint" }),
+      captionsEnabled,
+    );
+    await page.waitForFunction(
+      () => Array.from(document.querySelectorAll(".diag-card .diag-code")).some((el) => el.textContent?.trim() === "E401"),
+      null,
+      { timeout: 10000 },
+    );
+    await setCaption(page, captionsEnabled, [
+      "MCP RETURNS:",
+      { text: "UNTRUSTED", tone: "yellow" },
+      "BY DEFAULT.",
+    ]);
+    await punchZoom(page, captionsEnabled, ".diag-card", 1.12, "err");
+    await sleep(1700);
+    await resetZoom(page, captionsEnabled);
+
+    await smoothClick(page, page.getByRole("button", { name: "Fix It" }), captionsEnabled);
+    await page.waitForSelector(".pass-card", { timeout: 10000 });
+    await setCaption(page, captionsEnabled, [
+      { text: "REJECT_HOMOGLYPHS", tone: "green" },
+      "GUARD.",
+    ]);
+    await sleep(1650);
+
+    // ------------------------------------------------------------------
+    // 3. 0:24–0:41 · NEW v0.2.0 PRESET #4: PAYOUT BOUNDS + SAFE-REGEX TESTER
+    // ------------------------------------------------------------------
+    await setCaption(page, captionsEnabled, []);
+    await smoothClick(
+      page,
+      page.locator(".scenario-chip", { hasText: "4. Payout Bounds" }),
+      captionsEnabled,
+    );
+    await page.waitForFunction(
+      () => Array.from(document.querySelectorAll(".diag-card .diag-code")).some((el) => el.textContent?.trim() === "E004"),
+      null,
+      { timeout: 10000 },
+    );
+    await setCaption(page, captionsEnabled, [
+      "REDOS REGEX",
+      { text: "BLOCKED (E004).", tone: "red" },
+    ]);
+    await sleep(1450);
+
+    // Scroll to Safe-Regex Tester mini-tool, click emoji evil pill, then live-type valid Stripe pattern
+    await page.evaluate(() =>
+      window.__demo?.scrollOutputToSelector(".regex-tester-card", 18),
+    );
+    await sleep(360);
+    await smoothClick(
+      page,
+      page.locator(".regex-pill", { hasText: "^[😀-😁]+$" }),
+      captionsEnabled,
+    );
+    await page.waitForSelector(".regex-verdict.err", { timeout: 10000 });
+    await setCaption(page, captionsEnabled, [
+      "NON-BMP EMOJI?",
+      { text: "REJECTED.", tone: "red" },
+    ]);
+    await sleep(1300);
+
+    const regexInput = page.locator("input.regex-input");
+    await smoothClick(page, regexInput, captionsEnabled);
+    await page.keyboard.press("Control+a");
+    await page.keyboard.press("Backspace");
+    await setCaption(page, captionsEnabled, [
+      "LIVE TEST IN",
+      { text: "RUST WASM.", tone: "yellow" },
+    ]);
+    await humanType(page, "^https://api\\.stripe\\.com/v1/[a-z0-9_]+$", 28);
+    await page.waitForSelector(".regex-verdict.ok", { timeout: 10000 });
+    await setCaption(page, captionsEnabled, [
+      "LINEAR-TIME REGEX:",
+      { text: "SAFE.", tone: "green" },
+    ]);
+    await punchZoom(page, captionsEnabled, ".regex-tester-card", 1.13, "ok");
+    await sleep(1500);
+    mark("frame3_regex_tester");
+    await sleep(950);
+    await resetZoom(page, captionsEnabled);
+
+    // Fix Payout Bounds and show generated .strict() Zod + new RegExp(...)
+    await smoothClick(page, page.getByRole("button", { name: "Fix It" }), captionsEnabled);
+    await page.waitForSelector(".status-pill.ok", { timeout: 10000 });
+    await smoothClick(page, page.getByRole("tab", { name: "TypeScript" }), captionsEnabled);
+    await page.waitForSelector("pre.code-out", { timeout: 10000 });
+    await page.evaluate(() => window.__demo?.scrollCodeOutToText("new RegExp", 90));
+    await sleep(500);
+    await setCaption(page, captionsEnabled, [
+      { text: ".STRICT()", tone: "green" },
+      "ZOD +",
+      { text: "NEW REGEXP().", tone: "yellow" },
+    ]);
+    await punchZoom(page, captionsEnabled, ".output-pane", 1.08, "ok");
+    await sleep(1650);
+    mark("frame4_bounds_ts");
+    await sleep(950);
+    await resetZoom(page, captionsEnabled);
+
+    // ------------------------------------------------------------------
+    // 4. 0:41–0:50 · RUNAWAY COST STOP (Tier 2 Budget Sim)
     // ------------------------------------------------------------------
     await setCaption(page, captionsEnabled, []);
     await smoothClick(
@@ -944,8 +1172,7 @@ async function recordVideo(baseUrl, mode) {
       captionsEnabled,
     );
     await page.waitForSelector(".sim-chart-box", { timeout: 10000 });
-    await sleep(200);
-
+    await sleep(360);
     await smoothClick(
       page,
       page.getByRole("button", { name: "Trigger Runaway Loop" }),
@@ -955,13 +1182,11 @@ async function recordVideo(baseUrl, mode) {
       "UNBOUNDED AGENT",
       { text: "BURNS CASH.", tone: "red" },
     ]);
-    await sleep(1650);
-
+    await sleep(2250);
     await page.evaluate(() =>
       window.__demo?.scrollOutputToSelector(".sim-chart-box", 18),
     );
-    await sleep(320);
-
+    await sleep(380);
     await setCaption(page, captionsEnabled, [
       "RIKSU",
       { text: "HARD-HALTS", tone: "green" },
@@ -969,14 +1194,13 @@ async function recordVideo(baseUrl, mode) {
       { text: "$0.05.", tone: "yellow" },
     ]);
     await punchZoom(page, captionsEnabled, ".sim-chart-box", 1.12, "ok");
-    await sleep(1250);
-    mark("frame2_budget");
-    await sleep(750);
-
+    await sleep(1550);
+    mark("frame5_budget");
+    await sleep(900);
     await resetZoom(page, captionsEnabled);
 
     // ------------------------------------------------------------------
-    // 3. 0:11.6–0:21.5 · MCP RUG-PULL MONEY SHOT (Tier 3)
+    // 5. 0:50–1:06 · TIER 3: MCP RUG-PULL + DUPLICATE-KEY TAMPER + LAW 3
     // ------------------------------------------------------------------
     await setCaption(page, captionsEnabled, []);
     await smoothClick(
@@ -985,7 +1209,7 @@ async function recordVideo(baseUrl, mode) {
       captionsEnabled,
     );
     await page.waitForSelector(".rug-verdict.ok", { timeout: 15000 });
-    await sleep(700);
+    await sleep(800);
 
     await smoothClick(
       page,
@@ -1003,42 +1227,71 @@ async function recordVideo(baseUrl, mode) {
     await page.evaluate(() =>
       window.__demo?.scrollOutputToSelector(".rug-diags-wrap .diag-card", 24),
     );
-    await sleep(340);
-
+    await sleep(380);
     await setCaption(page, captionsEnabled, [
       "SILENT MCP",
       { text: "RUG-PULL?", tone: "red" },
+      { text: "E013.", tone: "yellow" },
     ]);
-    await punchZoom(page, captionsEnabled, ".rug-diags-wrap .diag-card", 1.10, "err");
-    await sleep(800);
+    await punchZoom(page, captionsEnabled, ".rug-diags-wrap .diag-card", 1.09, "err");
+    await sleep(1850);
 
-    await setCaption(page, captionsEnabled, [
-      { text: "HASH CAUGHT IT (E013).", tone: "yellow" },
-    ]);
-    await sleep(650);
-    mark("frame3_rugpull");
-    await sleep(850);
-
-    // Clear stale E013 caption BEFORE resetting lockfile so it never sits over the green banner
+    // Clear stale caption -> reset -> Duplicate-Key Tamper (NEW v0.2.0)
     await setCaption(page, captionsEnabled, []);
     await resetZoom(page, captionsEnabled);
     await page.evaluate(() => window.__demo?.scrollOutputTop());
-    await sleep(300);
-
+    await sleep(320);
     await smoothClick(
       page,
       page.getByRole("button", { name: "Reset to Clean Lockfile" }),
       captionsEnabled,
     );
     await page.waitForSelector(".rug-verdict.ok", { timeout: 10000 });
-    await sleep(180);
+    await sleep(260);
 
+    await smoothClick(
+      page,
+      page.getByRole("button", { name: "Simulate Duplicate-Key Tamper" }),
+      captionsEnabled,
+    );
+    await page.waitForFunction(
+      () =>
+        Array.from(document.querySelectorAll(".rug-diags-wrap .diag-code")).some(
+          (el) => el.textContent?.trim() === "E010",
+        ),
+      null,
+      { timeout: 12000 },
+    );
+    await page.evaluate(() =>
+      window.__demo?.scrollOutputToSelector(".rug-diags-wrap .diag-card", 24),
+    );
+    await sleep(380);
+    await setCaption(page, captionsEnabled, [
+      "DUPLICATE JSON KEY?",
+      { text: "BLOCKED (E010).", tone: "yellow" },
+    ]);
+    await punchZoom(page, captionsEnabled, ".rug-diags-wrap .diag-card", 1.09, "err");
+    await sleep(1700);
+    mark("frame6_dupkey");
+    await sleep(900);
+
+    // Clear -> reset -> Escalate @read Tool to Destructive (Law 3 E302)
+    await setCaption(page, captionsEnabled, []);
+    await resetZoom(page, captionsEnabled);
+    await page.evaluate(() => window.__demo?.scrollOutputTop());
+    await sleep(320);
+    await smoothClick(
+      page,
+      page.getByRole("button", { name: "Reset to Clean Lockfile" }),
+      captionsEnabled,
+    );
+    await page.waitForSelector(".rug-verdict.ok", { timeout: 10000 });
+    await sleep(260);
     await smoothClick(
       page,
       page.getByRole("button", { name: "Escalate @read Tool to Destructive" }),
       captionsEnabled,
     );
-    // Wait until the 2-step async WASM hash re-sync finishes (E302 present & E013 cleared)
     await page.waitForFunction(
       () => {
         const codes = Array.from(document.querySelectorAll(".rug-diags-wrap .diag-code")).map((el) =>
@@ -1052,27 +1305,19 @@ async function recordVideo(baseUrl, mode) {
     await page.evaluate(() =>
       window.__demo?.scrollOutputToSelector(".rug-diags-wrap .diag-card", 24),
     );
-    await sleep(340);
-
+    await sleep(380);
     await setCaption(page, captionsEnabled, [
-      "EVEN AFTER",
-      { text: "RE-SYNC...", tone: "yellow" },
+      "EVEN AFTER RE-SYNC:",
+      { text: "LAW 3 BLOCKS.", tone: "red" },
     ]);
-    await punchZoom(page, captionsEnabled, ".rug-diags-wrap .diag-card", 1.10, "err");
-    await sleep(900);
-
-    await setCaption(page, captionsEnabled, [
-      { text: "LAW 3 STILL BLOCKS IT.", tone: "red" },
-    ]);
-    await sleep(1550);
-
+    await punchZoom(page, captionsEnabled, ".rug-diags-wrap .diag-card", 1.09, "err");
+    await sleep(2050);
     await setCaption(page, captionsEnabled, []);
     await resetZoom(page, captionsEnabled);
 
     // ------------------------------------------------------------------
-    // 4. 0:21.5–0:29.5 · TAINT-FLOW GRAPH (Tier 4)
+    // 6. 1:06–1:16 · TIER 4: TAINT-FLOW GRAPH + "FOUND A BYPASS?" CTA
     // ------------------------------------------------------------------
-    // Switch to Tier 4 FIRST before clicking Break It so Tier 3's green banner never flickers
     await smoothClick(
       page,
       page.locator(".tier-btn", { hasText: "Tier 4 · Taint Graph" }),
@@ -1080,52 +1325,56 @@ async function recordVideo(baseUrl, mode) {
     );
     await page.waitForSelector(".graph-panel", { timeout: 10000 });
     await page.evaluate(() => window.__demo?.scrollOutputTop());
-
+    await smoothClick(
+      page,
+      page.locator(".scenario-chip", { hasText: "1. Prompt Injection" }),
+      captionsEnabled,
+    );
     await smoothClick(page, page.getByRole("button", { name: "Break It" }), captionsEnabled);
-    await page.waitForSelector(".status-pill.err", { timeout: 10000 });
-    await page.waitForSelector(".graph-svg-card svg.taint-svg", { timeout: 10000 });
     await page.waitForFunction(
       () => document.querySelector(".graph-svg-card svg.taint-svg")?.textContent?.includes("E401"),
       null,
       { timeout: 10000 },
     );
-
     await setCaption(page, captionsEnabled, [
       "LIVE",
       { text: "TAINT GRAPH.", tone: "yellow" },
     ]);
-    await punchZoom(page, captionsEnabled, ".graph-svg-card", 1.15, "err");
-    await sleep(650);
-    mark("frame4_taint");
-    await sleep(900);
+    await punchZoom(page, captionsEnabled, ".graph-svg-card", 1.14, "err");
+    await sleep(1100);
+    mark("frame7_taint");
+    await sleep(950);
 
     await resetZoom(page, captionsEnabled);
     await smoothClick(page, page.locator(".graph-node").last(), captionsEnabled);
-    await sleep(900);
-
+    await sleep(750);
     await smoothClick(page, page.getByRole("button", { name: "Fix It" }), captionsEnabled);
     await page.waitForSelector(".graph-pill.ok", { timeout: 10000 });
-
     await setCaption(page, captionsEnabled, [
       "UNTRUSTED →",
       { text: "CLEAN.", tone: "green" },
     ]);
-    await punchZoom(page, captionsEnabled, ".graph-svg-card", 1.15, "ok");
-    await sleep(1750);
+    await sleep(1450);
 
-    await resetZoom(page, captionsEnabled);
+    // Subtle hover/highlight on "Found a Bypass?" CTA
+    await moveCursorToSelector(page, "a.bypass-link");
+    await setCaption(page, captionsEnabled, [
+      "TRY TO BREAK IT.",
+      { text: "FOUND A BYPASS?", tone: "yellow" },
+    ]);
+    await sleep(1850);
 
     // ------------------------------------------------------------------
-    // 5. 0:29.5–0:32.0 · END CARD (--captions only)
+    // 7. 1:16–1:20 · END CARD (--captions only)
     // ------------------------------------------------------------------
     if (captionsEnabled) {
       await setCaption(page, captionsEnabled, []);
       await page.evaluate(() => window.__demo?.showEndCard());
-      await sleep(950);
-      mark("frame5_endcard");
-      await sleep(1350);
+      await sleep(1150);
+      mark("frame8_endcard");
+      await sleep(2400);
     } else {
-      await sleep(5000);
+      await sleep(4000);
     }
 
     closeEpochMs = Date.now();
@@ -1184,8 +1433,33 @@ async function recordVideo(baseUrl, mode) {
   );
 
   if (captionsEnabled) {
+    for (const f of fs.readdirSync(OUT_DIR)) {
+      if (/^frame.*\.png$/.test(f)) {
+        fs.rmSync(path.join(OUT_DIR, f), { force: true });
+      }
+    }
     for (const [name, t] of Object.entries(keyframeTimes)) {
-      const safeT = Math.min(Math.max(0, t), Math.max(0, mp4Info.durationSec - 0.1));
+      if (name === "frame8_endcard") {
+      // Sample cleanly near the end so VFR drift never catches the previous scene
+      const safeT = Math.max(0, mp4Info.durationSec - 1.2);
+      const pngPath = path.join(OUT_DIR, `${name}.png`);
+      const extract = await runFfmpeg([
+        "-hide_banner",
+        "-y",
+        "-i",
+        outMp4,
+        "-ss",
+        safeT.toFixed(3),
+        "-frames:v",
+        "1",
+        pngPath,
+      ]);
+      if (extract.code === 0) {
+        console.log(`  Keyframe ${name}.png @ ${safeT.toFixed(2)}s`);
+      }
+      continue;
+    }
+    const safeT = Math.min(Math.max(0, t), Math.max(0, mp4Info.durationSec - 0.1));
       const pngPath = path.join(OUT_DIR, `${name}.png`);
       const extract = await runFfmpeg([
         "-hide_banner",

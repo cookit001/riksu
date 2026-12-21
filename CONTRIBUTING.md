@@ -27,7 +27,7 @@ npm test
 
 ## Security & Architecture
 
-- Review [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the 5-layer threat matrix, current `v0.1.5` hardening baseline, and planned mitigations.
+- Review [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the 5-layer threat matrix, current `v0.2.0` hardening baseline, and planned mitigations.
 - Do **not** disclose security vulnerabilities in public issues or pull requests. Follow [`SECURITY.md`](SECURITY.md) instead.
 
 ## License

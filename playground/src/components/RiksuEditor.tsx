@@ -56,6 +56,7 @@ const RIKSU_TYPES = new Set([
   "int",
   "float",
   "void",
+  "enum",
   "Untrusted",
   "Secret",
   "List",
@@ -68,9 +69,13 @@ const RIKSU_BUILTINS = new Set([
   "max_cost",
   "max_steps",
   "model",
+  "min",
+  "max",
+  "pattern",
   "strip_tags",
   "non_empty_text",
   "alphanumeric_id",
+  "reject_homoglyphs",
   "positive_int",
   "non_negative_int",
   "finite_float",
@@ -316,6 +321,7 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
   const onChangeRef = useRef(onChange);
   const onCursorChangeRef = useRef(onCursorChange);
   const syncingRef = useRef(false);
+  const pendingEchoesRef = useRef<Set<string>>(new Set());
 
   onChangeRef.current = onChange;
   onCursorChangeRef.current = onCursorChange;
@@ -342,7 +348,9 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
         EditorState.tabSize.of(4),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !syncingRef.current) {
-            onChangeRef.current(update.state.doc.toString());
+            const nextDoc = update.state.doc.toString();
+            pendingEchoesRef.current.add(nextDoc);
+            onChangeRef.current(nextDoc);
           }
           if (update.selectionSet || update.docChanged) {
             const head = update.state.selection.main.head;
@@ -368,6 +376,16 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
     if (!view) {
       return;
     }
+    const echoes = pendingEchoesRef.current;
+    // Never overwrite the live CodeMirror buffer with an echoed (or batched) snapshot of user typing.
+    if (echoes.has(value)) {
+      for (const key of echoes) {
+        echoes.delete(key);
+        if (key === value) break;
+      }
+      return;
+    }
+    echoes.clear();
     const current = view.state.doc.toString();
     if (current === value) {
       return;
@@ -390,7 +408,7 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
     }
     const cmDiags = toCmDiagnostics(view.state, diagnostics);
     view.dispatch(setDiagnostics(view.state, cmDiags));
-  }, [diagnostics, value]);
+  }, [diagnostics]);
 
   // Jump to diagnostic line when user clicks a card's line pill
   useEffect(() => {

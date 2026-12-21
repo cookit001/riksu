@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import type {
   WasmCompileResult,
+  WasmRegexCheckResult,
   WasmTaintInspectionResult,
   WasmVerifyLockResult,
   WorkerRequest,
@@ -14,6 +15,7 @@ export interface UseRiksuWorkerState {
   result: WasmCompileResult | null;
   lockResult: WasmVerifyLockResult | null;
   graphResult: WasmTaintInspectionResult | null;
+  regexResult: WasmRegexCheckResult | null;
   durationMs: number | null;
   workerError: string | null;
   compileDebounced: (source: string) => void;
@@ -22,22 +24,28 @@ export interface UseRiksuWorkerState {
   verifyLockNow: (source: string, lockJson: string) => void;
   inspectGraphDebounced: (source: string) => void;
   inspectGraphNow: (source: string) => void;
+  checkRegexDebounced: (pattern: string) => void;
+  checkRegexNow: (pattern: string) => void;
 }
 
 export function useRiksuWorker(): UseRiksuWorkerState {
   const workerRef = useRef<Worker | null>(null);
+  const pendingRegexRef = useRef<WorkerRequest | null>(null);
   const compileReqIdRef = useRef(0);
   const lockReqIdRef = useRef(0);
   const graphReqIdRef = useRef(0);
+  const regexReqIdRef = useRef(0);
 
   const compileTimerRef = useRef<number | null>(null);
   const lockTimerRef = useRef<number | null>(null);
   const graphTimerRef = useRef<number | null>(null);
+  const regexTimerRef = useRef<number | null>(null);
 
   const [status, setStatus] = useState<"loading" | "compiling" | "ready" | "error">("loading");
   const [result, setResult] = useState<WasmCompileResult | null>(null);
   const [lockResult, setLockResult] = useState<WasmVerifyLockResult | null>(null);
   const [graphResult, setGraphResult] = useState<WasmTaintInspectionResult | null>(null);
+  const [regexResult, setRegexResult] = useState<WasmRegexCheckResult | null>(null);
   const [durationMs, setDurationMs] = useState<number | null>(null);
   const [workerError, setWorkerError] = useState<string | null>(null);
 
@@ -71,7 +79,32 @@ export function useRiksuWorker(): UseRiksuWorkerState {
         setDurationMs(data.durationMs);
         setWorkerError(null);
         setStatus("ready");
+      } else if (data.type === "checkRegexResult") {
+        if (data.requestId !== regexReqIdRef.current) return;
+        setRegexResult(data.result);
       } else {
+        if (data.channel === "checkRegex") {
+          if (data.requestId !== regexReqIdRef.current) return;
+          setRegexResult({
+            pattern: "",
+            ok: false,
+            diagnostics: [
+              {
+                code: "E004",
+                severity: "error",
+                message: data.message,
+                line: 1,
+                col: 1,
+                endLine: 1,
+                endCol: 1,
+                hint: null,
+                formatted: data.message,
+              },
+            ],
+            durationMs: 0,
+          });
+          return;
+        }
         const expectedId =
           data.channel === "compile"
             ? compileReqIdRef.current
@@ -92,10 +125,16 @@ export function useRiksuWorker(): UseRiksuWorkerState {
     worker.addEventListener("message", handleMessage);
     worker.addEventListener("error", handleError);
 
+    if (pendingRegexRef.current) {
+      worker.postMessage(pendingRegexRef.current);
+      pendingRegexRef.current = null;
+    }
+
     return () => {
       if (compileTimerRef.current !== null) window.clearTimeout(compileTimerRef.current);
       if (lockTimerRef.current !== null) window.clearTimeout(lockTimerRef.current);
       if (graphTimerRef.current !== null) window.clearTimeout(graphTimerRef.current);
+      if (regexTimerRef.current !== null) window.clearTimeout(regexTimerRef.current);
       worker.removeEventListener("message", handleMessage);
       worker.removeEventListener("error", handleError);
       worker.terminate();
@@ -125,6 +164,18 @@ export function useRiksuWorker(): UseRiksuWorkerState {
     if (!worker) return;
     const nextId = ++graphReqIdRef.current;
     const payload: WorkerRequest = { type: "inspectGraph", requestId: nextId, source };
+    worker.postMessage(payload);
+  }, []);
+
+  const dispatchCheckRegex = useCallback((pattern: string) => {
+    const nextId = ++regexReqIdRef.current;
+    const payload: WorkerRequest = { type: "checkRegex", requestId: nextId, pattern };
+    const worker = workerRef.current;
+    if (!worker) {
+      pendingRegexRef.current = payload;
+      return;
+    }
+    pendingRegexRef.current = null;
     worker.postMessage(payload);
   }, []);
 
@@ -194,11 +245,34 @@ export function useRiksuWorker(): UseRiksuWorkerState {
     [dispatchInspectGraph],
   );
 
+  const checkRegexNow = useCallback(
+    (pattern: string) => {
+      if (regexTimerRef.current !== null) {
+        window.clearTimeout(regexTimerRef.current);
+        regexTimerRef.current = null;
+      }
+      dispatchCheckRegex(pattern);
+    },
+    [dispatchCheckRegex],
+  );
+
+  const checkRegexDebounced = useCallback(
+    (pattern: string) => {
+      if (regexTimerRef.current !== null) window.clearTimeout(regexTimerRef.current);
+      regexTimerRef.current = window.setTimeout(() => {
+        regexTimerRef.current = null;
+        dispatchCheckRegex(pattern);
+      }, DEBOUNCE_MS);
+    },
+    [dispatchCheckRegex],
+  );
+
   return {
     status,
     result,
     lockResult,
     graphResult,
+    regexResult,
     durationMs,
     workerError,
     compileDebounced,
@@ -207,5 +281,7 @@ export function useRiksuWorker(): UseRiksuWorkerState {
     verifyLockNow,
     inspectGraphDebounced,
     inspectGraphNow,
+    checkRegexDebounced,
+    checkRegexNow,
   };
 }

@@ -636,6 +636,20 @@ pub fn lex_with_offset(
     start_line: usize,
     start_col: usize,
 ) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    if source.len() > crate::io_safety::MAX_SOURCE_FILE_BYTES {
+        return Err(vec![Diagnostic::error(
+            ERR_LEXER,
+            format!(
+                "source input `{}` exceeds maximum size of {} bytes (got {} bytes)",
+                file,
+                crate::io_safety::MAX_SOURCE_FILE_BYTES,
+                source.len()
+            ),
+            file,
+            Span::point(start_line.max(1), start_col.max(1)),
+        )
+        .with_hint("Split the `.rk` file into smaller modules within the 1 MiB source cap.")]);
+    }
     let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let mut bidi_errors = Vec::new();
     let mut line = start_line.max(1);

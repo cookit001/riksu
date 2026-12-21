@@ -1,7 +1,9 @@
 pub mod attest;
 pub mod checker;
 pub mod codegen;
+pub mod constraints;
 pub mod diagnostics;
+pub mod io_safety;
 pub mod json;
 pub mod lexer;
 pub mod lockfile;

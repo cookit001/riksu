@@ -13,6 +13,7 @@ pub const ERR_LOCKFILE_JSON: &str = "E010";
 pub const ERR_LOCKFILE_MISSING: &str = "E011";
 pub const ERR_LOCKFILE_DRIFT: &str = "E012";
 pub const ERR_LOCKFILE_HASH: &str = "E013";
+pub const ERR_IO_SAFETY: &str = "E014";
 
 pub const ERR_LAW1_UNLISTED_TOOL: &str = "E101";
 pub const ERR_LAW1_UNKNOWN_USE: &str = "E102";

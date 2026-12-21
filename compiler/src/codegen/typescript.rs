@@ -1,11 +1,115 @@
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use crate::checker::{CheckedProgram, SanitizeValidatorKind};
+use crate::constraints::{
+    extract_enum_variants_lossy, extract_resolved_constraints_lossy,
+    type_needs_zod_param_schema, ResolvedConstraints,
+};
 use crate::diagnostics::Span;
 use crate::parser::ast::{
-    AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, RiskTier, Stmt, TemplatePart, TypeExpr,
-    UnaryOp,
+    AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, RiskTier, SchemaDecl, Stmt, TemplatePart,
+    TypeExpr, UnaryOp,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmitContext {
+    Normal,
+    Audit,
+}
+
+fn collect_schema_deps(ty: &TypeExpr, out: &mut Vec<String>) {
+    match ty {
+        TypeExpr::Untrusted(inner, _) | TypeExpr::Secret(inner, _) | TypeExpr::List(inner, _) => {
+            collect_schema_deps(inner, out);
+        }
+        TypeExpr::Named(name, _) => {
+            out.push(name.clone());
+        }
+        TypeExpr::Constrained(_) | TypeExpr::Enum(_) => {}
+    }
+}
+
+fn sort_schemas_topologically<'a>(checked: &'a CheckedProgram) -> Vec<&'a SchemaDecl> {
+    let decls: Vec<&'a SchemaDecl> = checked
+        .program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Schema(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut active: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<&'a SchemaDecl> = Vec::with_capacity(decls.len());
+
+    fn visit<'a>(
+        name: &str,
+        checked: &'a CheckedProgram,
+        visited: &mut BTreeSet<String>,
+        active: &mut BTreeSet<String>,
+        order: &mut Vec<&'a SchemaDecl>,
+    ) {
+        if visited.contains(name) || active.contains(name) {
+            return;
+        }
+        let Some(info) = checked.schemas.get(name) else {
+            return;
+        };
+        active.insert(name.to_string());
+        let mut deps = Vec::new();
+        for f in &info.decl.fields {
+            collect_schema_deps(&f.ty, &mut deps);
+        }
+        for dep in deps {
+            if checked.schemas.contains_key(&dep) {
+                visit(&dep, checked, visited, active, order);
+            }
+        }
+        active.remove(name);
+        visited.insert(name.to_string());
+        order.push(&info.decl);
+    }
+
+    for s in &decls {
+        visit(&s.name, checked, &mut visited, &mut active, &mut order);
+    }
+    order
+}
+
+fn schema_is_untrusted(checked: &CheckedProgram, name: &str) -> bool {
+    checked
+        .schemas
+        .get(name)
+        .map(|info| info.contains_untrusted)
+        .unwrap_or(false)
+}
+
+fn type_is_untrusted_param(ty: &TypeExpr, checked: &CheckedProgram) -> bool {
+    match ty {
+        TypeExpr::Untrusted(_, _) => true,
+        TypeExpr::Named(name, _) => schema_is_untrusted(checked, name),
+        _ => false,
+    }
+}
+
+fn type_is_untrusted_list_param(ty: &TypeExpr, checked: &CheckedProgram) -> bool {
+    match ty {
+        TypeExpr::List(inner, _) => type_is_untrusted_param(inner, checked),
+        _ => false,
+    }
+}
+
+fn needs_mark_untrusted_list(checked: &CheckedProgram) -> bool {
+    checked.program.items.iter().any(|item| match item {
+        Item::Agent(agent) => agent
+            .methods
+            .iter()
+            .any(|m| m.params.iter().any(|p| type_is_untrusted_list_param(&p.ty, checked))),
+        _ => false,
+    })
+}
 
 pub fn emit_typescript(checked: &CheckedProgram) -> String {
     let mut out = String::new();
@@ -14,9 +118,31 @@ pub fn emit_typescript(checked: &CheckedProgram) -> String {
         env!("CARGO_PKG_VERSION"),
         " - ejectable TypeScript\n"
     ));
-    out.push_str(
-        "import { BudgetGuard, RiksuRuntime, wrapUntrusted, sanitize, z } from \"riksu/runtime\";\n",
-    );
+    let mut base_imports: Vec<&str> = vec![
+        "BudgetGuard",
+        "RiksuRuntime",
+        "markUntrusted",
+        "untrustedField",
+        "wrapUntrusted",
+        "sanitize",
+        "z",
+    ];
+    if needs_mark_untrusted_list(checked) {
+        base_imports.push("markUntrustedList");
+    }
+    if !checked.template_untrusted_parts.is_empty() {
+        base_imports.push("untrustedTemplate");
+    }
+    if !checked.untrusted_concats.is_empty() {
+        base_imports.push("untrustedConcat");
+    }
+    if !checked.untrusted_audit_exprs.is_empty() {
+        base_imports.push("formatUntrustedForAudit");
+    }
+    out.push_str(&format!(
+        "import {{ {} }} from \"riksu/runtime\";\n",
+        base_imports.join(", ")
+    ));
     out.push_str("import type { McpClient, Untrusted } from \"riksu/runtime\";\n");
     let mut extra_sanitizer_imports: BTreeSet<String> = BTreeSet::new();
     for kind in checked.sanitize_meta.values() {
@@ -75,25 +201,47 @@ pub fn emit_typescript(checked: &CheckedProgram) -> String {
         out.push('\n');
     }
 
-    for item in &checked.program.items {
-        if let Item::Schema(schema) = item {
+    for schema in sort_schemas_topologically(checked) {
+        out.push_str(&format!(
+            "export const {}Schema = z.object({{\n",
+            schema.name
+        ));
+        for field in &schema.fields {
             out.push_str(&format!(
-                "export const {}Schema = z.object({{\n",
-                schema.name
+                "  {}: {},\n",
+                field.name,
+                zod_type(&field.ty, checked)
             ));
-            for field in &schema.fields {
-                out.push_str(&format!(
-                    "  {}: {},\n",
-                    field.name,
-                    zod_type(&field.ty)
-                ));
-            }
-            out.push_str("});\n\n");
+        }
+        out.push_str("}).strict();\n\n");
 
-            out.push_str(&format!(
-                "export type {} = z.infer<typeof {}Schema>;\n\n",
-                schema.name, schema.name
-            ));
+        out.push_str(&format!(
+            "export type {} = z.infer<typeof {}Schema>;\n\n",
+            schema.name, schema.name
+        ));
+    }
+
+    for item in &checked.program.items {
+        if let Item::Tool(tool) = item {
+            for f in &tool.functions {
+                if f.params
+                    .iter()
+                    .any(|p| type_needs_zod_param_schema(&p.ty, &checked.schemas))
+                {
+                    out.push_str(&format!(
+                        "export const {}_{}_ParamsSchema = z.object({{\n",
+                        tool.name, f.name
+                    ));
+                    for p in &f.params {
+                        out.push_str(&format!(
+                            "  {}: {},\n",
+                            p.name,
+                            zod_type(&p.ty, checked)
+                        ));
+                    }
+                    out.push_str("}).strict();\n\n");
+                }
+            }
         }
     }
 
@@ -173,34 +321,72 @@ fn emit_agent(out: &mut String, checked: &CheckedProgram, agent: &AgentDecl) {
     for (tool_name, fn_names) in &used_tools {
         let upper = to_upper_snake(tool_name);
         let quoted_fns: Vec<String> = fn_names.iter().map(|f| json_quote(f)).collect();
-        out.push_str(&format!(
-            "    this.{} = this.runtime.connectMcp({}_MCP_URL, {{ allowList: [{}] }});\n",
-            tool_name,
-            upper,
-            quoted_fns.join(", ")
-        ));
+        let mut defs: Vec<String> = Vec::new();
+        if let Some(tool_info) = checked.tools.get(tool_name) {
+            for fn_name in fn_names {
+                if let Some(tool_fn) = tool_info.functions.get(fn_name) {
+                    if tool_fn
+                        .params
+                        .iter()
+                        .any(|p| type_needs_zod_param_schema(&p.ty, &checked.schemas))
+                    {
+                        defs.push(format!(
+                            "{}: {{ riskTier: {}, inputSchema: {}_{}_ParamsSchema }}",
+                            fn_name,
+                            json_quote(tool_fn.tier.as_str()),
+                            tool_name,
+                            fn_name
+                        ));
+                    }
+                }
+            }
+        }
+        if defs.is_empty() {
+            out.push_str(&format!(
+                "    this.{} = this.runtime.connectMcp({}_MCP_URL, {{ allowList: [{}] }});\n",
+                tool_name,
+                upper,
+                quoted_fns.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                "    this.{} = this.runtime.connectMcp({}_MCP_URL, {{ allowList: [{}], definitions: {{ {} }} }});\n",
+                tool_name,
+                upper,
+                quoted_fns.join(", "),
+                defs.join(", ")
+            ));
+        }
     }
     out.push_str("  }\n");
 
     for method in &agent.methods {
         out.push('\n');
-        emit_method(out, checked, method);
+        emit_method(out, checked, &agent.name, method);
     }
 
     out.push_str("}\n\n");
 }
 
-fn emit_method(out: &mut String, checked: &CheckedProgram, method: &FnDecl) {
+fn emit_method(out: &mut String, checked: &CheckedProgram, agent_name: &str, method: &FnDecl) {
     let params: Vec<String> = method
         .params
         .iter()
-        .map(|p| format!("{}: {}", p.name, ts_type(&p.ty)))
+        .map(|p| format!("{}: {}", p.name, ts_type(&p.ty, checked)))
         .collect();
-    let ret = method
+    let wraps_return = checked
+        .untrusted_return_methods
+        .contains(&(agent_name.to_string(), method.name.clone()));
+    let base_ret = method
         .return_type
         .as_ref()
-        .map(ts_type)
+        .map(|t| ts_type(t, checked))
         .unwrap_or_else(|| "void".to_string());
+    let ret = if wraps_return && !base_ret.starts_with("Untrusted<") {
+        format!("Untrusted<{}>", base_ret)
+    } else {
+        base_ret
+    };
 
     out.push_str(&format!(
         "  async {}({}): Promise<{}> {{\n",
@@ -208,11 +394,30 @@ fn emit_method(out: &mut String, checked: &CheckedProgram, method: &FnDecl) {
         params.join(", "),
         ret
     ));
+    for p in &method.params {
+        // Never wrap `Secret<...>` parameters in UntrustedBox (keep SecretBox outermost).
+        if matches!(&p.ty, TypeExpr::Secret(_, _)) {
+            continue;
+        }
+        if type_is_untrusted_param(&p.ty, checked) {
+            out.push_str(&format!("    {} = markUntrusted({});\n", p.name, p.name));
+        } else if type_is_untrusted_list_param(&p.ty, checked) {
+            out.push_str(&format!("    {} = markUntrustedList({});\n", p.name, p.name));
+        }
+    }
     let mut initial_scope = BTreeSet::new();
     for p in &method.params {
         initial_scope.insert(p.name.clone());
     }
-    emit_block_stmts(out, checked, &method.body, 2, &initial_scope, &[]);
+    emit_block_stmts(
+        out,
+        checked,
+        &method.body,
+        2,
+        &initial_scope,
+        &[],
+        wraps_return,
+    );
     out.push_str("  }\n");
 }
 
@@ -431,6 +636,7 @@ fn emit_block_stmts(
     indent: usize,
     outer_scope: &BTreeSet<String>,
     continuations: &[&[Stmt]],
+    wraps_return: bool,
 ) {
     let pad = "  ".repeat(indent);
     let mut scope = outer_scope.clone();
@@ -440,11 +646,22 @@ fn emit_block_stmts(
                 name,
                 ty,
                 value,
-                span: _,
+                span,
             } => {
                 let type_ann = ty
                     .as_ref()
-                    .map(|t| format!(": {}", ts_type(t)))
+                    .map(|t| {
+                        let rendered_ty = ts_type(t, checked);
+                        if checked
+                            .untrusted_let_stmts
+                            .contains(&(span.start_line, span.start_col))
+                            && !rendered_ty.starts_with("Untrusted<")
+                        {
+                            format!(": Untrusted<{}>", rendered_ty)
+                        } else {
+                            format!(": {}", rendered_ty)
+                        }
+                    })
                     .unwrap_or_default();
                 let rhs = emit_expr(checked, value);
                 out.push_str(&format!("{}const {}{} = {};\n", pad, name, type_ann, rhs));
@@ -461,15 +678,31 @@ fn emit_block_stmts(
                 next_conts.push(&block.stmts[idx + 1..]);
                 next_conts.extend_from_slice(continuations);
                 out.push_str(&format!("{}if ({}) {{\n", pad, cond_str));
-                emit_block_stmts(out, checked, then_branch, indent + 1, &scope, &next_conts);
+                emit_block_stmts(
+                    out,
+                    checked,
+                    then_branch,
+                    indent + 1,
+                    &scope,
+                    &next_conts,
+                    wraps_return,
+                );
                 if let Some(else_blk) = else_branch {
                     out.push_str(&format!("{}}} else {{\n", pad));
-                    emit_block_stmts(out, checked, else_blk, indent + 1, &scope, &next_conts);
+                    emit_block_stmts(
+                        out,
+                        checked,
+                        else_blk,
+                        indent + 1,
+                        &scope,
+                        &next_conts,
+                        wraps_return,
+                    );
                 }
                 out.push_str(&format!("{}}}\n", pad));
             }
             Stmt::RequireHuman { message, span: _ } => {
-                let msg = emit_expr(checked, message);
+                let msg = emit_expr_ctx(checked, message, EmitContext::Audit);
                 let mut slices = Vec::with_capacity(continuations.len() + 1);
                 slices.push(&block.stmts[idx + 1..]);
                 slices.extend_from_slice(continuations);
@@ -483,7 +716,15 @@ fn emit_block_stmts(
             Stmt::Return { value, span: _ } => match value {
                 Some(expr) => {
                     let v = emit_expr(checked, expr);
-                    out.push_str(&format!("{}return {};\n", pad, v));
+                    let expr_span = expr.span();
+                    let already_untrusted = checked
+                        .untrusted_return_exprs
+                        .contains(&(expr_span.start_line, expr_span.start_col));
+                    if wraps_return && !already_untrusted {
+                        out.push_str(&format!("{}return markUntrusted({});\n", pad, v));
+                    } else {
+                        out.push_str(&format!("{}return {};\n", pad, v));
+                    }
                 }
                 None => {
                     out.push_str(&format!("{}return;\n", pad));
@@ -497,47 +738,149 @@ fn emit_block_stmts(
     }
 }
 
+fn emit_audit_preview_expr(rendered: &str) -> String {
+    format!(
+        "((u) => (typeof u === \"string\" ? u : u.preview))(formatUntrustedForAudit({}))",
+        rendered
+    )
+}
+
 fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
+    emit_expr_ctx(checked, expr, EmitContext::Normal)
+}
+
+fn emit_expr_ctx(checked: &CheckedProgram, expr: &Expr, ctx: EmitContext) -> String {
     match expr {
         Expr::Int(v, _) => v.to_string(),
         Expr::Float(v, _) => format_float(*v),
         Expr::Bool(v, _) => v.to_string(),
-        Expr::Ident(name, _) => name.clone(),
-        Expr::FieldAccess { object, field, .. } => {
-            format!("{}.{}", emit_expr(checked, object), field)
+        Expr::Ident(name, span) => {
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(name)
+            } else {
+                name.clone()
+            }
         }
-        Expr::StringTemplate { parts, .. } => emit_string_template(checked, parts, None),
-        Expr::Prompt { parts, span } => emit_prompt(checked, parts, *span),
-        Expr::Unary { op, expr: inner, .. } => {
+        Expr::FieldAccess {
+            object,
+            field,
+            span,
+        } => {
+            let base = if checked
+                .untrusted_field_accesses
+                .contains(&(span.start_line, span.start_col))
+            {
+                format!(
+                    "untrustedField({}, {})",
+                    emit_expr(checked, object),
+                    json_quote(field)
+                )
+            } else {
+                format!("{}.{}", emit_expr(checked, object), field)
+            };
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(&base)
+            } else {
+                base
+            }
+        }
+        Expr::StringTemplate { parts, span, .. } => {
+            if let Some(flags) = checked
+                .template_untrusted_parts
+                .get(&(span.start_line, span.start_col))
+            {
+                if ctx == EmitContext::Audit {
+                    emit_string_template_audit(checked, parts, flags)
+                } else {
+                    emit_untrusted_template_call(checked, parts)
+                }
+            } else {
+                emit_string_template(checked, parts, None)
+            }
+        }
+        Expr::Prompt { parts, span } => {
+            let rendered = emit_prompt(checked, parts, *span);
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(&rendered)
+            } else {
+                rendered
+            }
+        }
+        Expr::Unary { op, expr: inner, span } => {
             let prefix = match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "!",
             };
-            format!("{}{}", prefix, emit_expr(checked, inner))
+            let rendered = format!("{}{}", prefix, emit_expr(checked, inner));
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(&rendered)
+            } else {
+                rendered
+            }
         }
         Expr::Binary {
-            left, op, right, ..
+            left,
+            op,
+            right,
+            span,
         } => {
-            let op_str = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Eq => "===",
-                BinaryOp::Neq => "!==",
-                BinaryOp::Lt => "<",
-                BinaryOp::Lte => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Gte => ">=",
-                BinaryOp::And => "&&",
-                BinaryOp::Or => "||",
+            let rendered = if matches!(op, BinaryOp::Add)
+                && checked
+                    .untrusted_concats
+                    .contains(&(span.start_line, span.start_col))
+            {
+                format!(
+                    "untrustedConcat({}, {})",
+                    emit_expr(checked, left),
+                    emit_expr(checked, right)
+                )
+            } else {
+                let op_str = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Eq => "===",
+                    BinaryOp::Neq => "!==",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Lte => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Gte => ">=",
+                    BinaryOp::And => "&&",
+                    BinaryOp::Or => "||",
+                };
+                format!(
+                    "({} {} {})",
+                    emit_expr(checked, left),
+                    op_str,
+                    emit_expr(checked, right)
+                )
             };
-            format!(
-                "({} {} {})",
-                emit_expr(checked, left),
-                op_str,
-                emit_expr(checked, right)
-            )
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(&rendered)
+            } else {
+                rendered
+            }
         }
         Expr::Call { callee, args, span } => {
             if let Expr::Ident(fn_name, _) = callee.as_ref() {
@@ -564,8 +907,10 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
                     };
                 }
                 if fn_name == "log" {
-                    let rendered: Vec<String> =
-                        args.iter().map(|a| emit_expr(checked, a)).collect();
+                    let rendered: Vec<String> = args
+                        .iter()
+                        .map(|a| emit_expr_ctx(checked, a, EmitContext::Audit))
+                        .collect();
                     return format!("this.runtime.log({})", rendered.join(", "));
                 }
             }
@@ -579,11 +924,24 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
                 if let Expr::Ident(tool_name, _) = object.as_ref() {
                     if let Some(tool_info) = checked.tools.get(tool_name) {
                         if let Some(tool_fn) = tool_info.functions.get(fn_name) {
-                            let ret_ts = tool_fn
-                                .return_type
-                                .as_ref()
-                                .map(ts_type)
-                                .unwrap_or_else(|| "void".to_string());
+                            let is_void = match &tool_fn.return_type {
+                                None => true,
+                                Some(TypeExpr::Named(n, _)) => n == "void",
+                                Some(TypeExpr::Untrusted(inner, _)) => {
+                                    matches!(inner.as_ref(), TypeExpr::Named(n, _) if n == "void")
+                                }
+                                _ => false,
+                            };
+                            let inner_ret_ts = match &tool_fn.return_type {
+                                Some(TypeExpr::Untrusted(inner, _)) => ts_type(inner, checked),
+                                Some(TypeExpr::Named(name, _))
+                                    if schema_is_untrusted(checked, name) =>
+                                {
+                                    name.clone()
+                                }
+                                Some(other) => ts_type(other, checked),
+                                None => "void".to_string(),
+                            };
                             let mut kv_args = Vec::with_capacity(args.len());
                             for (idx, arg_expr) in args.iter().enumerate() {
                                 let param_name = tool_fn
@@ -603,14 +961,28 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
                             } else {
                                 format!("{{ {} }}", kv_args.join(", "))
                             };
-                            return format!(
+                            let call_expr = format!(
                                 "await this.{}.call<{}>({}, {}, {{ riskTier: {} }})",
                                 tool_name,
-                                ret_ts,
+                                inner_ret_ts,
                                 json_quote(fn_name),
                                 args_obj,
                                 json_quote(tool_fn.tier.as_str())
                             );
+                            let out = if is_void {
+                                call_expr
+                            } else {
+                                format!("markUntrusted({})", call_expr)
+                            };
+                            return if ctx == EmitContext::Audit
+                                && checked
+                                    .untrusted_audit_exprs
+                                    .contains(&(span.start_line, span.start_col))
+                            {
+                                emit_audit_preview_expr(&out)
+                            } else {
+                                out
+                            };
                         }
                     }
                 }
@@ -618,11 +990,20 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
 
             let rendered_args: Vec<String> =
                 args.iter().map(|a| emit_expr(checked, a)).collect();
-            format!(
+            let out = format!(
                 "await this.{}({})",
                 emit_expr(checked, callee),
                 rendered_args.join(", ")
-            )
+            );
+            if ctx == EmitContext::Audit
+                && checked
+                    .untrusted_audit_exprs
+                    .contains(&(span.start_line, span.start_col))
+            {
+                emit_audit_preview_expr(&out)
+            } else {
+                out
+            }
         }
     }
 }
@@ -630,20 +1011,31 @@ fn emit_expr(checked: &CheckedProgram, expr: &Expr) -> String {
 fn emit_prompt(checked: &CheckedProgram, parts: &[TemplatePart], span: Span) -> String {
     let meta = checked.prompt_meta.get(&(span.start_line, span.start_col));
     let untrusted_flags = meta.map(|m| m.untrusted_parts.as_slice());
+    let any_untrusted = meta.map(|m| m.any_untrusted).unwrap_or(false);
     let prompt_lit = emit_prompt_template(checked, parts, untrusted_flags);
 
     match meta.and_then(|m| m.target_schema.as_deref()) {
         Some(schema_name) => {
-            format!(
+            let call = format!(
                 "await this.runtime.prompt<{}>({}, {}Schema)",
                 schema_name, prompt_lit, schema_name
-            )
+            );
+            if schema_is_untrusted(checked, schema_name) {
+                format!("markUntrusted({})", call)
+            } else {
+                call
+            }
         }
         None => {
-            format!(
+            let call = format!(
                 "await this.runtime.prompt<string>({}, z.string())",
                 prompt_lit
-            )
+            );
+            if any_untrusted {
+                format!("markUntrusted({})", call)
+            } else {
+                call
+            }
         }
     }
 }
@@ -821,6 +1213,56 @@ fn emit_string_template(
     out
 }
 
+fn emit_untrusted_template_call(checked: &CheckedProgram, parts: &[TemplatePart]) -> String {
+    let mut strings: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    let mut cur_lit = String::new();
+    for part in parts {
+        match part {
+            TemplatePart::Literal(t, _) => {
+                cur_lit.push_str(t);
+            }
+            TemplatePart::Expr(expr) => {
+                strings.push(ts_string_quote(&cur_lit));
+                cur_lit.clear();
+                values.push(emit_expr(checked, expr));
+            }
+        }
+    }
+    strings.push(ts_string_quote(&cur_lit));
+    format!(
+        "untrustedTemplate([{}], [{}])",
+        strings.join(", "),
+        values.join(", ")
+    )
+}
+
+fn emit_string_template_audit(
+    checked: &CheckedProgram,
+    parts: &[TemplatePart],
+    untrusted_flags: &[bool],
+) -> String {
+    let mut out = String::from("`");
+    for (idx, part) in parts.iter().enumerate() {
+        match part {
+            TemplatePart::Literal(t, _) => {
+                out.push_str(&escape_template_literal(t));
+            }
+            TemplatePart::Expr(expr) => {
+                let is_untrusted = untrusted_flags.get(idx).copied().unwrap_or(false);
+                let rendered = emit_expr(checked, expr);
+                if is_untrusted {
+                    out.push_str(&format!("${{{}}}", emit_audit_preview_expr(&rendered)));
+                } else {
+                    out.push_str(&format!("${{{}}}", rendered));
+                }
+            }
+        }
+    }
+    out.push('`');
+    out
+}
+
 fn escape_template_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -828,37 +1270,134 @@ fn escape_template_literal(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '`' => out.push_str("\\`"),
             '$' => out.push_str("\\$"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             _ => out.push(ch),
         }
     }
     out
 }
 
-fn ts_type(ty: &TypeExpr) -> String {
+fn ts_type(ty: &TypeExpr, checked: &CheckedProgram) -> String {
     match ty {
-        TypeExpr::Untrusted(inner, _) => format!("Untrusted<{}>", ts_type(inner)),
-        TypeExpr::Secret(inner, _) => ts_type(inner),
-        TypeExpr::List(inner, _) => format!("Array<{}>", ts_type(inner)),
+        TypeExpr::Untrusted(inner, _) => {
+            let rendered = ts_type(inner, checked);
+            if rendered.starts_with("Untrusted<") {
+                rendered
+            } else {
+                format!("Untrusted<{}>", rendered)
+            }
+        }
+        TypeExpr::Secret(inner, _) => match inner.as_ref() {
+            TypeExpr::Named(name, _) => match name.as_str() {
+                "string" => "string".to_string(),
+                "bool" => "boolean".to_string(),
+                "int" | "float" => "number".to_string(),
+                "void" => "void".to_string(),
+                other => other.to_string(),
+            },
+            other => ts_type(other, checked),
+        },
+        TypeExpr::List(inner, _) => format!("Array<{}>", ts_type(inner, checked)),
+        TypeExpr::Constrained(c) => match c.base.as_str() {
+            "string" => "string".to_string(),
+            "int" | "float" => "number".to_string(),
+            other => other.to_string(),
+        },
+        TypeExpr::Enum(e) => {
+            let union_parts: Vec<String> = extract_enum_variants_lossy(&e.variants)
+                .into_iter()
+                .map(|v| json_quote(&v))
+                .collect();
+            if union_parts.is_empty() {
+                "never".to_string()
+            } else {
+                union_parts.join(" | ")
+            }
+        }
         TypeExpr::Named(name, _) => match name.as_str() {
             "string" => "string".to_string(),
             "bool" => "boolean".to_string(),
             "int" | "float" => "number".to_string(),
             "void" => "void".to_string(),
-            other => other.to_string(),
+            other => {
+                if schema_is_untrusted(checked, other) {
+                    format!("Untrusted<{}>", other)
+                } else {
+                    other.to_string()
+                }
+            }
         },
     }
 }
 
-fn zod_type(ty: &TypeExpr) -> String {
+fn zod_type(ty: &TypeExpr, checked: &CheckedProgram) -> String {
     match ty {
-        TypeExpr::Untrusted(inner, _) | TypeExpr::Secret(inner, _) => zod_type(inner),
-        TypeExpr::List(inner, _) => format!("z.array({})", zod_type(inner)),
+        TypeExpr::Untrusted(inner, _) | TypeExpr::Secret(inner, _) => zod_type(inner, checked),
+        TypeExpr::List(inner, _) => format!("z.array({})", zod_type(inner, checked)),
+        TypeExpr::Constrained(c) => {
+            match extract_resolved_constraints_lossy(&c.base, &c.constraints) {
+                Some(ResolvedConstraints::Int { min, max }) => {
+                    let mut s = "z.number().int()".to_string();
+                    if let Some(m) = min {
+                        let _ = write!(&mut s, ".min({})", m);
+                    }
+                    if let Some(m) = max {
+                        let _ = write!(&mut s, ".max({})", m);
+                    }
+                    s
+                }
+                Some(ResolvedConstraints::Float { min, max }) => {
+                    let mut s = "z.number()".to_string();
+                    if let Some(m) = min {
+                        let _ = write!(&mut s, ".min({})", format_float(m));
+                    }
+                    if let Some(m) = max {
+                        let _ = write!(&mut s, ".max({})", format_float(m));
+                    }
+                    s
+                }
+                Some(ResolvedConstraints::String { min, max, pattern }) => {
+                    let mut s = "z.string()".to_string();
+                    if let Some(m) = min {
+                        let _ = write!(&mut s, ".min({})", m);
+                    }
+                    if let Some(m) = max {
+                        let _ = write!(&mut s, ".max({})", m);
+                    }
+                    if let Some(p) = pattern {
+                        // Always emit `new RegExp(<JS/JSON-escaped string>)` — never raw `/.../` regex literals.
+                        let _ = write!(&mut s, ".regex(new RegExp({}))", ts_string_quote(&p));
+                    }
+                    s
+                }
+                None => "z.unknown()".to_string(),
+            }
+        }
+        TypeExpr::Enum(e) => {
+            let mut s = String::from("z.enum([");
+            for (idx, v) in extract_enum_variants_lossy(&e.variants).iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&json_quote(v));
+            }
+            s.push_str("])");
+            s
+        }
         TypeExpr::Named(name, _) => match name.as_str() {
             "string" => "z.string()".to_string(),
             "bool" => "z.boolean()".to_string(),
             "int" => "z.number().int()".to_string(),
             "float" => "z.number()".to_string(),
-            other => format!("{}Schema", other),
+            other => {
+                if checked.schemas.contains_key(other) {
+                    format!("{}Schema", other)
+                } else {
+                    "z.record(z.string(), z.unknown())".to_string()
+                }
+            }
         },
     }
 }
@@ -908,6 +1447,30 @@ fn to_upper_snake(name: &str) -> String {
     out
 }
 
+/// Quotes a string for safe emission inside generated TypeScript/JavaScript source code.
+/// Escapes `"`, `\`, C0/DEL control chars, and JS line terminators `U+2028`/`U+2029`.
+/// Leaves `json_quote` strictly RFC 8259 / `JSON.stringify`-compatible for canonical JSON hashing.
+pub fn ts_string_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7F' || c == '\u{2028}' || c == '\u{2029}' => {
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 pub fn json_quote(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
@@ -920,11 +1483,31 @@ pub fn json_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ts_string_quote;
+
+    #[test]
+    fn ts_string_quote_escapes_js_controls_and_line_separators() {
+        assert_eq!(ts_string_quote("\"\\"), "\"\\\"\\\\\"");
+        assert_eq!(ts_string_quote("\n\r\t\x00\x1f\x7f"), "\"\\n\\r\\t\\u0000\\u001f\\u007f\"");
+        assert_eq!(ts_string_quote("a\u{2028}b\u{2029}c"), "\"a\\u2028b\\u2029c\"");
+        assert_eq!(
+            ts_string_quote("/; process.exit(1); //"),
+            "\"/; process.exit(1); //\""
+        );
+        assert_eq!(
+            ts_string_quote("\" + process.exit(1) + \""),
+            "\"\\\" + process.exit(1) + \\\"\""
+        );
+    }
 }

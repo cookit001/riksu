@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "riksu"
-version = "0.1.5"
+version = "0.2.0"
 
 [[package]]
 name = "riksu-wasm"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "riksu",
 ]

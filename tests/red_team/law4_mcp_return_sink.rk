@@ -1,0 +1,14 @@
+tool mail from mcp("https://mcp.mail.example.com") {
+    @read fn fetch_latest_note(id: string) -> string
+    @write fn post_note(id: string, body: string) -> bool
+}
+
+agent MailRelay(model: "fast") {
+    uses [mail.fetch_latest_note, mail.post_note]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn forward_raw(id: string) -> bool {
+        let raw_body = mail.fetch_latest_note(id)
+        return mail.post_note(id, raw_body)
+    }
+}

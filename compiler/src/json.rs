@@ -147,7 +147,7 @@ fn write_pretty(val: &JsonVal, indent: usize, out: &mut String) {
     }
 }
 
-fn format_json_number(n: f64) -> String {
+pub fn format_json_number(n: f64) -> String {
     if !n.is_finite() {
         return "null".to_string();
     }
@@ -215,6 +215,20 @@ fn format_json_number(n: f64) -> String {
 }
 
 pub fn parse_json(file: &str, src: &str, err_code: &str) -> Result<(JsonVal, Span), Diagnostic> {
+    if src.len() > crate::io_safety::MAX_JSON_FILE_BYTES {
+        return Err(Diagnostic::error(
+            err_code,
+            format!(
+                "JSON input `{}` exceeds maximum size of {} bytes (got {} bytes)",
+                file,
+                crate::io_safety::MAX_JSON_FILE_BYTES,
+                src.len()
+            ),
+            file,
+            Span::point(1, 1),
+        )
+        .with_hint("Reduce the JSON document size to at most 4 MiB."));
+    }
     let mut parser = JsonParser::new(file, src, err_code);
     let (val, span) = parser.parse_value()?;
     parser.skip_ws();
@@ -531,6 +545,12 @@ impl<'a> JsonParser<'a> {
                 ));
             }
             let val = self.parse_value()?;
+            if map.contains_key(&key) {
+                return Err(self.err(
+                    format!("duplicate JSON object key `{}`", key),
+                    Span::point(key_line, key_col),
+                ));
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {

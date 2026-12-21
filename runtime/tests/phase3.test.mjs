@@ -20,8 +20,10 @@ import {
   canonicalJson,
   computeMcpSpecHash,
   createSecret,
+  isUntrustedBox,
   loadMcpLockfile,
   providers,
+  sanitize,
 } from "../dist/index.js";
 import { loadDotEnv, resolveMethodArgs } from "../dist/run-cli.js";
 
@@ -391,7 +393,7 @@ try {
 
       // Verify static Rust mcpSha256 matches TS computeMcpSpecHash byte-for-byte
       const staticLockPath = path.join(tmpDir, "static.lock");
-      execFileSync(riksuBin, ["lock", rkPath, "--out", staticLockPath], {
+      execFileSync(riksuBin, ["lock", rkPath, "--out", staticLockPath, "--allow-outside-workspace"], {
         cwd: repoRoot,
         encoding: "utf8",
       });
@@ -411,7 +413,7 @@ try {
       const liveLockPath = path.join(tmpDir, "live.lock");
       const liveOkRes = await runCommandAsync(
         riksuBin,
-        ["lock", rkPath, "--live", "--out", liveLockPath],
+        ["lock", rkPath, "--live", "--out", liveLockPath, "--allow-outside-workspace"],
         { cwd: repoRoot },
       );
       assert.equal(liveOkRes.status, 0, liveOkRes.stderr);
@@ -462,7 +464,7 @@ try {
       );
       const missingRes = await runCommandAsync(
         riksuBin,
-        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "missing.lock")],
+        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "missing.lock"), "--allow-outside-workspace"],
         { cwd: repoRoot },
       );
       assert.notEqual(missingRes.status, 0);
@@ -471,7 +473,7 @@ try {
       mode = "write_omits_destructive";
       const writeLaw3Res = await runCommandAsync(
         riksuBin,
-        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "bad_write.lock")],
+        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "bad_write.lock"), "--allow-outside-workspace"],
         { cwd: repoRoot },
       );
       assert.notEqual(writeLaw3Res.status, 0);
@@ -480,7 +482,7 @@ try {
       mode = "read_omits_readonly";
       const readLaw3Res = await runCommandAsync(
         riksuBin,
-        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "bad_read.lock")],
+        ["lock", rkPath, "--live", "--out", path.join(tmpDir, "bad_read.lock"), "--allow-outside-workspace"],
         { cwd: repoRoot },
       );
       assert.notEqual(readLaw3Res.status, 0);
@@ -690,7 +692,16 @@ try {
       { REAL_SECRET: "sk-live-999" },
       (w) => warnings.push(w),
     );
-    assert.equal(String(resolved[0]), "$env:REAL_SECRET", "$env: must NOT expand on untrusted param");
+    assert.equal(isUntrustedBox(resolved[0]), true);
+    assert.throws(
+      () => String(resolved[0]),
+      (err) => err instanceof RiksuError && err.code === "UNTRUSTED_DATA_COERCION_ERROR",
+    );
+    assert.equal(
+      sanitize(resolved[0], (v) => v),
+      "$env:REAL_SECRET",
+      "$env: must NOT expand on untrusted param",
+    );
     assert.equal(JSON.stringify(resolved[1]), '"[REDACTED]"');
     assert.equal(warnings.length, 0);
 

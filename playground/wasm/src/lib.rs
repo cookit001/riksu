@@ -1,6 +1,7 @@
 use riksu::checker::{AstSummary, TaintEdge, TaintNode};
 use riksu::codegen::typescript::json_quote;
 use riksu::diagnostics::Diagnostic;
+use riksu::io_safety::{MAX_JSON_FILE_BYTES, MAX_SOURCE_FILE_BYTES};
 use riksu::lockfile::generate_lockfile;
 use riksu::{
     check_source, compile_source_checked, inspect_taint_graph_source, verify_lockfile_source,
@@ -8,10 +9,57 @@ use riksu::{
 
 #[no_mangle]
 pub extern "C" fn alloc(len: usize) -> *mut u8 {
+    if len == 0 || len > MAX_JSON_FILE_BYTES {
+        return std::ptr::null_mut();
+    }
     let mut buf = vec![0u8; len];
     let ptr = buf.as_mut_ptr();
     std::mem::forget(buf);
     ptr
+}
+
+enum WasmSliceError {
+    TooLarge { len: usize, limit: usize },
+    NullPointer,
+    AddressOverflow,
+}
+
+impl WasmSliceError {
+    fn message(&self, label: &str) -> String {
+        match self {
+            WasmSliceError::TooLarge { len, limit } => {
+                format!(
+                    "{} input exceeds maximum size of {} bytes (got {} bytes)",
+                    label, limit, len
+                )
+            }
+            WasmSliceError::NullPointer => format!("null {} pointer", label),
+            WasmSliceError::AddressOverflow => format!("{} pointer/length overflow", label),
+        }
+    }
+}
+
+/// Converts a WASM FFI `(ptr, len)` pair into a byte slice safely.
+/// Returns `&[]` immediately when `len == 0` without calling `slice::from_raw_parts`
+/// (avoiding Rust UB if a caller passes null with length 0).
+unsafe fn safe_wasm_bytes<'a>(
+    ptr: *const u8,
+    len: usize,
+    limit: usize,
+) -> Result<&'a [u8], WasmSliceError> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if len > limit {
+        return Err(WasmSliceError::TooLarge { len, limit });
+    }
+    if ptr.is_null() {
+        return Err(WasmSliceError::NullPointer);
+    }
+    if (ptr as usize).checked_add(len).is_none() {
+        return Err(WasmSliceError::AddressOverflow);
+    }
+    Ok(std::slice::from_raw_parts(ptr, len))
 }
 
 #[no_mangle]
@@ -75,6 +123,13 @@ fn compile_utf8_error_json(msg: &str) -> String {
 }
 
 pub fn check_source_json(source: &str) -> String {
+    if source.len() > MAX_SOURCE_FILE_BYTES {
+        return utf8_error_json(&format!(
+            "source input exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_SOURCE_FILE_BYTES,
+            source.len()
+        ));
+    }
     match check_source("playground.rk", source) {
         Ok(_) => "{\"ok\":true,\"diagnostics\":[]}".to_string(),
         Err(diags) => format!(
@@ -85,6 +140,13 @@ pub fn check_source_json(source: &str) -> String {
 }
 
 pub fn compile_source_json(source: &str) -> String {
+    if source.len() > MAX_SOURCE_FILE_BYTES {
+        return compile_utf8_error_json(&format!(
+            "source input exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_SOURCE_FILE_BYTES,
+            source.len()
+        ));
+    }
     match compile_source_checked("playground.rk", source) {
         Ok((checked, output)) => {
             let lockfile = generate_lockfile(&checked);
@@ -307,6 +369,20 @@ fn edges_to_json(edges: &[TaintEdge]) -> String {
 }
 
 pub fn verify_mcp_lock_json(source: &str, lock_json: &str) -> String {
+    if source.len() > MAX_SOURCE_FILE_BYTES {
+        return verify_lock_error_json(&format!(
+            "source input exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_SOURCE_FILE_BYTES,
+            source.len()
+        ));
+    }
+    if lock_json.len() > MAX_JSON_FILE_BYTES {
+        return verify_lock_error_json(&format!(
+            "lockfile input exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_JSON_FILE_BYTES,
+            lock_json.len()
+        ));
+    }
     match verify_lockfile_source("playground.rk", source, lock_json) {
         Ok(ver) => {
             let mut hashes_json = String::from("{");
@@ -334,6 +410,13 @@ pub fn verify_mcp_lock_json(source: &str, lock_json: &str) -> String {
 }
 
 pub fn inspect_taint_graph_json(source: &str) -> String {
+    if source.len() > MAX_SOURCE_FILE_BYTES {
+        return inspect_error_json(&format!(
+            "source input exceeds maximum size of {} bytes (got {} bytes)",
+            MAX_SOURCE_FILE_BYTES,
+            source.len()
+        ));
+    }
     let report = inspect_taint_graph_source("playground.rk", source);
     format!(
         "{{\"ok\":{},\"diagnostics\":{},\"astSummary\":{},\"nodes\":{},\"edges\":{}}}",
@@ -352,18 +435,18 @@ pub unsafe extern "C" fn wasm_verify_mcp_lock(
     lock_ptr: *const u8,
     lock_len: usize,
 ) -> u64 {
-    if source_ptr.is_null() {
-        return pack_string(verify_lock_error_json("null source pointer"));
-    }
-    if lock_ptr.is_null() {
-        return pack_string(verify_lock_error_json("null lockfile pointer"));
-    }
-    let src_slice = std::slice::from_raw_parts(source_ptr, source_len);
+    let src_slice = match safe_wasm_bytes(source_ptr, source_len, MAX_SOURCE_FILE_BYTES) {
+        Ok(s) => s,
+        Err(e) => return pack_string(verify_lock_error_json(&e.message("source"))),
+    };
     let source = match std::str::from_utf8(src_slice) {
         Ok(s) => s,
         Err(_) => return pack_string(verify_lock_error_json("invalid UTF-8 source input")),
     };
-    let lock_slice = std::slice::from_raw_parts(lock_ptr, lock_len);
+    let lock_slice = match safe_wasm_bytes(lock_ptr, lock_len, MAX_JSON_FILE_BYTES) {
+        Ok(s) => s,
+        Err(e) => return pack_string(verify_lock_error_json(&e.message("lockfile"))),
+    };
     let lock_json = match std::str::from_utf8(lock_slice) {
         Ok(s) => s,
         Err(_) => return pack_string(verify_lock_error_json("invalid UTF-8 lockfile input")),
@@ -374,10 +457,10 @@ pub unsafe extern "C" fn wasm_verify_mcp_lock(
 
 #[no_mangle]
 pub unsafe extern "C" fn wasm_inspect_taint_graph(ptr: *const u8, len: usize) -> u64 {
-    if ptr.is_null() {
-        return pack_string(inspect_error_json("null source pointer"));
-    }
-    let slice = std::slice::from_raw_parts(ptr, len);
+    let slice = match safe_wasm_bytes(ptr, len, MAX_SOURCE_FILE_BYTES) {
+        Ok(s) => s,
+        Err(e) => return pack_string(inspect_error_json(&e.message("source"))),
+    };
     let source = match std::str::from_utf8(slice) {
         Ok(s) => s,
         Err(_) => return pack_string(inspect_error_json("invalid UTF-8 input")),
@@ -388,10 +471,10 @@ pub unsafe extern "C" fn wasm_inspect_taint_graph(ptr: *const u8, len: usize) ->
 
 #[no_mangle]
 pub unsafe extern "C" fn wasm_check_source(ptr: *const u8, len: usize) -> u64 {
-    if ptr.is_null() {
-        return pack_string(utf8_error_json("null source pointer"));
-    }
-    let slice = std::slice::from_raw_parts(ptr, len);
+    let slice = match safe_wasm_bytes(ptr, len, MAX_SOURCE_FILE_BYTES) {
+        Ok(s) => s,
+        Err(e) => return pack_string(utf8_error_json(&e.message("source"))),
+    };
     let source = match std::str::from_utf8(slice) {
         Ok(s) => s,
         Err(_) => return pack_string(utf8_error_json("invalid UTF-8 input")),
@@ -402,10 +485,10 @@ pub unsafe extern "C" fn wasm_check_source(ptr: *const u8, len: usize) -> u64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn wasm_compile_source(ptr: *const u8, len: usize) -> u64 {
-    if ptr.is_null() {
-        return pack_string(compile_utf8_error_json("null source pointer"));
-    }
-    let slice = std::slice::from_raw_parts(ptr, len);
+    let slice = match safe_wasm_bytes(ptr, len, MAX_SOURCE_FILE_BYTES) {
+        Ok(s) => s,
+        Err(e) => return pack_string(compile_utf8_error_json(&e.message("source"))),
+    };
     let source = match std::str::from_utf8(slice) {
         Ok(s) => s,
         Err(_) => return pack_string(compile_utf8_error_json("invalid UTF-8 input")),
@@ -553,5 +636,89 @@ agent NoBudgetAgent(model: "fast") {
         assert!(fixed.contains("\"kind\":\"sanitized\""));
         assert!(fixed.contains("\"kind\":\"sanitized_flow\""));
         assert!(!fixed.contains("\"kind\":\"blocked_edge\""));
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn unpack_and_free(packed: u64) -> String {
+        let ptr = (packed >> 32) as *mut u8;
+        let len = (packed & 0xFFFF_FFFF) as usize;
+        let bytes = Vec::from_raw_parts(ptr, len, len);
+        String::from_utf8(bytes).expect("valid UTF-8 result")
+    }
+
+    #[test]
+    fn v020_wave4a1_wasm_alloc_cap_null_zero_and_oversize_guards() {
+        assert!(alloc(0).is_null(), "alloc(0) must return null");
+        assert!(
+            alloc(MAX_JSON_FILE_BYTES + 1).is_null(),
+            "alloc over MAX_JSON_FILE_BYTES must return null"
+        );
+        let ok_ptr = alloc(16);
+        assert!(!ok_ptr.is_null(), "alloc(16) must succeed");
+        unsafe { dealloc(ok_ptr, 16) };
+
+        // len == 0 with null ptr must return &[] without calling slice::from_raw_parts (no UB).
+        let empty = unsafe { safe_wasm_bytes(std::ptr::null(), 0, MAX_SOURCE_FILE_BYTES) };
+        assert!(matches!(empty, Ok(s) if s.is_empty()));
+
+        // Non-zero len with null ptr must fail cleanly.
+        let null_err = unsafe { safe_wasm_bytes(std::ptr::null(), 8, MAX_SOURCE_FILE_BYTES) };
+        assert!(matches!(null_err, Err(WasmSliceError::NullPointer)));
+
+        // Oversized length rejected before touching pointer / UTF-8 / lexer.
+        let big_src_err =
+            unsafe { safe_wasm_bytes(std::ptr::null(), MAX_SOURCE_FILE_BYTES + 1, MAX_SOURCE_FILE_BYTES) };
+        assert!(matches!(big_src_err, Err(WasmSliceError::TooLarge { .. })));
+
+        let big_lock_err =
+            unsafe { safe_wasm_bytes(std::ptr::null(), MAX_JSON_FILE_BYTES + 1, MAX_JSON_FILE_BYTES) };
+        assert!(matches!(big_lock_err, Err(WasmSliceError::TooLarge { .. })));
+
+        // Pointer + length overflow rejected before slice::from_raw_parts.
+        let overflow_ptr = (usize::MAX - 4) as *const u8;
+        let overflow_err = unsafe { safe_wasm_bytes(overflow_ptr, 16, MAX_SOURCE_FILE_BYTES) };
+        assert!(matches!(overflow_err, Err(WasmSliceError::AddressOverflow)));
+
+        // High-level JSON wrappers handle empty input and reject oversized strings without echoing body.
+        assert!(check_source_json("").contains("\"ok\":true"));
+        assert!(compile_source_json("").contains("\"ok\":true"));
+        assert!(inspect_taint_graph_json("").contains("\"ok\":true"));
+        assert!(verify_mcp_lock_json("", "").contains("\"code\":\"E010\""));
+
+        let huge_rk = "a".repeat(MAX_SOURCE_FILE_BYTES + 1);
+        let check_big = check_source_json(&huge_rk);
+        assert!(check_big.contains("exceeds maximum size"));
+        assert!(check_big.len() < 512, "error JSON must not echo oversized source");
+
+        let huge_lock = " ".repeat(MAX_JSON_FILE_BYTES + 1);
+        let lock_big = verify_mcp_lock_json("", &huge_lock);
+        assert!(lock_big.contains("exceeds maximum size"));
+        assert!(lock_big.len() < 512, "error JSON must not echo oversized lockfile");
+
+        // Full packed-u64 ABI round-trip runs on 32-bit targets (wasm32); on 64-bit native hosts
+        // pack_string truncates 64-bit pointers (covered end-to-end via loadRiksuWasm in Node).
+        #[cfg(target_pointer_width = "32")]
+        {
+            let check_empty = unsafe { unpack_and_free(wasm_check_source(std::ptr::null(), 0)) };
+            assert!(check_empty.contains("\"ok\":true"));
+            let big_src_abi = unsafe {
+                unpack_and_free(wasm_compile_source(
+                    std::ptr::null(),
+                    MAX_SOURCE_FILE_BYTES + 1,
+                ))
+            };
+            assert!(big_src_abi.contains("exceeds maximum size"));
+            assert!(big_src_abi.contains("\"code\":\"E001\""));
+            let big_lock_abi = unsafe {
+                unpack_and_free(wasm_verify_mcp_lock(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    MAX_JSON_FILE_BYTES + 1,
+                ))
+            };
+            assert!(big_lock_abi.contains("exceeds maximum size"));
+            assert!(big_lock_abi.contains("\"code\":\"E010\""));
+        }
     }
 }

@@ -20,7 +20,13 @@ function getCompiler(): Promise<RiksuWasmCompiler> {
 
 self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
   const msg = event.data;
-  if (!msg || (msg.type !== "compile" && msg.type !== "verifyLock" && msg.type !== "inspectGraph")) {
+  if (
+    !msg ||
+    (msg.type !== "compile" &&
+      msg.type !== "verifyLock" &&
+      msg.type !== "inspectGraph" &&
+      msg.type !== "checkRegex")
+  ) {
     return;
   }
 
@@ -60,6 +66,24 @@ self.addEventListener("message", async (event: MessageEvent<WorkerRequest>) => {
           diagnostics: raw.diagnostics,
         },
         durationMs,
+      };
+      self.postMessage(response);
+      return;
+    }
+
+    if (msg.type === "checkRegex") {
+      const synthetic = `schema __RegexProbe {\n    v: string(min: 1, max: 64, pattern: ${JSON.stringify(msg.pattern)})\n}\n`;
+      const raw = compiler.checkSource(synthetic);
+      const durationMs = performance.now() - start;
+      const response: WorkerResponse = {
+        type: "checkRegexResult",
+        requestId: msg.requestId,
+        result: {
+          pattern: msg.pattern,
+          ok: raw.ok,
+          diagnostics: raw.diagnostics,
+          durationMs,
+        },
       };
       self.postMessage(response);
       return;

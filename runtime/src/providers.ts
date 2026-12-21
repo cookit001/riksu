@@ -1,6 +1,12 @@
 import type { BudgetGuard } from "./budget.js";
 import { RiksuError, formatFetchError } from "./errors.js";
 import {
+  MAX_HTTP_ERROR_RESPONSE_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  createRequestTimeoutController,
+  readBoundedResponseText,
+} from "./http.js";
+import {
   MockLlmProvider,
   type LlmProvider,
   type LlmRequest,
@@ -13,6 +19,7 @@ import {
   type CascadeTier,
   type CascadeTierKind,
 } from "./cascade.js";
+import { safeJsonParse, scrubSecretStrings } from "./security.js";
 
 export interface ModelPricing {
   inputPer1M: number;
@@ -30,21 +37,24 @@ export const ZERO_LOCAL_PRICING: ModelPricing = {
   outputPer1M: 0,
 };
 
-export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = {
-  "gemini-3.5-flash-lite": { inputPer1M: 0.1, outputPer1M: 0.4 },
-  "gemini-2.5-flash": { inputPer1M: 0.15, outputPer1M: 0.6 },
-  "gemini-2.5-pro": { inputPer1M: 1.25, outputPer1M: 10.0 },
-  "gemini-2.0-flash": { inputPer1M: 0.1, outputPer1M: 0.4 },
-  "gpt-4o-mini": { inputPer1M: 0.15, outputPer1M: 0.6 },
-  "gpt-4o": { inputPer1M: 2.5, outputPer1M: 10.0 },
-  "gpt-4.1-mini": { inputPer1M: 0.4, outputPer1M: 1.6 },
-  "gpt-4.1": { inputPer1M: 2.0, outputPer1M: 8.0 },
-  "o3-mini": { inputPer1M: 1.1, outputPer1M: 4.4 },
-  "claude-3-5-haiku": { inputPer1M: 0.8, outputPer1M: 4.0 },
-  "claude-3-5-sonnet": { inputPer1M: 3.0, outputPer1M: 15.0 },
-  "claude-sonnet-4-5": { inputPer1M: 3.0, outputPer1M: 15.0 },
-  "claude-opus-4": { inputPer1M: 15.0, outputPer1M: 75.0 },
-};
+export const MODEL_PRICING_USD_PER_1M: Record<string, ModelPricing> = Object.assign(
+  Object.create(null) as Record<string, ModelPricing>,
+  {
+    "gemini-3.5-flash-lite": { inputPer1M: 0.1, outputPer1M: 0.4 },
+    "gemini-2.5-flash": { inputPer1M: 0.15, outputPer1M: 0.6 },
+    "gemini-2.5-pro": { inputPer1M: 1.25, outputPer1M: 10.0 },
+    "gemini-2.0-flash": { inputPer1M: 0.1, outputPer1M: 0.4 },
+    "gpt-4o-mini": { inputPer1M: 0.15, outputPer1M: 0.6 },
+    "gpt-4o": { inputPer1M: 2.5, outputPer1M: 10.0 },
+    "gpt-4.1-mini": { inputPer1M: 0.4, outputPer1M: 1.6 },
+    "gpt-4.1": { inputPer1M: 2.0, outputPer1M: 8.0 },
+    "o3-mini": { inputPer1M: 1.1, outputPer1M: 4.4 },
+    "claude-3-5-haiku": { inputPer1M: 0.8, outputPer1M: 4.0 },
+    "claude-3-5-sonnet": { inputPer1M: 3.0, outputPer1M: 15.0 },
+    "claude-sonnet-4-5": { inputPer1M: 3.0, outputPer1M: 15.0 },
+    "claude-opus-4": { inputPer1M: 15.0, outputPer1M: 75.0 },
+  },
+);
 
 export interface ProviderHttpErrorOptions {
   status?: number;
@@ -86,7 +96,9 @@ export function resolveModelPricing(
     return ZERO_LOCAL_PRICING;
   }
   const normalized = model.trim().toLowerCase();
-  const exact = MODEL_PRICING_USD_PER_1M[normalized];
+  const exact = Object.prototype.hasOwnProperty.call(MODEL_PRICING_USD_PER_1M, normalized)
+    ? MODEL_PRICING_USD_PER_1M[normalized]
+    : undefined;
   if (exact) {
     return exact;
   }
@@ -185,6 +197,14 @@ export interface BackoffFetchOptions {
   httpRetries?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  redactedSecrets?: readonly string[];
+}
+
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&](?:key|api_key|apikey|token|access_token)=)[^&\s"']+/gi;
+
+function scrubProviderText(text: string, secrets?: readonly string[]): string {
+  return scrubSecretStrings(text, secrets).replace(SENSITIVE_QUERY_PARAM_RE, "$1[REDACTED]");
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -232,17 +252,28 @@ export async function fetchJsonWithBackoff(
 
   for (let attempt = 0; attempt <= httpRetries; attempt += 1) {
     try {
-      const response = await fetch(url, {
-        ...init,
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-
-      const bodyText = await response.text();
+      const { controller, cleanup } = createRequestTimeoutController(
+        timeoutMs,
+        init.signal ?? undefined,
+      );
+      let response: Response;
+      let bodyText: string;
+      try {
+        response = await fetch(url, {
+          ...init,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const maxBytes = response.ok ? MAX_HTTP_RESPONSE_BYTES : MAX_HTTP_ERROR_RESPONSE_BYTES;
+        bodyText = await readBoundedResponseText(response, maxBytes, controller);
+      } finally {
+        cleanup();
+      }
       if (!response.ok) {
         const retryable = isRetryableStatus(response.status);
+        const safeBody = scrubProviderText(bodyText.slice(0, 300), options.redactedSecrets);
         const err = new ProviderHttpError(
-          `${options.provider} (${options.model}) returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`,
+          `${options.provider} (${options.model}) returned HTTP ${response.status}: ${safeBody}`,
           {
             status: response.status,
             retryable,
@@ -263,7 +294,7 @@ export async function fetchJsonWithBackoff(
 
       let parsed: unknown;
       try {
-        parsed = JSON.parse(bodyText);
+        parsed = safeJsonParse(bodyText);
       } catch (parseErr) {
         throw new ProviderHttpError(
           `${options.provider} (${options.model}) returned non-JSON response body`,
@@ -294,8 +325,18 @@ export async function fetchJsonWithBackoff(
           throw err;
         }
         lastError = err;
+      } else if (err instanceof RiksuError && err.code === "RESPONSE_TOO_LARGE") {
+        throw new ProviderHttpError(
+          `${options.provider} (${options.model}) response rejected: ${scrubProviderText(err.message, options.redactedSecrets)}`,
+          {
+            retryable: false,
+            provider: options.provider,
+            model: options.model,
+            cause: err,
+          },
+        );
       } else {
-        const msg = formatFetchError(err);
+        const msg = scrubProviderText(formatFetchError(err), options.redactedSecrets);
         const isRedirect = msg.toLowerCase().includes("redirect");
         const wrapped = new ProviderHttpError(
           `${options.provider} (${options.model}) request failed: ${msg}`,
@@ -486,6 +527,7 @@ export class OpenAiProvider implements LlmProvider {
         model,
         timeoutMs: this.timeoutMs,
         httpRetries: this.httpRetries,
+        redactedSecrets: this.apiKey ? [this.apiKey] : undefined,
       },
     );
 
@@ -570,6 +612,7 @@ export class GeminiProvider implements LlmProvider {
         model,
         timeoutMs: this.timeoutMs,
         httpRetries: this.httpRetries,
+        redactedSecrets: this.apiKey ? [this.apiKey] : undefined,
       },
     );
 
@@ -658,6 +701,7 @@ export class AnthropicProvider implements LlmProvider {
         model,
         timeoutMs: this.timeoutMs,
         httpRetries: this.httpRetries,
+        redactedSecrets: this.apiKey ? [this.apiKey] : undefined,
       },
     );
 

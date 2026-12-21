@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -7,13 +7,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   AnthropicProvider,
   ApprovalManager,
   BudgetGuard,
   GeminiProvider,
+  McpClient,
   McpToolError,
   OpenAiProvider,
   ProviderHttpError,
@@ -25,10 +26,13 @@ import {
   approvals,
   canonicalJson,
   canonicalMcpSpecSignature,
+  canonicalTypeToJsonSchema,
+  computeMcpFunctionHash,
   computeMcpSpecHash,
   createSecret,
   fetchJsonWithBackoff,
   fetchMcpToolsList,
+  formatCanonicalParams,
   non_empty_text,
   parseMcpLockfile,
   postMcpJsonRpc,
@@ -37,6 +41,7 @@ import {
   revealSecret,
   strip_tags,
   wrapUntrusted,
+  z,
 } from "../dist/index.js";
 import { findMethodName, resolveMethodArgs } from "../dist/run-cli.js";
 import { loadRiksuWasm } from "../../playground/riksu-wasm.js";
@@ -259,7 +264,7 @@ try {
       `tool parity from mcp("https://mcp.example.com") {\n  @read fn check_item(id: string) -> bool\n}\n`,
       "utf8",
     );
-    execFileSync(riksuBin, ["lock", rkPath, "--out", lockPath], { cwd: repoRoot, encoding: "utf8" });
+    execFileSync(riksuBin, ["lock", rkPath, "--out", lockPath, "--allow-outside-workspace"], { cwd: repoRoot, encoding: "utf8" });
     const lock = parseMcpLockfile(await readFile(lockPath, "utf8"));
     const fnSpec = lock.tools.parity.functions.check_item;
     assert.equal(
@@ -675,6 +680,432 @@ try {
     assert.equal(compiled.ok, true);
 
     console.log("[Wave 2 - F-21, F-22/23, DX, WASM] Verified trace cycles, CLI guards, Gemini 3.5 Flash-Lite, cause formatting, & WASM");
+  }
+
+  // =========================================================================
+  // 9. v0.2.0 Wave 4A-2 — Constrained Param Lockfile Parity & Runtime Bounds
+  // =========================================================================
+  {
+    const rkBoundedPath = path.join(tmpDir, "bounded.rk");
+    const lockBoundedPath = path.join(tmpDir, "bounded.lock");
+    await writeFile(
+      rkBoundedPath,
+      [
+        `tool billing from mcp("https://mcp.billing.example.com") {`,
+        `  @write fn charge(`,
+        `    id: Untrusted<string(pattern: "^inv_[0-9]+$", max: 64, min: 4)>,`,
+        `    amount: int(max: 50000, min: 1),`,
+        `    rate: float(max: 99.5, min: 0.0),`,
+        `    currency: enum("USD", "EUR")`,
+        `  ) -> bool`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    execFileSync(riksuBin, ["lock", rkBoundedPath, "--out", lockBoundedPath, "--allow-outside-workspace"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const boundedLock = parseMcpLockfile(await readFile(lockBoundedPath, "utf8"));
+    const fnSpec = boundedLock.tools.billing.functions.charge;
+
+    const tsParams = formatCanonicalParams([
+      {
+        name: "id",
+        type: {
+          wrapper: "Untrusted",
+          inner: { base: "string", min: 4, max: 64, pattern: "^inv_[0-9]+$" },
+        },
+      },
+      { name: "amount", type: { base: "int", min: 1, max: 50000 } },
+      { name: "rate", type: { base: "float", min: 0, max: 99.5 } },
+      { name: "currency", type: { base: "enum", variants: ["USD", "EUR"] } },
+    ]);
+    assert.equal(fnSpec.params, tsParams);
+    assert.equal(
+      fnSpec.sha256,
+      computeMcpFunctionHash(
+        "https://mcp.billing.example.com",
+        "charge",
+        "write",
+        tsParams,
+        "bool",
+        "",
+      ),
+    );
+
+    const tsInputSchema = {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        amount: { type: "integer" },
+        rate: { type: "number" },
+        currency: { type: "string" },
+      },
+      required: ["id", "amount", "rate", "currency"],
+    };
+    assert.deepEqual(fnSpec.inputSchema, tsInputSchema);
+    assert.deepEqual(
+      fnSpec.inputSchema.properties.id,
+      canonicalTypeToJsonSchema({
+        wrapper: "Untrusted",
+        inner: { base: "string", min: 4, max: 64, pattern: "^inv_[0-9]+$" },
+      }),
+    );
+    assert.deepEqual(
+      fnSpec.inputSchema.properties.amount,
+      canonicalTypeToJsonSchema({ base: "int", min: 1, max: 50000 }),
+    );
+    assert.deepEqual(
+      fnSpec.inputSchema.properties.rate,
+      canonicalTypeToJsonSchema({ base: "float", min: 0, max: 99.5 }),
+    );
+    assert.deepEqual(
+      fnSpec.inputSchema.properties.currency,
+      canonicalTypeToJsonSchema({ base: "enum", variants: ["USD", "EUR"] }),
+    );
+    assert.equal(
+      fnSpec.mcpSha256,
+      computeMcpSpecHash("https://mcp.billing.example.com", {
+        name: "charge",
+        description: fnSpec.description,
+        inputSchema: tsInputSchema,
+        annotations: fnSpec.annotations,
+      }),
+    );
+
+    // Runtime Zod parameter bounds validation in McpClient
+    const client = new McpClient("https://mcp.billing.example.com", {
+      allowList: ["charge"],
+      definitions: {
+        charge: {
+          riskTier: "write",
+          inputSchema: z.object({
+            id: z.string().min(4).max(64).regex(new RegExp("^inv_[0-9]+$")),
+            amount: z.number().int().min(1).max(50000),
+            rate: z.number().min(0).max(99.5),
+            currency: z.enum(["USD", "EUR"]),
+          }),
+        },
+      },
+      handlers: {
+        charge: () => true,
+      },
+    });
+    assert.equal(
+      await client.call("charge", { id: "inv_42", amount: 100, rate: 5.5, currency: "USD" }),
+      true,
+    );
+    for (const badArgs of [
+      { id: "bad", amount: 100, rate: 5.5, currency: "USD" },
+      { id: "inv_42", amount: 0, rate: 5.5, currency: "USD" },
+      { id: "inv_42", amount: 100, rate: 100.1, currency: "USD" },
+      { id: "inv_42", amount: 100, rate: 5.5, currency: "JPY" },
+    ]) {
+      await assert.rejects(
+        () => client.call("charge", badArgs),
+        (err) => err instanceof McpToolError && err.code === "MCP_INPUT_VALIDATION_FAILED",
+      );
+    }
+
+    console.log("[Wave 4A-2] Verified constrained param lockfile parity & runtime Zod bounds");
+  }
+
+  // =========================================================================
+  // 10. v0.2.0 Wave 4A-2.1 — Live Lockfile Separation, Safe-Regex & tsc
+  // =========================================================================
+  {
+    const runAsync = (cmd, args, opts = {}) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(cmd, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d) => {
+          stdout += d;
+        });
+        child.stderr.on("data", (d) => {
+          stderr += d;
+        });
+        child.on("error", reject);
+        child.on("close", (code) => resolve({ status: code, stdout, stderr }));
+      });
+
+    // 10a. Live mock MCP server advertising unconstrained `{ type: "number" }` passes `riksu.lock`
+    // (`mcpSha256`) when `.rk` tightens `amount` to `float(min: 0.01, max: 500.0)`.
+    let liveToolsCallCount = 0;
+    const remoteRefundTool = {
+      name: "refund",
+      description: "Issue a Stripe refund",
+      inputSchema: {
+        type: "object",
+        properties: {
+          amount: { type: "number" },
+        },
+        required: ["amount"],
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+      },
+    };
+    const liveServer = await startServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) {
+        body += chunk;
+      }
+      const rpc = JSON.parse(body);
+      res.writeHead(200, { "content-type": "application/json" });
+      if (rpc.method === "tools/list") {
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { tools: [remoteRefundTool] },
+          }),
+        );
+        return;
+      }
+      if (rpc.method === "tools/call") {
+        liveToolsCallCount += 1;
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { structuredContent: { refunded: true, amount: rpc.params.arguments.amount } },
+          }),
+        );
+        return;
+      }
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "unknown" } }));
+    });
+    try {
+      const mcpUrl = `${liveServer.baseUrl}/mcp`;
+      const rkLivePath = path.join(tmpDir, "tightened_live.rk");
+      const lockLivePath = path.join(tmpDir, "tightened_live.lock");
+      await writeFile(
+        rkLivePath,
+        `tool stripe from mcp("${mcpUrl}") {\n  @write fn refund(amount: float(min: 0.01, max: 500.0)) -> bool\n}\n`,
+        "utf8",
+      );
+      const lockRes = await runAsync(riksuBin, ["lock", rkLivePath, "--live", "--out", lockLivePath, "--allow-outside-workspace"], {
+        cwd: repoRoot,
+      });
+      assert.equal(lockRes.status, 0, `riksu lock --live failed: ${lockRes.stderr}`);
+      const liveLock = parseMcpLockfile(await readFile(lockLivePath, "utf8"));
+      const lockedFn = liveLock.tools.stripe.functions.refund;
+      assert.equal(lockedFn.params, "amount:float(min:0.01,max:500)");
+      assert.deepEqual(lockedFn.inputSchema, remoteRefundTool.inputSchema);
+      assert.equal(lockedFn.mcpSha256, computeMcpSpecHash(mcpUrl, remoteRefundTool));
+
+      const liveClient = new McpClient(mcpUrl, {
+        allowList: ["refund"],
+        lockfile: liveLock,
+        definitions: {
+          refund: {
+            riskTier: "write",
+            inputSchema: z.object({ amount: z.number().min(0.01).max(500.0) }),
+          },
+        },
+      });
+      await assert.rejects(
+        () => liveClient.call("refund", { amount: 500.01 }),
+        (err) => err instanceof McpToolError && err.code === "MCP_INPUT_VALIDATION_FAILED",
+      );
+      assert.equal(liveToolsCallCount, 0, "out-of-bounds call must fail locally before tools/call");
+
+      const okRes = await liveClient.call("refund", { amount: 250.0 });
+      assert.deepEqual(okRes, { refunded: true, amount: 250.0 });
+      assert.equal(liveToolsCallCount, 1);
+
+      // Static lockfile verification against live-synced lockfile:
+      // 1) Clean live-synced lockfile passes when local handler is attached.
+      const staticOkClient = new McpClient(mcpUrl, {
+        allowList: ["refund"],
+        lockfile: liveLock,
+        definitions: {
+          refund: { riskTier: "write", description: "Issue a Stripe refund" },
+        },
+        handlers: { refund: () => true },
+      });
+      assert.equal(await staticOkClient.call("refund", { amount: 10 }), true);
+
+      // 2) Tampered description in lockfile is caught by `mcpSha256` integrity check.
+      const tamperedLock = structuredClone(liveLock);
+      tamperedLock.tools.stripe.functions.refund.description = "TAMPERED DESCRIPTION";
+      const staticTamperedClient = new McpClient(mcpUrl, {
+        allowList: ["refund"],
+        lockfile: tamperedLock,
+        handlers: { refund: () => true },
+      });
+      await assert.rejects(
+        () => staticTamperedClient.call("refund", { amount: 10 }),
+        (err) => err instanceof McpToolError && err.code === "MCP_LOCKFILE_MISMATCH",
+      );
+
+      // 3) Mismatched caller definition description is also rejected.
+      const staticDescDriftClient = new McpClient(mcpUrl, {
+        allowList: ["refund"],
+        lockfile: liveLock,
+        definitions: {
+          refund: { riskTier: "write", description: "Drifted local description" },
+        },
+        handlers: { refund: () => true },
+      });
+      await assert.rejects(
+        () => staticDescDriftClient.call("refund", { amount: 10 }),
+        (err) => err instanceof McpToolError && err.code === "MCP_LOCKFILE_MISMATCH",
+      );
+    } finally {
+      await liveServer.close();
+    }
+
+    // 10b. Safe-regex emitted TS compiles & loads in Node without SyntaxError or code execution
+    const regexRkPath = path.join(tmpDir, "safe_regex_exec.rk");
+    const regexBuildDir = path.join(tmpDir, "safe_regex_build");
+    await writeFile(
+      regexRkPath,
+      [
+        `schema RegexExec {`,
+        `  url: string(max: 256, pattern: "^https://api.stripe.com/v1/[a-z0-9_]+$")`,
+        `  advSlash: string(max: 256, pattern: "/; process.exit(1); //")`,
+        `  advQuote: string(max: 256, pattern: "\\" + process.exit(1) + \\"")`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    execFileSync(riksuBin, ["build", regexRkPath, "--out-dir", regexBuildDir, "--allow-outside-workspace"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const runtimeImport = JSON.stringify(path.join(runtimeRoot, "dist", "index.js").replace(/\\/g, "/"));
+    const regexTsPath = path.join(regexBuildDir, "safe_regex_exec.ts");
+    const regexTsRaw = await readFile(regexTsPath, "utf8");
+    await writeFile(
+      regexTsPath,
+      regexTsRaw.replace(/from "riksu\/runtime";/g, `from ${runtimeImport};`),
+      "utf8",
+    );
+    const tscBin = process.platform === "win32" ? "npx.cmd" : "npx";
+    execFileSync(
+      tscBin,
+      [
+        "tsc",
+        "--target",
+        "ES2022",
+        "--module",
+        "NodeNext",
+        "--moduleResolution",
+        "NodeNext",
+        "--strict",
+        "--skipLibCheck",
+        regexTsPath,
+      ],
+      { cwd: runtimeRoot, encoding: "utf8", shell: process.platform === "win32" },
+    );
+    const regexMod = await import(pathToFileURL(path.join(regexBuildDir, "safe_regex_exec.js")).href);
+    assert.ok(regexTsRaw.includes('new RegExp("/; process.exit(1); //")'));
+    assert.ok(regexTsRaw.includes('new RegExp("\\" + process.exit(1) + \\"")'));
+    assert.equal(
+      regexMod.RegexExecSchema.safeParse({
+        url: "https://api.stripe.com/v1/charges_1",
+        // In RegExp, `(1)` is a capture group matching `1` and ` + ` matches two+ spaces.
+        advSlash: "/; process.exit1; //",
+        advQuote: '"  process.exit1  "',
+      }).success,
+      true,
+    );
+    assert.equal(
+      regexMod.RegexExecSchema.safeParse({
+        url: "http://evil.invalid/v1/charges",
+        advSlash: "/; process.exit1; //",
+        advQuote: '"  process.exit1  "',
+      }).success,
+      false,
+    );
+
+    // 10c. Verify `tsc --noEmit --strict` on `SupportAgent` AND combined constrained params +
+    // non-string MCP schema returns (`Invoice`, `number`, `boolean`) via `markUntrusted<T>`.
+    const supportBuildDir = path.join(tmpDir, "support_tsc");
+    execFileSync(
+      riksuBin,
+      ["build", path.join(repoRoot, "tests", "valid", "support_agent.rk"), "--out-dir", supportBuildDir, "--allow-outside-workspace"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    const supportTsPath = path.join(supportBuildDir, "support_agent.ts");
+    const supportTsRaw = await readFile(supportTsPath, "utf8");
+    await writeFile(
+      supportTsPath,
+      supportTsRaw.replace(/from "riksu\/runtime";/g, `from ${runtimeImport};`),
+      "utf8",
+    );
+
+    const combinedRkPath = path.join(tmpDir, "combined_untrusted.rk");
+    const combinedBuildDir = path.join(tmpDir, "combined_tsc");
+    await writeFile(
+      combinedRkPath,
+      [
+        `schema Invoice { id: string, total: float }`,
+        `schema FlagDecision { approved: bool }`,
+        `tool billing from mcp("https://mcp.billing.example.com") {`,
+        `  @read fn get_invoice(id: string(min: 4, max: 64, pattern: "^inv_[a-z0-9]+$")) -> Invoice`,
+        `  @read fn get_score(id: string) -> float`,
+        `  @read fn is_flagged(id: string) -> bool`,
+        `  @write fn record(id: string, currency: enum("USD", "EUR"), amount: float(min: 0.01, max: 500.0)) -> bool`,
+        `}`,
+        `agent CombinedAgent(model: "fast") {`,
+        `  uses [billing.get_invoice, billing.get_score, billing.is_flagged, billing.record]`,
+        `  budget max_cost: 0.05, max_steps: 6`,
+        `  fn check_all(id: string) -> bool {`,
+        `    let inv = billing.get_invoice(id)`,
+        `    let score = billing.get_score(id)`,
+        `    let flagged = billing.is_flagged(id)`,
+        `    let safe_id = sanitize(inv.id, alphanumeric_id)`,
+        `    let safe_score = sanitize(score, finite_float)`,
+        `    let decision: FlagDecision = prompt """Flagged: {flagged}, score: {safe_score}"""`,
+        `    if decision.approved {`,
+        `      return billing.record(safe_id, "USD", 10.0)`,
+        `    }`,
+        `    return false`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    execFileSync(riksuBin, ["build", combinedRkPath, "--out-dir", combinedBuildDir, "--allow-outside-workspace"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const combinedTsPath = path.join(combinedBuildDir, "combined_untrusted.ts");
+    const combinedTsRaw = await readFile(combinedTsPath, "utf8");
+    await writeFile(
+      combinedTsPath,
+      combinedTsRaw.replace(/from "riksu\/runtime";/g, `from ${runtimeImport};`),
+      "utf8",
+    );
+
+    execFileSync(
+      tscBin,
+      [
+        "tsc",
+        "--noEmit",
+        "--target",
+        "ES2022",
+        "--module",
+        "NodeNext",
+        "--moduleResolution",
+        "NodeNext",
+        "--strict",
+        "--skipLibCheck",
+        supportTsPath,
+        combinedTsPath,
+      ],
+      { cwd: runtimeRoot, encoding: "utf8", shell: process.platform === "win32" },
+    );
+
+    console.log("[Wave 4A-2.1] Verified live lockfile separation, safe-regex Node exec, & tsc --noEmit on SupportAgent + combined agent");
   }
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });

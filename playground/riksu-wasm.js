@@ -40,10 +40,38 @@ export async function loadRiksuWasm(source = "./riksu_wasm.wasm") {
     }
   }
 
-  function readAndFreeResult(packed) {
-    const outPtr = Number(packed >> 32n);
-    const outLen = Number(packed & 0xffffffffn);
+  function allocBytes(bytes, label) {
+    if (bytes.length === 0) {
+      return 0;
+    }
+    const ptr = exports.alloc(bytes.length) >>> 0;
+    if (!ptr || ptr === 0) {
+      throw new RangeError(
+        `WASM allocation failed for ${label} (${bytes.length} bytes): input exceeds WASM memory limit`,
+      );
+    }
     try {
+      new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+    } catch (err) {
+      freeIfNonZero(ptr, bytes.length);
+      throw err;
+    }
+    return ptr;
+  }
+
+  function readAndFreeResult(packed) {
+    const unsigned = BigInt.asUintN(64, packed);
+    const outPtr = Number(unsigned >> 32n);
+    const outLen = Number(unsigned & 0xffffffffn);
+    try {
+      if (outPtr === 0 && outLen > 0) {
+        throw new RangeError(
+          `WASM returned null pointer for non-empty result (${outLen} bytes)`,
+        );
+      }
+      if (outLen === 0) {
+        return JSON.parse("");
+      }
       const outBytes = new Uint8Array(exports.memory.buffer, outPtr, outLen);
       const jsonText = decoder.decode(outBytes);
       return JSON.parse(jsonText);
@@ -54,11 +82,8 @@ export async function loadRiksuWasm(source = "./riksu_wasm.wasm") {
 
   function invoke(fnName, sourceCode) {
     const inputBytes = encoder.encode(sourceCode);
-    const inPtr = exports.alloc(inputBytes.length);
+    const inPtr = allocBytes(inputBytes, "source");
     try {
-      if (inputBytes.length > 0) {
-        new Uint8Array(exports.memory.buffer, inPtr, inputBytes.length).set(inputBytes);
-      }
       const packed = exports[fnName](inPtr, inputBytes.length);
       return readAndFreeResult(packed);
     } finally {
@@ -69,16 +94,10 @@ export async function loadRiksuWasm(source = "./riksu_wasm.wasm") {
   function invoke2(fnName, firstArg, secondArg) {
     const firstBytes = encoder.encode(firstArg);
     const secondBytes = encoder.encode(secondArg);
-    const ptr1 = exports.alloc(firstBytes.length);
+    const ptr1 = allocBytes(firstBytes, "source");
     try {
-      if (firstBytes.length > 0) {
-        new Uint8Array(exports.memory.buffer, ptr1, firstBytes.length).set(firstBytes);
-      }
-      const ptr2 = exports.alloc(secondBytes.length);
+      const ptr2 = allocBytes(secondBytes, "lockfile");
       try {
-        if (secondBytes.length > 0) {
-          new Uint8Array(exports.memory.buffer, ptr2, secondBytes.length).set(secondBytes);
-        }
         const packed = exports[fnName](ptr1, firstBytes.length, ptr2, secondBytes.length);
         return readAndFreeResult(packed);
       } finally {

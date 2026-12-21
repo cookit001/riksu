@@ -3,6 +3,7 @@ import type { BudgetGuard, BudgetReservation } from "./budget.js";
 import { BudgetExceededError, RiksuError, SchemaValidationError } from "./errors.js";
 import { isCascadeLlmProvider, type LlmProvider } from "./llm.js";
 import { planUpperBoundBudgetCall } from "./providers.js";
+import { safeJsonParse } from "./security.js";
 
 export interface PromptCallOptions {
   model?: string;
@@ -50,7 +51,7 @@ export function validateJsonAgainstSchema<T>(
 ): SchemaCheckResult<T> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(extractJsonPayload(rawContent));
+    parsed = safeJsonParse(extractJsonPayload(rawContent));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {

@@ -1,0 +1,26 @@
+schema Invoice {
+    id: string
+    memo: string
+}
+
+schema NoteDraft {
+    note: string
+}
+
+tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @write fn record_note(id: string, note: string) -> bool
+}
+
+agent InvoiceLaunderer(model: "fast") {
+    uses [stripe.get_invoice, stripe.record_note]
+    budget max_cost: 0.05, max_steps: 6
+
+    fn launder(id: string) -> bool {
+        let inv = stripe.get_invoice(id)
+        let draft: NoteDraft = prompt """
+            Summarize this invoice memo: {inv.memo}
+        """
+        return stripe.record_note(id, draft.note)
+    }
+}

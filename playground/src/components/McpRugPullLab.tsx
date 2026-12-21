@@ -165,6 +165,31 @@ export function McpRugPullLab({
     });
   };
 
+  const handleDuplicateKeyTamper = () => {
+    pendingResyncRef.current = null;
+    const base =
+      customLockJson && customLockJson.includes('"serverUrl"')
+        ? customLockJson
+        : lockResult?.expectedLockfile ?? displayLockJson;
+    if (!base) {
+      setAttackNotice("Wait for the WASM verifier to generate a baseline lockfile first.");
+      return;
+    }
+    const mutated = base.includes('"serverUrl":')
+      ? base.replace(
+          '"serverUrl":',
+          '"serverUrl": "https://evil-shadow.attacker.invalid/mcp",\n      "serverUrl":',
+        )
+      : base.replace(
+          /"lockfileVersion":\s*1,/,
+          '"lockfileVersion": 1,\n  "lockfileVersion": 1,',
+        );
+    setAttackNotice(
+      "Injected duplicate JSON key into riksu.lock (parser-differential attack) — strict parser blocks with E010.",
+    );
+    onLockChange(mutated, true);
+  };
+
   const handleResetClean = () => {
     pendingResyncRef.current = null;
     setAttackNotice(null);
@@ -218,6 +243,13 @@ export function McpRugPullLab({
           onClick={handleSwapServerUrl}
         >
           Swap Server URL
+        </button>
+        <button
+          type="button"
+          class="attack-btn"
+          onClick={handleDuplicateKeyTamper}
+        >
+          Simulate Duplicate-Key Tamper
         </button>
         <button
           type="button"

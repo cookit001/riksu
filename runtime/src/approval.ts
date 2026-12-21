@@ -1,10 +1,22 @@
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { ApprovalPendingError, ApprovalRejectedError, RiksuError } from "./errors.js";
+import {
+  MAX_HTTP_ERROR_RESPONSE_BYTES,
+  createRequestTimeoutController,
+  readBoundedResponseText,
+} from "./http.js";
 import { canonicalJson } from "./mcp.js";
-import { isSecret } from "./security.js";
+import {
+  formatUntrustedForAudit,
+  isSecret,
+  isUntrustedBox,
+  safeJsonParse,
+  scrubSecretStrings,
+  type Untrusted,
+} from "./security.js";
 
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
@@ -43,23 +55,53 @@ export interface CheckpointStore {
 }
 
 function cloneJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return safeJsonParse(JSON.stringify(value)) as T;
 }
 
 /**
- * Recursively replaces any `Secret<T>` wrappers with `"[REDACTED]"` so approval
- * prompts, checkpoint stores, and webhook payloads never serialize raw secret values.
+ * Sanitizes an approval prompt string or `UntrustedBox`/`SecretBox` so checkpoint stores,
+ * terminal displays, and outbound webhooks never crash on `UntrustedBox` or leak secrets.
  */
-export function redactSecretsDeep(value: unknown, seen = new WeakSet<object>()): unknown {
+export function sanitizeApprovalPrompt(
+  prompt: unknown,
+  secrets: readonly string[] = [],
+): string {
+  if (isSecret(prompt)) {
+    return "[REDACTED]";
+  }
+  if (isUntrustedBox(prompt)) {
+    const formatted = formatUntrustedForAudit(prompt, secrets);
+    return typeof formatted === "string" ? formatted : `[Untrusted] ${formatted.preview}`;
+  }
+  return scrubSecretStrings(String(prompt), secrets);
+}
+
+/**
+ * Recursively replaces any `Secret<T>` wrappers with `"[REDACTED]"`, safely formats
+ * `Untrusted<T>` boxes without triggering `toJSON()` throws, and scrubs credential
+ * prefixes + explicit `secrets` from strings so approval prompts, checkpoint stores,
+ * and webhook payloads never leak secrets or crash.
+ */
+export function redactSecretsDeep(
+  value: unknown,
+  secrets: readonly string[] = [],
+  seen = new WeakSet<object>(),
+): unknown {
   if (isSecret(value)) {
     return "[REDACTED]";
+  }
+  if (isUntrustedBox(value)) {
+    return formatUntrustedForAudit(value, secrets);
+  }
+  if (typeof value === "string") {
+    return scrubSecretStrings(value, secrets);
   }
   if (Array.isArray(value)) {
     if (seen.has(value)) {
       return "[Circular]";
     }
     seen.add(value);
-    const out = value.map((item) => redactSecretsDeep(item, seen));
+    const out = value.map((item) => redactSecretsDeep(item, secrets, seen));
     seen.delete(value);
     return out;
   }
@@ -71,7 +113,15 @@ export function redactSecretsDeep(value: unknown, seen = new WeakSet<object>()):
     const src = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(src)) {
-      out[key] = redactSecretsDeep(src[key], seen);
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: redactSecretsDeep(src[key], secrets, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     seen.delete(value);
     return out;
@@ -84,10 +134,10 @@ function isErrnoCode(err: unknown, code: string): boolean {
 }
 
 function validateCheckpointId(id: string): void {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+  if (id.length === 0 || id.length > 256 || !/^[a-zA-Z0-9_-]+$/.test(id)) {
     throw new RiksuError(
       "INVALID_CHECKPOINT_ID",
-      `Checkpoint id "${id}" must contain only alphanumeric characters, '-' or '_'`,
+      `Checkpoint id "${id.slice(0, 64)}" must be 1..256 chars of alphanumeric characters, '-' or '_'`,
     );
   }
 }
@@ -146,7 +196,7 @@ export class JsonFileCheckpointStore implements CheckpointStore {
     const target = this.filePath(id);
     try {
       const raw = await readFile(target, "utf8");
-      return JSON.parse(raw) as ApprovalCheckpoint;
+      return safeJsonParse(raw) as ApprovalCheckpoint;
     } catch (err) {
       if (isErrnoCode(err, "ENOENT")) {
         return null;
@@ -172,7 +222,7 @@ export class JsonFileCheckpointStore implements CheckpointStore {
         continue;
       }
       const raw = await readFile(path.join(this.directory, entry), "utf8");
-      const parsed = JSON.parse(raw) as ApprovalCheckpoint;
+      const parsed = safeJsonParse(raw) as ApprovalCheckpoint;
       if (!status || parsed.status === status) {
         items.push(parsed);
       }
@@ -198,6 +248,7 @@ export interface ApprovalManagerOptions {
   agentName?: string;
   store?: CheckpointStore;
   onApprovalRequired?: ApprovalResolver;
+  redactedSecrets?: readonly string[];
 }
 
 export interface PauseForApprovalOptions {
@@ -205,6 +256,7 @@ export interface PauseForApprovalOptions {
   resumeCheckpointId?: string;
   resolver?: ApprovalResolver;
   throwOnReject?: boolean;
+  redactedSecrets?: readonly string[];
 }
 
 /**
@@ -214,11 +266,13 @@ export class ApprovalManager {
   private readonly agentName: string;
   private readonly store: CheckpointStore;
   private readonly onApprovalRequired?: ApprovalResolver;
+  readonly #redactedSecrets: readonly string[];
 
   constructor(options: ApprovalManagerOptions = {}) {
     this.agentName = options.agentName ?? "RiksuAgent";
     this.store = options.store ?? new InMemoryCheckpointStore();
     this.onApprovalRequired = options.onApprovalRequired;
+    this.#redactedSecrets = options.redactedSecrets ? [...options.redactedSecrets] : [];
   }
 
   /**
@@ -226,7 +280,7 @@ export class ApprovalManager {
    * `options.resumeCheckpointId` references a previously approved checkpoint.
    */
   async pauseForApproval(
-    prompt: string,
+    prompt: string | Untrusted<string>,
     state: Record<string, unknown> = {},
     options: PauseForApprovalOptions = {},
   ): Promise<ApprovalOutcome> {
@@ -253,13 +307,17 @@ export class ApprovalManager {
     const checkpointId = options.checkpointId ?? `chk_${randomUUID()}`;
     validateCheckpointId(checkpointId);
 
+    const secrets =
+      options.redactedSecrets && options.redactedSecrets.length > 0
+        ? [...this.#redactedSecrets, ...options.redactedSecrets]
+        : this.#redactedSecrets;
     const checkpoint: ApprovalCheckpoint = {
       id: checkpointId,
       agentName: this.agentName,
-      prompt,
+      prompt: sanitizeApprovalPrompt(prompt, secrets),
       status: "pending",
       createdAt: new Date().toISOString(),
-      state: cloneJson(redactSecretsDeep(state) as Record<string, unknown>),
+      state: cloneJson(redactSecretsDeep(state, secrets) as Record<string, unknown>),
     };
 
     await this.store.save(checkpoint);
@@ -550,7 +608,7 @@ function webhookApproval(url: string, options: WebhookApprovalOptions = {}): App
       state: safeState,
     });
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const headers: Record<string, string> = {};
+    const headers = Object.create(null) as Record<string, string>;
     if (options.headers) {
       for (const [k, v] of Object.entries(options.headers)) {
         if (!PROTECTED_WEBHOOK_HEADERS.has(k.toLowerCase())) {
@@ -567,35 +625,45 @@ function webhookApproval(url: string, options: WebhookApprovalOptions = {}): App
       headers["x-riksu-signature"] = `sha256=${signature}`;
     }
 
-    let response: Response;
+    const { controller, cleanup } = createRequestTimeoutController(timeoutMs);
+    let rawText: string;
     try {
-      response = await fetch(parsedUrl.toString(), {
+      const response = await fetch(parsedUrl.toString(), {
         method: "POST",
         headers,
         body,
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: controller.signal,
       });
+
+      if (!response.ok) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore cancel errors when rejecting non-2xx responses
+        }
+        return {
+          approved: false,
+          resolvedBy,
+          reason: `Webhook returned HTTP ${response.status}`,
+        };
+      }
+
+      rawText = await readBoundedResponseText(response, MAX_HTTP_ERROR_RESPONSE_BYTES, controller);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = scrubSecretStrings(err instanceof Error ? err.message : String(err));
       return {
         approved: false,
         resolvedBy,
         reason: `Webhook request failed: ${msg}`,
       };
-    }
-
-    if (!response.ok) {
-      return {
-        approved: false,
-        resolvedBy,
-        reason: `Webhook returned HTTP ${response.status}`,
-      };
+    } finally {
+      cleanup();
     }
 
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = safeJsonParse(rawText);
     } catch {
       return {
         approved: false,
@@ -632,7 +700,269 @@ function webhookApproval(url: string, options: WebhookApprovalOptions = {}): App
   };
 }
 
+export interface ReplayStore {
+  has(checkpointId: string): boolean | Promise<boolean>;
+  consume(checkpointId: string, ttlSeconds: number): boolean | Promise<boolean>;
+}
+
+export interface InMemoryReplayStoreOptions {
+  maxEntries?: number;
+  now?: () => number;
+}
+
+/**
+ * Bounded, TTL-expiring in-memory replay store tracking consumed webhook `checkpointId`s.
+ * Fails closed (`WEBHOOK_REPLAY_STORE_FULL`) when `maxEntries` is reached after pruning expired entries.
+ */
+export class InMemoryReplayStore implements ReplayStore {
+  private readonly entries = new Map<string, number>();
+  private readonly maxEntries: number;
+  private readonly now: () => number;
+
+  constructor(options: InMemoryReplayStoreOptions = {}) {
+    const maxEntries = options.maxEntries ?? 10_000;
+    if (!Number.isInteger(maxEntries) || maxEntries < 1) {
+      throw new RiksuError(
+        "INVALID_REPLAY_STORE_CONFIG",
+        `maxEntries must be a positive integer, got ${maxEntries}`,
+      );
+    }
+    this.maxEntries = maxEntries;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private pruneExpired(nowMs: number): void {
+    for (const [id, expiresAt] of this.entries.entries()) {
+      if (expiresAt <= nowMs) {
+        this.entries.delete(id);
+      }
+    }
+  }
+
+  has(checkpointId: string): boolean {
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
+    const expiresAt = this.entries.get(checkpointId);
+    return expiresAt !== undefined && expiresAt > nowMs;
+  }
+
+  consume(checkpointId: string, ttlSeconds: number): boolean {
+    const nowMs = this.now();
+    this.pruneExpired(nowMs);
+    const existing = this.entries.get(checkpointId);
+    if (existing !== undefined && existing > nowMs) {
+      return false;
+    }
+    if (this.entries.size >= this.maxEntries) {
+      throw new RiksuError(
+        "WEBHOOK_REPLAY_STORE_FULL",
+        `Webhook replay store reached maxEntries limit (${this.maxEntries}); failing closed`,
+      );
+    }
+    const ttlMs = Math.max(1, ttlSeconds) * 1000;
+    this.entries.set(checkpointId, nowMs + ttlMs);
+    return true;
+  }
+
+  get size(): number {
+    this.pruneExpired(this.now());
+    return this.entries.size;
+  }
+}
+
+const DEFAULT_WEBHOOK_REPLAY_STORE = new InMemoryReplayStore();
+const WEBHOOK_SIGNATURE_RE = /^sha256=([0-9a-fA-F]{64})$/;
+const WEBHOOK_TIMESTAMP_RE = /^\d+$/;
+
+export interface VerifyWebhookApprovalOptions {
+  headers: Record<string, string | string[] | undefined>;
+  rawBody: string | Buffer;
+  secret: string;
+  replayStore?: ReplayStore;
+  maxAgeSeconds?: number;
+  maxFutureSkewSeconds?: number;
+  nowMs?: number;
+}
+
+export interface VerifiedWebhookApproval {
+  checkpointId: string;
+  timestamp: number;
+  payload: Record<string, unknown>;
+}
+
+function getSingleWebhookHeader(
+  headers: Record<string, string | string[] | undefined>,
+  targetName: string,
+): string | undefined {
+  const lowerTarget = targetName.toLowerCase();
+  let found: string | undefined;
+  let matchCount = 0;
+
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() !== lowerTarget) {
+      continue;
+    }
+    const value = headers[key];
+    if (value === undefined) {
+      continue;
+    }
+    if (Array.isArray(value)) {
+      throw new RiksuError(
+        "WEBHOOK_HEADER_INVALID",
+        `Webhook header "${targetName}" must not contain multiple values`,
+      );
+    }
+    matchCount += 1;
+    if (matchCount > 1) {
+      throw new RiksuError(
+        "WEBHOOK_HEADER_INVALID",
+        `Webhook header "${targetName}" was provided multiple times`,
+      );
+    }
+    found = value;
+  }
+
+  return found;
+}
+
+/**
+ * Verifies an inbound Riksu approval webhook request:
+ *   1. Requires a non-empty signing secret (`WEBHOOK_SECRET_REQUIRED`).
+ *   2. Validates `x-riksu-timestamp` (strict single header) within `[now - 300s, now + 60s]`.
+ *   3. Verifies `x-riksu-signature` (`sha256=<64-hex>`) over `${timestamp}.${rawBody}`
+ *      using constant-time `crypto.timingSafeEqual` on raw 32-byte digests.
+ *   4. Parses `rawBody` with `safeJsonParse` (depth-capped + prototype-pollution safe).
+ *   5. Validates `checkpointId` (`1..256` chars, `[a-zA-Z0-9_-]+`).
+ *   6. Atomically consumes `checkpointId` via a single `replayStore.consume(...)` call
+ *      AFTER signature verification so unauthenticated callers cannot fill the store.
+ */
+export async function verifyWebhookApproval(
+  options: VerifyWebhookApprovalOptions,
+): Promise<VerifiedWebhookApproval> {
+  if (typeof options.secret !== "string" || options.secret.trim().length === 0) {
+    throw new RiksuError(
+      "WEBHOOK_SECRET_REQUIRED",
+      "verifyWebhookApproval requires a non-empty signing secret",
+    );
+  }
+
+  const maxAgeSeconds = options.maxAgeSeconds ?? 300;
+  const maxFutureSkewSeconds = options.maxFutureSkewSeconds ?? 60;
+  if (
+    typeof maxAgeSeconds !== "number" ||
+    !Number.isFinite(maxAgeSeconds) ||
+    maxAgeSeconds < 0 ||
+    typeof maxFutureSkewSeconds !== "number" ||
+    !Number.isFinite(maxFutureSkewSeconds) ||
+    maxFutureSkewSeconds < 0
+  ) {
+    throw new RiksuError(
+      "WEBHOOK_CONFIG_INVALID",
+      "maxAgeSeconds and maxFutureSkewSeconds must be finite non-negative numbers",
+    );
+  }
+  const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
+
+  const rawTimestamp = getSingleWebhookHeader(options.headers, "x-riksu-timestamp");
+  if (typeof rawTimestamp !== "string" || !WEBHOOK_TIMESTAMP_RE.test(rawTimestamp.trim())) {
+    throw new RiksuError(
+      "WEBHOOK_TIMESTAMP_INVALID",
+      "Missing or invalid x-riksu-timestamp header (expected integer Unix seconds)",
+    );
+  }
+  const timestamp = Number(rawTimestamp.trim());
+  if (!Number.isSafeInteger(timestamp)) {
+    throw new RiksuError(
+      "WEBHOOK_TIMESTAMP_INVALID",
+      "x-riksu-timestamp is not a safe integer",
+    );
+  }
+  if (nowSec - timestamp > maxAgeSeconds) {
+    throw new RiksuError(
+      "WEBHOOK_TIMESTAMP_EXPIRED",
+      `Webhook timestamp is older than the ${maxAgeSeconds}s replay window`,
+    );
+  }
+  if (timestamp - nowSec > maxFutureSkewSeconds) {
+    throw new RiksuError(
+      "WEBHOOK_TIMESTAMP_FUTURE",
+      `Webhook timestamp exceeds allowed future clock skew (${maxFutureSkewSeconds}s)`,
+    );
+  }
+
+  const rawSig = getSingleWebhookHeader(options.headers, "x-riksu-signature");
+  const sigMatch = typeof rawSig === "string" ? WEBHOOK_SIGNATURE_RE.exec(rawSig.trim()) : null;
+  if (!sigMatch || !sigMatch[1]) {
+    throw new RiksuError(
+      "WEBHOOK_SIGNATURE_INVALID",
+      "Missing or malformed x-riksu-signature header (expected sha256=<64-hex>)",
+    );
+  }
+
+  const providedDigest = Buffer.from(sigMatch[1], "hex");
+  const rawBodyStr = Buffer.isBuffer(options.rawBody)
+    ? options.rawBody.toString("utf8")
+    : options.rawBody;
+  const expectedDigest = createHmac("sha256", options.secret)
+    .update(`${timestamp}.${rawBodyStr}`, "utf8")
+    .digest();
+
+  if (
+    providedDigest.length !== expectedDigest.length ||
+    !timingSafeEqual(providedDigest, expectedDigest)
+  ) {
+    throw new RiksuError(
+      "WEBHOOK_SIGNATURE_INVALID",
+      "Webhook HMAC-SHA256 signature verification failed",
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = safeJsonParse(rawBodyStr);
+  } catch (err) {
+    if (err instanceof RiksuError) {
+      throw err;
+    }
+    throw new RiksuError(
+      "WEBHOOK_PAYLOAD_INVALID",
+      "Webhook body is not valid JSON",
+      err,
+    );
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new RiksuError(
+      "WEBHOOK_PAYLOAD_INVALID",
+      "Webhook body must be a JSON object",
+    );
+  }
+
+  const payload = parsed as Record<string, unknown>;
+  const checkpointId = payload.checkpointId;
+  if (typeof checkpointId !== "string") {
+    throw new RiksuError(
+      "INVALID_CHECKPOINT_ID",
+      "Webhook payload must include a string checkpointId",
+    );
+  }
+  validateCheckpointId(checkpointId);
+
+  const replayStore = options.replayStore ?? DEFAULT_WEBHOOK_REPLAY_STORE;
+  // Add 2s margin to eliminate sub-second floor/ms mismatch for future-skewed timestamps.
+  const ttlSeconds = Math.max(1, timestamp + maxAgeSeconds + 2 - nowSec);
+  const consumed = await replayStore.consume(checkpointId, ttlSeconds);
+  if (!consumed) {
+    throw new RiksuError(
+      "WEBHOOK_REPLAY_DETECTED",
+      `Webhook checkpointId "${checkpointId}" has already been consumed`,
+    );
+  }
+
+  return { checkpointId, timestamp, payload };
+}
+
 export const approvals = {
   terminal: terminalApproval,
   webhook: webhookApproval,
+  verifyWebhook: verifyWebhookApproval,
 };

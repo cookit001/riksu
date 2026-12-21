@@ -68,8 +68,8 @@ export class BudgetGuard {
     if (!Number.isFinite(maxCost) || maxCost < 0) {
       throw new RiksuError("INVALID_BUDGET", `maxCost must be a finite non-negative number, got ${maxCost}`);
     }
-    if (!Number.isInteger(maxSteps) || maxSteps < 0) {
-      throw new RiksuError("INVALID_BUDGET", `maxSteps must be a non-negative integer, got ${maxSteps}`);
+    if (!Number.isSafeInteger(maxSteps) || maxSteps < 0) {
+      throw new RiksuError("INVALID_BUDGET", `maxSteps must be a non-negative safe integer, got ${maxSteps}`);
     }
     this.maxCost = maxCost;
     this.maxSteps = maxSteps;
@@ -245,10 +245,10 @@ export class BudgetGuard {
         `spentCost must be a finite non-negative number, got ${String(state.spentCost)}`,
       );
     }
-    if (typeof state.usedSteps !== "number" || !Number.isInteger(state.usedSteps) || state.usedSteps < 0) {
+    if (typeof state.usedSteps !== "number" || !Number.isSafeInteger(state.usedSteps) || state.usedSteps < 0) {
       throw new RiksuError(
         "INVALID_BUDGET",
-        `usedSteps must be a non-negative integer, got ${String(state.usedSteps)}`,
+        `usedSteps must be a non-negative safe integer, got ${String(state.usedSteps)}`,
       );
     }
     if (!Array.isArray(state.history)) {

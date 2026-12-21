@@ -3,8 +3,25 @@ import { readFile } from "node:fs/promises";
 import type { z } from "zod";
 import type { BudgetGuard, BudgetSnapshot } from "./budget.js";
 import { McpToolError, RiksuError, formatFetchError } from "./errors.js";
+import {
+  MAX_HTTP_ERROR_RESPONSE_BYTES,
+  MAX_HTTP_RESPONSE_BYTES,
+  createRequestTimeoutController,
+  readBoundedResponseText,
+} from "./http.js";
 import { synthesizeFromSchema } from "./llm.js";
-import { isSecret } from "./security.js";
+import {
+  assertSafeOutboundArgContainer,
+  isSecret,
+  isUntrustedBox,
+  safeJsonParse,
+  safeJsonParseStrict,
+  scrubSecretStrings,
+  scrubSecretsDeep,
+  unwrapReadToolArgSafe,
+} from "./security.js";
+
+export { scrubSecretStrings, scrubSecretsDeep };
 
 export type RiskTier = "read" | "write" | "destructive";
 
@@ -98,61 +115,6 @@ export function extractSensitiveHeaderValues(
   return Array.from(bucket).sort((a, b) => b.length - a.length);
 }
 
-/**
- * Replaces every occurrence of any secret string in `secrets` with `"[REDACTED]"`.
- */
-export function scrubSecretStrings(text: string, secrets: readonly string[]): string {
-  if (!text || secrets.length === 0) {
-    return text;
-  }
-  let out = text;
-  for (const secret of secrets) {
-    if (secret.length >= 6 && out.includes(secret)) {
-      out = out.split(secret).join("[REDACTED]");
-    }
-  }
-  return out;
-}
-
-/**
- * Recursively redacts both `Secret<T>` wrappers and any known secret string values.
- */
-export function scrubSecretsDeep(
-  value: unknown,
-  secrets: readonly string[],
-  seen = new WeakSet<object>(),
-): unknown {
-  if (isSecret(value)) {
-    return "[REDACTED]";
-  }
-  if (typeof value === "string") {
-    return scrubSecretStrings(value, secrets);
-  }
-  if (Array.isArray(value)) {
-    if (seen.has(value)) {
-      return "[Circular]";
-    }
-    seen.add(value);
-    const out = value.map((item) => scrubSecretsDeep(item, secrets, seen));
-    seen.delete(value);
-    return out;
-  }
-  if (value !== null && typeof value === "object") {
-    if (seen.has(value)) {
-      return "[Circular]";
-    }
-    seen.add(value);
-    const src = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(src)) {
-      out[key] = scrubSecretsDeep(src[key], secrets, seen);
-    }
-    seen.delete(value);
-    return out;
-  }
-  return value;
-}
-
 function normalizeAndValidateHeaders(
   incoming?: Record<string, string>,
   base?: Record<string, string>,
@@ -160,7 +122,7 @@ function normalizeAndValidateHeaders(
   if (!incoming && !base) {
     return undefined;
   }
-  const out: Record<string, string> = {};
+  const out = Object.create(null) as Record<string, string>;
   const keyMap = new Map<string, string>();
   const apply = (source?: Record<string, string>): void => {
     if (!source) {
@@ -368,6 +330,109 @@ export function computeMcpSpecHash(serverUrl: string, spec: RawMcpToolDescriptor
 }
 
 /**
+ * Canonical type specification mirroring Rust `TypeExpr` for exact `riksu.lock` parity.
+ */
+export type CanonicalTypeSpec =
+  | string
+  | { wrapper: "Untrusted" | "Secret" | "List"; inner: CanonicalTypeSpec }
+  | { base: "int" | "float"; min?: number; max?: number }
+  | { base: "string"; min?: number; max?: number; pattern?: string }
+  | { base: "enum"; variants: readonly string[] };
+
+export interface CanonicalParamSpec {
+  name: string;
+  type: CanonicalTypeSpec;
+}
+
+/**
+ * Formats a `CanonicalTypeSpec` identically to Rust `constraints::format_canonical_type_expr`.
+ * Unconstrained primitive/named strings pass through unchanged for 100% v0.1.5 parity.
+ */
+export function formatCanonicalParamType(spec: CanonicalTypeSpec): string {
+  if (typeof spec === "string") {
+    return spec;
+  }
+  if ("wrapper" in spec) {
+    return `${spec.wrapper}<${formatCanonicalParamType(spec.inner)}>`;
+  }
+  if (spec.base === "enum") {
+    return `enum(${spec.variants.map((v) => JSON.stringify(v)).join(",")})`;
+  }
+  const parts: string[] = [];
+  if (spec.base === "int" || spec.base === "float") {
+    if (spec.min !== undefined) {
+      parts.push(`min:${canonicalJson(spec.min)}`);
+    }
+    if (spec.max !== undefined) {
+      parts.push(`max:${canonicalJson(spec.max)}`);
+    }
+    return parts.length > 0 ? `${spec.base}(${parts.join(",")})` : spec.base;
+  }
+  if (spec.base === "string") {
+    if (spec.min !== undefined) {
+      parts.push(`min:${canonicalJson(spec.min)}`);
+    }
+    if (spec.max !== undefined) {
+      parts.push(`max:${canonicalJson(spec.max)}`);
+    }
+    if (spec.pattern !== undefined) {
+      parts.push(`pattern:${JSON.stringify(spec.pattern)}`);
+    }
+    return parts.length > 0 ? `string(${parts.join(",")})` : "string";
+  }
+  return "string";
+}
+
+/**
+ * Formats a tool parameter list identically to Rust `lockfile.rs`.
+ */
+export function formatCanonicalParams(params: readonly CanonicalParamSpec[]): string {
+  return params.map((p) => `${p.name}:${formatCanonicalParamType(p.type)}`).join(",");
+}
+
+/**
+ * Converts a `CanonicalTypeSpec` into the unconstrained wire JSON Schema representation emitted
+ * by offline `riksu lock` synthesis. Local `.rk` tightening constraints stay pinned in `params` /
+ * `sha256` and never pollute `mcpSha256`. (`riksu lock --live` stores the remote server's exact
+ * `tools/list` `inputSchema`.)
+ */
+export function canonicalTypeToJsonSchema(spec: CanonicalTypeSpec): Record<string, unknown> {
+  if (typeof spec === "string") {
+    switch (spec) {
+      case "string":
+        return { type: "string" };
+      case "bool":
+        return { type: "boolean" };
+      case "int":
+        return { type: "integer" };
+      case "float":
+        return { type: "number" };
+      default:
+        return { type: "object" };
+    }
+  }
+  if ("wrapper" in spec) {
+    if (spec.wrapper === "Untrusted" || spec.wrapper === "Secret") {
+      return canonicalTypeToJsonSchema(spec.inner);
+    }
+    return {
+      type: "array",
+      items: canonicalTypeToJsonSchema(spec.inner),
+    };
+  }
+  if (spec.base === "enum" || spec.base === "string") {
+    return { type: "string" };
+  }
+  if (spec.base === "int") {
+    return { type: "integer" };
+  }
+  if (spec.base === "float") {
+    return { type: "number" };
+  }
+  return { type: "string" };
+}
+
+/**
  * Builds the legacy static canonical signature string matching `riksu lock` in the Rust compiler.
  */
 export function canonicalMcpFunctionSignature(
@@ -403,12 +468,12 @@ export function computeMcpFunctionHash(
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
-/** Parses and validates a `riksu.lock` JSON string. */
+/** Parses and validates a `riksu.lock` JSON string (strict: rejects duplicate & prototype keys). */
 export function parseMcpLockfile(raw: string): McpLockfile {
   const clean = raw.startsWith("\uFEFF") ? raw.slice(1) : raw;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(clean);
+    parsed = safeJsonParseStrict(clean);
   } catch (err) {
     throw new RiksuError(
       "INVALID_LOCKFILE",
@@ -430,6 +495,7 @@ export async function loadMcpLockfile(filePath: string): Promise<McpLockfile> {
 
 export interface McpTransportOptions {
   timeoutMs?: number;
+  maxResponseBytes?: number;
   headers?: Record<string, string>;
   sessionId?: string;
   extraRedactedSecrets?: readonly string[];
@@ -464,7 +530,7 @@ function parseSseJsonRpcResponse(rawSse: string, expectedId: number | string): J
       return;
     }
     try {
-      const parsed = JSON.parse(rawData) as unknown;
+      const parsed = safeJsonParse(rawData);
       if (isPlainObject(parsed)) {
         payloads.push(parsed as JsonRpcEnvelope);
       }
@@ -529,23 +595,40 @@ export async function postMcpJsonRpc<T = unknown>(
     }
   }
 
+  const { controller, cleanup } = createRequestTimeoutController(timeoutMs);
   let response: Response;
+  let bodyText: string;
   try {
     response = await fetch(serverUrl, {
       method: "POST",
       headers,
       body: JSON.stringify(request),
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: controller.signal,
     });
+    const maxBytes = response.ok
+      ? (options.maxResponseBytes ?? MAX_HTTP_RESPONSE_BYTES)
+      : Math.min(
+          options.maxResponseBytes ?? MAX_HTTP_ERROR_RESPONSE_BYTES,
+          MAX_HTTP_ERROR_RESPONSE_BYTES,
+        );
+    bodyText = await readBoundedResponseText(response, maxBytes, controller);
   } catch (err) {
+    if (err instanceof RiksuError && err.code === "RESPONSE_TOO_LARGE") {
+      throw new RiksuError(
+        "RESPONSE_TOO_LARGE",
+        scrub(`MCP response from ${serverUrl} rejected: ${err.message}`),
+        err,
+      );
+    }
     throw new Error(scrub(`MCP request to ${serverUrl} failed: ${formatFetchError(err)}`), {
       cause: err instanceof Error ? new Error(scrub(err.message)) : undefined,
     });
+  } finally {
+    cleanup();
   }
 
   const nextSessionId = response.headers.get("mcp-session-id") ?? options.sessionId;
-  const bodyText = await response.text();
   if (!response.ok) {
     throw new Error(scrub(`MCP HTTP ${response.status} from ${serverUrl}: ${bodyText.slice(0, 300)}`));
   }
@@ -557,7 +640,7 @@ export async function postMcpJsonRpc<T = unknown>(
   } else {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(bodyText);
+      parsed = safeJsonParse(bodyText);
     } catch (err) {
       throw new Error(
         scrub(
@@ -661,8 +744,11 @@ function unwrapMcpCallResult(result: unknown): unknown {
     if (textParts.length > 0) {
       const joined = textParts.join("\n");
       try {
-        return JSON.parse(joined) as unknown;
-      } catch {
+        return safeJsonParse(joined);
+      } catch (err) {
+        if (err instanceof RiksuError && err.code === "JSON_MAX_DEPTH_EXCEEDED") {
+          throw err;
+        }
         return joined;
       }
     }
@@ -910,7 +996,9 @@ export class McpClient {
       );
     }
 
-    const lockedFn = lockedTool.functions[toolName];
+    const lockedFn = Object.prototype.hasOwnProperty.call(lockedTool.functions, toolName)
+      ? lockedTool.functions[toolName]
+      : undefined;
     if (!lockedFn) {
       throw new McpToolError(
         "MCP_LOCKFILE_MISMATCH",
@@ -921,20 +1009,22 @@ export class McpClient {
     return lockedFn;
   }
 
-  /** Verifies static local tool metadata against the attached `riksu.lock`, throwing `MCP_LOCKFILE_MISMATCH` on drift. */
+  /** Verifies static local tool metadata and locked remote descriptor integrity against the attached `riksu.lock`, throwing `MCP_LOCKFILE_MISMATCH` on drift. */
   private verifyStaticLockfile(toolName: string, riskTier: RiskTier, def?: McpToolDefinition): void {
     const lockedFn = this.lookupLockedFunction(toolName, riskTier);
     if (!lockedFn) {
       return;
     }
 
+    // Match Rust `lockfile.rs`: static `sha256` hashes local `.rk` declaration with `desc = ""`
+    // so live-synced remote descriptions never corrupt local contract integrity.
     const expectedLockedHash = computeMcpFunctionHash(
       this.serverUrl,
       toolName,
       lockedFn.riskTier,
       lockedFn.params,
       lockedFn.returnType,
-      lockedFn.description,
+      "",
     );
     if (expectedLockedHash !== lockedFn.sha256) {
       throw new McpToolError(
@@ -944,19 +1034,45 @@ export class McpClient {
       );
     }
 
+    // Also verify integrity of stored remote descriptor fields against `mcpSha256` so tampering
+    // with `description`, `inputSchema`, or `annotations` is caught across offline and live lockfiles.
+    if (lockedFn.mcpSha256) {
+      const expectedMcpHash = computeMcpSpecHash(this.serverUrl, {
+        name: toolName,
+        description: lockedFn.description,
+        inputSchema: lockedFn.inputSchema,
+        annotations: lockedFn.annotations,
+      });
+      if (expectedMcpHash !== lockedFn.mcpSha256) {
+        throw new McpToolError(
+          "MCP_LOCKFILE_MISMATCH",
+          `Lockfile integrity error for "${toolName}": stored mcpSha256 does not match locked remote descriptor fields`,
+          { serverUrl: this.serverUrl, toolName, riskTier },
+        );
+      }
+    }
+
     const liveHash = computeMcpFunctionHash(
       this.serverUrl,
       toolName,
       riskTier,
       def?.paramsSignature ?? lockedFn.params,
       def?.returnType ?? lockedFn.returnType,
-      def?.description ?? "",
+      "",
     );
 
     if (liveHash !== lockedFn.sha256) {
       throw new McpToolError(
         "MCP_LOCKFILE_MISMATCH",
         `MCP tool "${toolName}" drifted from riksu.lock (expected sha256=${lockedFn.sha256}, got ${liveHash})`,
+        { serverUrl: this.serverUrl, toolName, riskTier },
+      );
+    }
+
+    if (def?.description !== undefined && def.description !== lockedFn.description) {
+      throw new McpToolError(
+        "MCP_LOCKFILE_MISMATCH",
+        `MCP tool "${toolName}" description drifted from riksu.lock`,
         { serverUrl: this.serverUrl, toolName, riskTier },
       );
     }
@@ -1019,8 +1135,8 @@ export class McpClient {
   /**
    * Invokes an allowed MCP tool (via local `registerTool` override, live HTTP(S) JSON-RPC 2.0
    * when `mockMode` is false, or deterministic stub when `mockMode` is true), verifying any
-   * attached `riksu.lock`, validating Zod schemas, metering `BudgetGuard`, and supporting
-   * replay/dry-run interception.
+   * attached `riksu.lock`, blocking `SecretBox` / privileged `UntrustedBox` args fail-closed,
+   * validating Zod schemas, metering `BudgetGuard`, and supporting replay/dry-run interception.
    */
   async call<TResult = unknown>(
     toolName: string,
@@ -1028,7 +1144,8 @@ export class McpClient {
     options: McpCallOptions<TResult> = {},
   ): Promise<TResult> {
     const def = this.definitions.get(toolName);
-    const riskTier: RiskTier = options.riskTier ?? def?.riskTier ?? "read";
+    const declaredTier: RiskTier | undefined = options.riskTier ?? def?.riskTier;
+    const riskTier: RiskTier = declaredTier ?? "read";
 
     if (!this.isAllowed(toolName)) {
       throw new McpToolError(
@@ -1038,8 +1155,110 @@ export class McpClient {
       );
     }
 
+    // Fail-closed runtime boundary check (runs BEFORE schema parsing, hooks, or dispatch):
+    // 1. Block any SecretBox anywhere in outbound args (including nested inside an UntrustedBox).
+    // 2. Block any UntrustedBox anywhere in outbound args whenever declaredTier !== "read"
+    //    (covers @write, @destructive, and missing/unknown risk tiers).
+    const scanOutboundArgs = (
+      value: unknown,
+      pathLabel: string,
+      seen = new WeakSet<object>(),
+    ): void => {
+      if (isSecret(value)) {
+        throw new McpToolError(
+          "SECRET_EXFILTRATION_BLOCKED",
+          `Secret<T> detected in outbound argument "${pathLabel}" for MCP tool "${toolName}"`,
+          { serverUrl: this.serverUrl, toolName, riskTier },
+        );
+      }
+      if (isUntrustedBox(value)) {
+        if (declaredTier !== "read") {
+          throw new McpToolError(
+            "UNTRUSTED_ARG_IN_PRIVILEGED_SINK",
+            `UntrustedBox detected in outbound argument "${pathLabel}" for non-@read MCP tool "${toolName}" (tier: ${declaredTier ?? "unknown"})`,
+            { serverUrl: this.serverUrl, toolName, riskTier },
+          );
+        }
+        return;
+      }
+      if (Array.isArray(value)) {
+        if (seen.has(value)) {
+          return;
+        }
+        try {
+          assertSafeOutboundArgContainer(value, pathLabel);
+        } catch (err) {
+          throw new McpToolError(
+            "MCP_INPUT_VALIDATION_FAILED",
+            err instanceof Error ? err.message : String(err),
+            { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+          );
+        }
+        seen.add(value);
+        for (let i = 0; i < value.length; i += 1) {
+          scanOutboundArgs(value[i], `${pathLabel}[${i}]`, seen);
+        }
+        for (const key of Reflect.ownKeys(value)) {
+          if (typeof key === "string" && /^\d+$/.test(key)) {
+            continue;
+          }
+          const desc = Object.getOwnPropertyDescriptor(value, key);
+          if (desc) {
+            scanOutboundArgs(desc.value, `${pathLabel}.${String(key)}`, seen);
+          }
+        }
+        seen.delete(value);
+        return;
+      }
+      if (value !== null && typeof value === "object") {
+        if (seen.has(value)) {
+          return;
+        }
+        try {
+          assertSafeOutboundArgContainer(value, pathLabel);
+        } catch (err) {
+          throw new McpToolError(
+            "MCP_INPUT_VALIDATION_FAILED",
+            err instanceof Error ? err.message : String(err),
+            { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+          );
+        }
+        if (value instanceof Date) {
+          return;
+        }
+        seen.add(value);
+        for (const key of Reflect.ownKeys(value)) {
+          const desc = Object.getOwnPropertyDescriptor(value, key);
+          if (desc) {
+            scanOutboundArgs(desc.value, `${pathLabel}.${String(key)}`, seen);
+          }
+        }
+        seen.delete(value);
+      }
+    };
+    scanOutboundArgs(args, "args");
+
+    // For @read tools, prepare wireArgs by safely unboxing UntrustedBox (and still
+    // rejecting any nested SecretBox inside an UntrustedBox). Original `args` keeps
+    // UntrustedBox provenance for callLog and TraceRecorder.
+    let wireArgs: Record<string, unknown> = args;
+    if (declaredTier === "read") {
+      try {
+        wireArgs = unwrapReadToolArgSafe(args) as Record<string, unknown>;
+      } catch (err) {
+        if (err instanceof RiksuError && err.code === "SECRET_EXFILTRATION_BLOCKED") {
+          throw new McpToolError(
+            "SECRET_EXFILTRATION_BLOCKED",
+            err.message,
+            { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+          );
+        }
+        throw err;
+      }
+    }
+
     if (def?.inputSchema) {
-      const inputCheck = def.inputSchema.safeParse(args);
+      const inputCheck = def.inputSchema.safeParse(wireArgs);
       if (!inputCheck.success) {
         throw new McpToolError(
           "MCP_INPUT_VALIDATION_FAILED",
@@ -1089,7 +1308,7 @@ export class McpClient {
     if (!handledByHook) {
       try {
         if (handler) {
-          rawResult = await handler(args, { serverUrl: this.serverUrl, toolName, riskTier });
+          rawResult = await handler(wireArgs, { serverUrl: this.serverUrl, toolName, riskTier });
         } else if (isLiveMcp) {
           const rpcResponse = await postMcpJsonRpc<unknown>(
             this.serverUrl,
@@ -1099,7 +1318,7 @@ export class McpClient {
               method: "tools/call",
               params: {
                 name: toolName,
-                arguments: args,
+                arguments: wireArgs,
               },
             },
             {
@@ -1132,7 +1351,7 @@ export class McpClient {
             stub: true,
             serverUrl: this.serverUrl,
             toolName,
-            args,
+            args: wireArgs,
           };
         }
       } catch (err) {

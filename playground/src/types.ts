@@ -117,6 +117,13 @@ export interface WasmTaintInspectionResult {
   edges: TaintEdge[];
 }
 
+export interface WasmRegexCheckResult {
+  pattern: string;
+  ok: boolean;
+  diagnostics: WasmDiagnostic[];
+  durationMs: number;
+}
+
 export type WorkerRequest =
   | {
       type: "compile";
@@ -133,6 +140,11 @@ export type WorkerRequest =
       type: "inspectGraph";
       requestId: number;
       source: string;
+    }
+  | {
+      type: "checkRegex";
+      requestId: number;
+      pattern: string;
     };
 
 export type WorkerResponse =
@@ -155,13 +167,22 @@ export type WorkerResponse =
       durationMs: number;
     }
   | {
+      type: "checkRegexResult";
+      requestId: number;
+      result: WasmRegexCheckResult;
+    }
+  | {
       type: "error";
-      channel: "compile" | "verifyLock" | "inspectGraph";
+      channel: "compile" | "verifyLock" | "inspectGraph" | "checkRegex";
       requestId: number;
       message: string;
     };
 
-export type ToggleScenarioId = "taint-injection" | "budget-cap";
+export type ToggleScenarioId =
+  | "taint-injection"
+  | "budget-cap"
+  | "mcp-return-smuggling"
+  | "payout-bounds";
 
 export type PresetId =
   | ToggleScenarioId

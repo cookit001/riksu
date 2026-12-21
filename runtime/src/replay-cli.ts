@@ -1,13 +1,21 @@
 import { ReplayRunner } from "./trace.js";
 
-function parseArgs(argv: string[]): { tracePath: string; fromStep: number; dryRun: boolean } {
+function parseArgs(argv: string[]): {
+  tracePath: string;
+  fromStep: number;
+  dryRun: boolean;
+  signingKeyEnv?: string;
+} {
   const tracePath = argv[0];
   if (!tracePath) {
-    throw new Error("Usage: replay-cli <trace.rktrace> [--from-step <N>] [--dry-run]");
+    throw new Error(
+      "Usage: replay-cli <trace.rktrace> [--from-step <N>] [--dry-run] [--signing-key <ENV_VAR>]",
+    );
   }
 
   let fromStep = 1;
   let dryRun = false;
+  let signingKeyEnv: string | undefined;
 
   for (let i = 1; i < argv.length; i += 1) {
     const flag = argv[i];
@@ -21,17 +29,32 @@ function parseArgs(argv: string[]): { tracePath: string; fromStep: number; dryRu
       i += 1;
     } else if (flag === "--dry-run") {
       dryRun = true;
+    } else if (flag === "--signing-key") {
+      const raw = argv[i + 1];
+      if (!raw) {
+        throw new Error("--signing-key requires an environment variable name");
+      }
+      signingKeyEnv = raw;
+      i += 1;
     } else {
       throw new Error(`Unknown flag: ${flag}`);
     }
   }
 
-  return { tracePath, fromStep, dryRun };
+  return { tracePath, fromStep, dryRun, signingKeyEnv };
 }
 
 async function main(): Promise<void> {
-  const { tracePath, fromStep, dryRun } = parseArgs(process.argv.slice(2));
-  const runner = await ReplayRunner.fromFile(tracePath, { fromStep, dryRun });
+  const { tracePath, fromStep, dryRun, signingKeyEnv } = parseArgs(process.argv.slice(2));
+  let signingKey: string | undefined;
+  if (signingKeyEnv) {
+    const envVal = process.env[signingKeyEnv];
+    if (typeof envVal !== "string" || envVal.length === 0) {
+      throw new Error(`Signing key environment variable "${signingKeyEnv}" is unset or empty`);
+    }
+    signingKey = envVal;
+  }
+  const runner = await ReplayRunner.fromFile(tracePath, { fromStep, dryRun, signingKey });
   const result = await runner.runCassette();
 
   console.log(

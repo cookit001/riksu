@@ -1,10 +1,10 @@
-# Riksu Language Specification (v0.1.5)
+# Riksu Language Specification (v0.2.0)
 
 **Riksu** (Akkadian: *binding treaty*) is a statically-checked, security-first programming language for autonomous AI agents. It compiles `.rk` source files into clean, ejectable TypeScript using a zero-dependency **Rust** compiler.
 
 ## 1. Architecture & Repo Layout
 * **Compiler (`riksu`):** Written in Rust. Compiles `.rk` -> `.ts` + `agent.json` (A2A manifest) + optional signed `<stem>.attest.json`.
-* **Runtime (`riksu/runtime`):** Lightweight TypeScript package imported by generated code (handles LLM API calls, multi-tier cascades, MCP client bindings, budget tracking, secret redaction, tracing/replay, and `require_human` pause/resume).
+* **Runtime (`riksu/runtime`):** Lightweight TypeScript package imported by generated code (handles LLM API calls, multi-tier cascades, MCP client bindings, budget tracking, opaque `WeakMap`-backed `UntrustedBox` and `SecretBox` containers, `safeJsonParse` / `safeJsonParseStrict` prototype-pollution and duplicate-key defenses, NFKC/invisible/homoglyph validators, generic secret-prefix and query-param scrubbing, inbound webhook replay verification, hash-chained/signed `.rktrace` tracing & replay, and `require_human` pause/resume).
 
 ```text
 riksu/
@@ -32,28 +32,34 @@ riksu/
 
 ---
 
-## 2. Core Primitives (v0.1.5)
+## 2. Core Primitives (v0.2.0)
 
 ### A. Tool Declarations (Native MCP)
-Tools are imported with an explicit allow-list and risk tier (`@read`, `@write`, `@destructive`).
+Tools are imported with an explicit allow-list and risk tier (`@read`, `@write`, `@destructive`). All non-void return values from external MCP tools default to `Untrusted<T>` (preventing indirect prompt injection).
 ```riksu
 tool stripe from mcp("https://mcp.stripe.com") {
-    @read fn get_invoice(id: string) -> Invoice
-    @destructive fn refund_charge(id: string) -> bool
+    @read fn get_invoice(id: string(min: 1, max: 64, pattern: "^inv_[A-Za-z0-9]+$")) -> Invoice
+    @destructive fn refund_charge(id: string, amount_cents: int(min: 1, max: 50000), currency: enum("USD", "EUR")) -> bool
 }
 ```
 
-### B. Strict Schemas
-Structured data contracts used to enforce deterministic JSON outputs from LLMs.
+### B. Strict Schemas & Parameter Bounds
+Structured data contracts used to enforce deterministic JSON outputs from LLMs and strict Zod bounds on tool arguments. Primitive types support inline refinement constraints on both `tool` parameters and `schema` fields, and compose cleanly with `Untrusted<...>` and `Secret<...>`:
+* `int(min: <int>, max: <int>)` (either or both)
+* `float(min: <float>, max: <float>)` (finite floats; either or both)
+* `string(min: <int>, max: <int>, pattern: "<regex>")` (non-negative length bounds; whenever `pattern:` is declared, an explicit `max:` in `1..=4096` is **required** to neutralize polynomial V8 ReDoS; safe-regex subset <= 256 bytes allowing unescaped `/`, balanced groups/classes, valid character ranges including literal `-` at class start/end, valid escapes, rejecting empty `[]`/`[^]`, inverted ranges like `[z-a]`, shorthand range endpoints, `\u{...}` without `/u`, non-BMP code points and lone UTF-16 surrogates, trailing `\`, orphan/inverted/excessive quantifiers, backreferences, lookarounds, nested quantifiers, repeating groups containing alternations, directly adjacent repeating quantifiers, and multiple repeating match-all wildcards in the same branch)
+* `enum("A", "B", ...)` (non-empty unique string literals; generates TS literal union and `z.enum([...])`)
+* Generated regex checks always emit `new RegExp("<JS/JSON-escaped>")` (escaping `"`, `\`, control chars, and `U+2028`/`U+2029`) — never raw `/.../` literals.
+
 ```riksu
 schema RefundDecision {
     approved: bool
-    reason: string
+    reason: string(min: 1, max: 500)
 }
 ```
 
 ### C. Security Types
-* `Untrusted<T>`: Data from users, external APIs, or web scrapes. Must be sanitized or explicitly isolated before touching privileged sinks.
+* `Untrusted<T>`: Data from users, external APIs, or web scrapes. Enforced at runtime as an opaque `WeakMap`-backed `UntrustedBox<T>` (module-private `Symbol("riksu.untrusted")`, zero public `.unwrap()` or `.value`, throwing `UNTRUSTED_DATA_COERCION_ERROR` on `toString`/`toJSON`/`[Symbol.toPrimitive]`). Must be sanitized via `sanitize(value, validator)` or explicitly isolated with `wrapUntrusted(...)` before touching privileged sinks; `McpClient.call()` fails closed (`UNTRUSTED_ARG_IN_PRIVILEGED_SINK`) if any `UntrustedBox` reaches a non-`@read` tool. Field access on untrusted values compiles to `untrustedField(target, "field")` (rejecting `__proto__`/`constructor`/`prototype` and `SecretBox` wrappers).
 * `Secret<T>`: Credentials, PII, or API keys. Blocked from outbound prompts, logs, and external tool calls.
 
 ### D. Agents, Budgets & Prompts
@@ -83,20 +89,22 @@ agent SupportAgent(model: "fast") {
 
 ---
 
-## 3. The 5 Compile-Time Laws (v0.1.5 Security Checker)
+## 3. The 5 Compile-Time Laws (v0.2.0 Security Checker)
 The Rust `checker/` **must reject compilation** with a clear error if any of these are violated:
 
 1. **No Unlisted Tools (Capability Law):** Calling any tool function not explicitly listed in the agent's `uses [...]` block is a compile error (`E101`/`E102`).
 2. **No Unbounded Agents (Budget Law):** An `agent` block without `budget max_cost: <float>, max_steps: <int>` fails to compile (`E201`/`E202`).
 3. **Destructive Gate Law:** Any call to a `@destructive` tool must be dominated by a `require_human(...)` statement in the same control-flow path (`E301`).
-4. **Taint Boundary Law (`Untrusted<T>`):** `Untrusted<T>` values and non-boolean outputs of prompts interpolating `Untrusted<T>` cannot be passed directly to a `@write` or `@destructive` tool without passing through a validated `sanitize(value, validator)` call (`E401`–`E403`). Inside a `prompt`, the codegen wraps `Untrusted<T>` interpolations with `wrapUntrusted(...)` (`<untrusted_data>...</untrusted_data>`).
+4. **Taint Boundary Law (`Untrusted<T>`):** `Untrusted<T>` values, all non-void external MCP tool return values (default-untrusted, propagating through member access via `untrustedField(...)` and wrapped with `markUntrusted(...)` at method boundaries and MCP returns without double-wrapping), and non-boolean outputs of prompts interpolating `Untrusted<T>` cannot be passed directly to a `@write` or `@destructive` tool without passing through a validated `sanitize(value, validator)` call (`E401`–`E403`). Built-in validators (`strip_tags`, `non_empty_text`, `alphanumeric_id`, `reject_homoglyphs`, `positive_int`, `non_negative_int`, `finite_float`) apply NFKC Unicode normalization and invisible/BiDi/control-char stripping before validation; `reject_homoglyphs` detects mixed-script confusables including IDN domain/email labels (`раураl.com`, `user@аpple.com`). Inside a `prompt`, the codegen wraps `Untrusted<T>` interpolations with `wrapUntrusted(...)` (`<untrusted_data>...</untrusted_data>`).
 5. **Secret Containment Law (`Secret<T>`):** A `Secret<T>` value can never be interpolated into a `prompt`, passed to `log(...)`, returned from an agent function, or passed to external tool calls (`E501`–`E504`).
 
 ---
 
 ## 4. Transpilation Contract (`.rk` -> `.ts`)
 Generated TypeScript must be human-readable, ejectable, and import directly from `"riksu/runtime"`:
-* `schema` -> TypeScript `interface` + Zod schema for runtime validation.
-* `agent` -> TypeScript `class` initialized with a `BudgetGuard(max_cost, max_steps)`.
-* `prompt` -> `await runtime.prompt<RefundDecision>(...)` with automatic schema retry.
-* `require_human` -> `await runtime.pauseForApproval(...)` (serializes state to SQLite/JSON).
+* `schema` -> TypeScript `interface` + strict Zod schema (`z.object({...}).strict()`), emitted in topological order before any tool `ParamsSchema`. Schemas transitively containing `Untrusted<T>` are typed as `Untrusted<SchemaName>` at method/prompt boundaries. Tool parameters with refinement constraints (including declared `Schema` / `List<Schema>` params) likewise emit `.strict()` Zod objects.
+* `agent` -> TypeScript `class` initialized with a `BudgetGuard(max_cost, max_steps)` (`max_steps` bounded by `Number.MAX_SAFE_INTEGER`), emitting `param = markUntrusted(param);` for `Untrusted<T>` / untrusted-schema parameters and `param = markUntrustedList(param);` for `List<Untrusted<T>>`, `untrustedField(obj, "field")` for member access on untrusted values, and `untrustedTemplate` / `untrustedConcat` for untrusted string composition.
+* `prompt` -> `await runtime.prompt<RefundDecision>(...)` with automatic schema retry and depth-capped, prototype-pollution-safe `safeJsonParse`.
+* `require_human` -> `await runtime.pauseForApproval(...)` (serializes state to SQLite/JSON with `SecretBox` redaction and bounded `UntrustedBox` audit previews).
+* `.rktrace` -> Hash-chained cassettes (`prevHash`, `eventSha256`, top-level `integritySha256`, and optional `integrityKeyId` + `integrityHmacSha256` via `--signing-key <ENV_VAR>` on `riksu run --record` and `riksu replay`), verified identically in Rust (`compiler/src/replay.rs`) and TypeScript (`runtime/src/trace.ts`).
+* Inbound approval webhooks -> `verifyWebhookApproval(...)` verifies `x-riksu-timestamp` (5-minute replay window, 60s future skew), constant-time HMAC-SHA256 `x-riksu-signature`, and atomic single-use `checkpointId` consumption via `ReplayStore` / bounded `InMemoryReplayStore`.

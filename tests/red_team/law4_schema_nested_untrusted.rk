@@ -1,0 +1,16 @@
+schema Ticket {
+    body: Untrusted<string>
+}
+
+tool crm from mcp("https://mcp.crm.example.com") {
+    @write fn save_ticket(t: Ticket) -> bool
+}
+
+agent TicketBypassAgent(model: "fast") {
+    uses [crm.save_ticket]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn run(t: Ticket) -> bool {
+        return crm.save_ticket(t)
+    }
+}

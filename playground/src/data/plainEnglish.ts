@@ -194,6 +194,18 @@ const CODE_EXPLANATIONS: Record<string, Omit<PlainEnglishExplanation, "howToFix"
 };
 
 export function explainDiagnostic(diag: WasmDiagnostic): PlainEnglishExplanation {
+  if (diag.code === "E004" && /regex|pattern|constraint|bound|enum/i.test(diag.message)) {
+    return {
+      lawLabel: "v0.2 · Safe Bounds & Regex",
+      headline: "Unsafe regex or parameter constraint rejected",
+      whatHappened: diag.message,
+      whyBlocked:
+        "Riksu enforces a linear-time V8-safe regex subset (BMP-only, no ReDoS quantifiers) and strict parameter bounds at compile time.",
+      howToFix:
+        diag.hint ??
+        "Replace nested/backtracking quantifiers or non-BMP ranges with a bounded linear-time pattern like ^[a-z0-9_]+$.",
+    };
+  }
   const entry = CODE_EXPLANATIONS[diag.code];
   if (!entry) {
     return {
