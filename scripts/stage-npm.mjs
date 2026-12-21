@@ -133,9 +133,16 @@ for (const platform of PLATFORMS) {
 
 // 2. Stage compiled runtime/dist/* into packages/riksu/runtime/
 const runtimeDistDir = path.join(repoRoot, "runtime", "dist");
-if (!existsSync(path.join(runtimeDistDir, "index.js")) || !existsSync(path.join(runtimeDistDir, "index.d.ts"))) {
+if (
+  !existsSync(path.join(runtimeDistDir, "index.js")) ||
+  !existsSync(path.join(runtimeDistDir, "index.d.ts")) ||
+  !existsSync(path.join(runtimeDistDir, "builder", "index.js")) ||
+  !existsSync(path.join(runtimeDistDir, "builder", "index.d.ts")) ||
+  !existsSync(path.join(runtimeDistDir, "builder", "node.js")) ||
+  !existsSync(path.join(runtimeDistDir, "builder", "node.d.ts"))
+) {
   throw new Error(
-    `Missing built runtime artifacts in ${runtimeDistDir}. Run \`npm run build\` in runtime/ first.`,
+    `Missing built runtime/builder artifacts in ${runtimeDistDir}. Run \`npm run build\` in runtime/ first.`,
   );
 }
 

@@ -10,6 +10,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./builder": {
+      "types": "./dist/builder/index.d.ts",
+      "import": "./dist/builder/index.js"
+    },
+    "./builder/node": {
+      "types": "./dist/builder/node.d.ts",
+      "import": "./dist/builder/node.js"
     }
   },
   "files": [
@@ -19,7 +27,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit",
-    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs && node tests/wave2.test.mjs && node tests/wave3.test.mjs && node tests/wave4b.test.mjs && node tests/wave4c.test.mjs"
+    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs && node tests/wave2.test.mjs && node tests/wave3.test.mjs && node tests/wave4b.test.mjs && node tests/wave4c.test.mjs && node tests/builder.test.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"

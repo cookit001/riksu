@@ -26,6 +26,14 @@
       "types": "./runtime/index.d.ts",
       "import": "./runtime/index.js"
     },
+    "./builder": {
+      "types": "./runtime/builder/index.d.ts",
+      "import": "./runtime/builder/index.js"
+    },
+    "./builder/node": {
+      "types": "./runtime/builder/node.d.ts",
+      "import": "./runtime/builder/node.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
