@@ -3586,3 +3586,305 @@ fn v020_cli_subcommand_help_prints_to_stdout_and_exits_zero() {
         );
     }
 }
+
+#[test]
+fn v021_signed_refusal_traces_replay_and_tamper_parity() {
+    let riksu_bin = env!("CARGO_BIN_EXE_riksu");
+    let key = b"v021-refusal-hmac-key";
+    let tmp = std::env::temp_dir().join(format!("riksu_v021_refusal_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("create tmp");
+
+    // 1. Legacy v0.2.0 trace omitting `outcome` still verifies cleanly
+    let legacy_raw = r#"{
+  "traceVersion": 1,
+  "agentName": "LegacyAgent",
+  "model": "fast",
+  "recordedAt": "2026-12-20T19:00:00.000Z",
+  "events": [
+    { "step": 1, "kind": "llm", "costUsd": 0.001 }
+  ]
+}"#;
+    let legacy_sealed = seal_trace_json(legacy_raw, None).expect("seal legacy trace");
+    let legacy_summary =
+        parse_and_validate_trace("legacy.rktrace", &legacy_sealed, 1).expect("legacy must pass");
+    assert_eq!(legacy_summary.outcome, None);
+    assert!(legacy_summary.format_plan(1, true).contains("total_steps=1"));
+    assert!(!legacy_summary.format_plan(1, true).contains("outcome="));
+
+    // 2. Step-0 1-event refusal trace (unsigned & signed) chained off genesis prevHash
+    let step0_raw = r#"{
+  "traceVersion": 1,
+  "agentName": "LockAgent",
+  "model": "fast",
+  "recordedAt": "2026-12-21T23:00:00.000Z",
+  "outcome": "refused",
+  "events": [
+    {
+      "type": "refusal",
+      "code": "MCP_LOCKFILE_MISMATCH",
+      "phase": "mcp",
+      "tool": "get_invoice",
+      "reason": "MCP tool drifted from riksu.lock",
+      "timestamp": "2026-12-21T23:00:00.500Z"
+    }
+  ]
+}"#;
+    let step0_unsigned = seal_trace_json(step0_raw, None).expect("seal step0 unsigned");
+    let step0_signed =
+        seal_trace_json(step0_raw, Some(("env:REFUSAL_KEY", key))).expect("seal step0 signed");
+
+    let step0_file_u = tmp.join("step0_unsigned.rktrace");
+    let step0_file_s = tmp.join("step0_signed.rktrace");
+    fs::write(&step0_file_u, &step0_unsigned).expect("write step0 unsigned");
+    fs::write(&step0_file_s, &step0_signed).expect("write step0 signed");
+
+    // Unsigned refusal trace exits 0 under --inspect-only and --from-step 5
+    let out_u = std::process::Command::new(riksu_bin)
+        .args([
+            "replay",
+            step0_file_u.to_str().expect("utf8"),
+            "--inspect-only",
+            "--from-step",
+            "5",
+        ])
+        .output()
+        .expect("replay step0 unsigned");
+    assert!(
+        out_u.status.success(),
+        "step0 unsigned refusal must exit 0: {}",
+        String::from_utf8_lossy(&out_u.stderr)
+    );
+    let stdout_u = String::from_utf8_lossy(&out_u.stdout);
+    assert!(stdout_u.contains("outcome=REFUSED"), "got: {}", stdout_u);
+    assert!(stdout_u.contains("total_steps=0"), "got: {}", stdout_u);
+    assert!(stdout_u.contains("code=MCP_LOCKFILE_MISMATCH"), "got: {}", stdout_u);
+    assert!(stdout_u.contains("phase=mcp"), "got: {}", stdout_u);
+    assert!(stdout_u.contains("tool=get_invoice"), "got: {}", stdout_u);
+    assert!(
+        stdout_u.contains("reason=MCP tool drifted from riksu.lock"),
+        "got: {}",
+        stdout_u
+    );
+
+    // Signed refusal trace exits 0 with matching --signing-key and fails E007 with wrong key
+    let out_s = std::process::Command::new(riksu_bin)
+        .args([
+            "replay",
+            step0_file_s.to_str().expect("utf8"),
+            "--inspect-only",
+            "--signing-key",
+            "REFUSAL_KEY",
+        ])
+        .env("REFUSAL_KEY", "v021-refusal-hmac-key")
+        .output()
+        .expect("replay step0 signed");
+    assert!(
+        out_s.status.success(),
+        "step0 signed refusal must exit 0: {}",
+        String::from_utf8_lossy(&out_s.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out_s.stdout).contains("signed=true"));
+
+    let out_s_bad_key = std::process::Command::new(riksu_bin)
+        .args([
+            "replay",
+            step0_file_s.to_str().expect("utf8"),
+            "--inspect-only",
+            "--signing-key",
+            "REFUSAL_KEY",
+        ])
+        .env("REFUSAL_KEY", "wrong-key")
+        .output()
+        .expect("replay step0 wrong key");
+    assert!(!out_s_bad_key.status.success());
+    assert!(String::from_utf8_lossy(&out_s_bad_key.stderr).contains("E007"));
+
+    // 3. Multi-step trace ending in terminal refusal (no `tool` field) + --dry-run
+    let multi_raw = r#"{
+  "traceVersion": 1,
+  "agentName": "BudgetAgent",
+  "model": "fast",
+  "recordedAt": "2026-12-21T23:01:00.000Z",
+  "outcome": "refused",
+  "events": [
+    { "step": 1, "kind": "llm", "costUsd": 0.01 },
+    { "step": 2, "kind": "mcp", "toolName": "lookup", "riskTier": "read", "costUsd": 0.0 },
+    {
+      "type": "refusal",
+      "code": "BUDGET_STEPS_EXCEEDED",
+      "phase": "budget",
+      "reason": "Budget step limit exceeded: 3 > 2 steps",
+      "timestamp": "2026-12-21T23:01:01.000Z"
+    }
+  ]
+}"#;
+    let multi_signed =
+        seal_trace_json(multi_raw, Some(("env:REFUSAL_KEY", key))).expect("seal multi refusal");
+    let multi_summary =
+        parse_and_validate_trace_with_key("multi.rktrace", &multi_signed, 2, Some(key))
+            .expect("multi refusal must verify");
+    let multi_plan = multi_summary.format_plan(2, true);
+    assert!(multi_plan.contains("outcome=REFUSED"));
+    assert!(multi_plan.contains("total_steps=2"));
+    assert!(multi_plan.contains("step 1: llm.prompt [CACHED $0.00]"));
+    assert!(multi_plan.contains("refusal [REFUSED]: code=BUDGET_STEPS_EXCEEDED phase=budget reason="));
+    assert!(!multi_plan.contains("tool="));
+
+    // 4. 1-byte tamper cases: flip outcome, strip outcome, edit reason/code/phase, drop refusal, append event
+    let flip_outcome = step0_signed.replace("\"outcome\": \"refused\"", "\"outcome\": \"completed\"");
+    assert!(parse_and_validate_trace_with_key("flip.rktrace", &flip_outcome, 1, Some(key)).is_err());
+
+    let strip_outcome = step0_signed.replace("  \"outcome\": \"refused\",\n", "");
+    assert_ne!(strip_outcome, step0_signed, "outcome line must have been stripped");
+    assert!(
+        parse_and_validate_trace_with_key("strip.rktrace", &strip_outcome, 1, Some(key)).is_err()
+    );
+
+    let edit_reason = step0_signed.replace("drifted", "shifted");
+    assert!(parse_and_validate_trace_with_key("reason.rktrace", &edit_reason, 1, Some(key)).is_err());
+
+    let edit_code = step0_signed.replace("MCP_LOCKFILE_MISMATCH", "MCP_LOCKFILE_MISMATCI");
+    assert!(parse_and_validate_trace_with_key("code.rktrace", &edit_code, 1, Some(key)).is_err());
+
+    let edit_phase = step0_signed.replace("\"phase\": \"mcp\"", "\"phase\": \"taint\"");
+    assert!(parse_and_validate_trace_with_key("phase.rktrace", &edit_phase, 1, Some(key)).is_err());
+
+    let mut dropped_val = parse_json("drop.rktrace", &multi_signed, ERR_REPLAY)
+        .expect("parse multi")
+        .0;
+    if let JsonVal::Object(ref mut m) = dropped_val {
+        if let Some((JsonVal::Array(mut arr), sp)) = m.get("events").cloned() {
+            arr.pop();
+            m.insert("events".to_string(), (JsonVal::Array(arr), sp));
+        }
+    }
+    let dropped_json = riksu::json::pretty_json(&dropped_val);
+    let drop_errs =
+        parse_and_validate_trace_with_key("drop.rktrace", &dropped_json, 1, Some(key))
+            .expect_err("dropping refusal event must fail E007");
+    assert!(drop_errs.iter().any(|d| d.code == ERR_REPLAY));
+
+    // 5. Re-sealed structural invariant violations MUST fail closed with E007
+    // 5a. Extra unknown key on refusal event
+    let extra_key_raw = step0_raw.replace(
+        "\"phase\": \"mcp\",",
+        "\"phase\": \"mcp\",\n      \"extra\": \"nope\",",
+    );
+    let extra_key_sealed = seal_trace_json(&extra_key_raw, None).expect("seal extra key");
+    let extra_err = parse_and_validate_trace("extra.rktrace", &extra_key_sealed, 1)
+        .expect_err("unknown refusal key must fail E007");
+    assert!(extra_err.iter().any(|d| d.code == ERR_REPLAY));
+
+    // 5b. outcome: "completed" with refusal event
+    let completed_with_refusal =
+        seal_trace_json(&step0_raw.replace("\"refused\"", "\"completed\""), None)
+            .expect("seal completed with refusal");
+    assert!(parse_and_validate_trace("comp_ref.rktrace", &completed_with_refusal, 1).is_err());
+
+    // 5c. outcome: "refused" with empty events
+    let refused_empty = seal_trace_json(
+        r#"{"traceVersion":1,"agentName":"A","model":"fast","outcome":"refused","events":[]}"#,
+        None,
+    )
+    .expect("seal refused empty");
+    assert!(parse_and_validate_trace("ref_empty.rktrace", &refused_empty, 1).is_err());
+
+    // 5d. Event after refusal
+    let after_refusal_raw = r#"{
+  "traceVersion": 1,
+  "agentName": "A",
+  "model": "fast",
+  "outcome": "refused",
+  "events": [
+    {
+      "type": "refusal",
+      "code": "BUDGET_COST_EXCEEDED",
+      "phase": "budget",
+      "reason": "over budget",
+      "timestamp": "2026-12-21T23:02:00.000Z"
+    },
+    { "step": 1, "kind": "llm", "costUsd": 0.0 }
+  ]
+}"#;
+    let after_refusal_sealed = seal_trace_json(after_refusal_raw, None).expect("seal after refusal");
+    assert!(parse_and_validate_trace("after.rktrace", &after_refusal_sealed, 1).is_err());
+
+    // 5e. Duplicate refusal events
+    let dup_refusal_raw = r#"{
+  "traceVersion": 1,
+  "agentName": "A",
+  "model": "fast",
+  "outcome": "refused",
+  "events": [
+    {
+      "type": "refusal",
+      "code": "BUDGET_COST_EXCEEDED",
+      "phase": "budget",
+      "reason": "first",
+      "timestamp": "2026-12-21T23:02:00.000Z"
+    },
+    {
+      "type": "refusal",
+      "code": "BUDGET_STEPS_EXCEEDED",
+      "phase": "budget",
+      "reason": "second",
+      "timestamp": "2026-12-21T23:02:01.000Z"
+    }
+  ]
+}"#;
+    let dup_refusal_sealed = seal_trace_json(dup_refusal_raw, None).expect("seal dup refusal");
+    assert!(parse_and_validate_trace("dup_ref.rktrace", &dup_refusal_sealed, 1).is_err());
+
+    // 5f. Invalid phase enum
+    let bad_phase_raw = step0_raw.replace("\"phase\": \"mcp\"", "\"phase\": \"bogus\"");
+    let bad_phase_sealed = seal_trace_json(&bad_phase_raw, None).expect("seal bad phase");
+    assert!(parse_and_validate_trace("bad_phase.rktrace", &bad_phase_sealed, 1).is_err());
+
+    // 5g. UTF-16 length parity: 257 emoji chars = 257 scalar chars BUT 514 UTF-16 units (> 512) -> rejected!
+    let emoji_514 = "😀".repeat(257);
+    let emoji_512 = "😀".repeat(256);
+    assert_eq!(emoji_514.encode_utf16().count(), 514);
+    assert_eq!(emoji_512.encode_utf16().count(), 512);
+    let emoji_over_sealed = seal_trace_json(
+        &step0_raw.replace("MCP tool drifted from riksu.lock", &emoji_514),
+        None,
+    )
+    .expect("seal emoji 514");
+    assert!(
+        parse_and_validate_trace("emoji_over.rktrace", &emoji_over_sealed, 1).is_err(),
+        "514 UTF-16 units (257 emoji) must fail closed"
+    );
+    let emoji_ok_sealed = seal_trace_json(
+        &step0_raw.replace("MCP tool drifted from riksu.lock", &emoji_512),
+        None,
+    )
+    .expect("seal emoji 512");
+    assert!(
+        parse_and_validate_trace("emoji_ok.rktrace", &emoji_ok_sealed, 1).is_ok(),
+        "512 UTF-16 units (256 emoji) must pass"
+    );
+
+    // 5h. code > 128 UTF-16 units and tool > 256 UTF-16 units rejected
+    let code_over_sealed = seal_trace_json(
+        &step0_raw.replace("MCP_LOCKFILE_MISMATCH", &"C".repeat(129)),
+        None,
+    )
+    .expect("seal code over");
+    assert!(parse_and_validate_trace("code_over.rktrace", &code_over_sealed, 1).is_err());
+
+    let tool_over_sealed = seal_trace_json(
+        &step0_raw.replace("get_invoice", &"t".repeat(257)),
+        None,
+    )
+    .expect("seal tool over");
+    assert!(parse_and_validate_trace("tool_over.rktrace", &tool_over_sealed, 1).is_err());
+
+    // 5i. Omitted outcome with refusal event rejected
+    let omitted_outcome_raw = step0_raw.replace("  \"outcome\": \"refused\",\n", "");
+    let omitted_outcome_sealed =
+        seal_trace_json(&omitted_outcome_raw, None).expect("seal omitted outcome");
+    assert!(parse_and_validate_trace("omit_out.rktrace", &omitted_outcome_sealed, 1).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

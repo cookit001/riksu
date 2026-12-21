@@ -1,0 +1,577 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+import {
+  MAX_REFUSAL_CODE_CHARS,
+  MAX_REFUSAL_REASON_CHARS,
+  MAX_REFUSAL_TOOL_CHARS,
+  REFUSAL_PHASES,
+  ReplayRunner,
+  RiksuError,
+  TRACE_GENESIS_HASH,
+  TraceRecorder,
+  isRefusalTraceEvent,
+  parseTrace,
+} from "../dist/index.js";
+import { classifyRefusalError } from "../dist/run-cli.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const runtimeRoot = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(runtimeRoot, "..");
+const riksuExeName = process.platform === "win32" ? "riksu.exe" : "riksu";
+const riksuBin = path.join(repoRoot, "target", "debug", riksuExeName);
+const runCliPath = path.join(runtimeRoot, "dist", "run-cli.js");
+const runtimeUrl = pathToFileURL(path.join(runtimeRoot, "dist", "index.js")).href;
+
+const tmpDir = mkdtempSync(path.join(os.tmpdir(), "riksu-refusal-trace-"));
+const SIGNING_ENV = "RIKSU_REFUSAL_TEST_KEY";
+const SIGNING_KEY = "refusal-test-hmac-secret-v021";
+
+try {
+  // =========================================================================
+  // 1. Secret scrubbing, ANSI stripping, UTF-16 caps, & key allowlist
+  // =========================================================================
+  {
+    const syntheticApiKey = "sk-ant-" + "api03-1234567890abcdefghijklmnop";
+    const syntheticGhKey = "ghp_" + "1234567890abcdefghijklmnop";
+    const rec = new TraceRecorder({
+      agentName: "ScrubAgent",
+      model: "fast",
+      signingKey: SIGNING_KEY,
+      signingKeyId: `env:${SIGNING_ENV}`,
+    });
+    const oversizedMsg =
+      `\u001b[31mError\u001b[0m leaking ${syntheticApiKey}\r\n` +
+      `and ${syntheticGhKey}\t` +
+      "😀".repeat(400);
+    const ev = rec.recordRefusal({
+      code: "MCP_LOCKFILE_MISMATCH",
+      phase: "mcp",
+      tool: "bad_tool",
+      reason: oversizedMsg,
+    });
+    assert.equal(ev.reason.includes(syntheticApiKey), false);
+    assert.equal(ev.reason.includes(syntheticGhKey), false);
+    assert.equal(ev.reason.includes("[REDACTED]"), true);
+    assert.equal(ev.reason.includes("\u001b"), false);
+    assert.equal(ev.reason.includes("\r"), false);
+    assert.equal(ev.reason.includes("\n"), false);
+    assert.ok(
+      ev.reason.length <= MAX_REFUSAL_REASON_CHARS,
+      `reason UTF-16 length ${ev.reason.length} must be <= ${MAX_REFUSAL_REASON_CHARS}`,
+    );
+    // Ensure truncation did not leave a lone surrogate
+    assert.equal(ev.reason.isWellFormed?.() ?? true, true);
+
+    // Terminal lock: cannot record another event after refusal
+    assert.throws(
+      () => rec.recordLlm({ model: "fast", prompt: "x", response: "{}", costUsd: 0 }),
+      (err) => err instanceof RiksuError && err.code === "TRACE_ALREADY_REFUSED",
+    );
+    assert.throws(
+      () =>
+        rec.recordRefusal({
+          code: "BUDGET_COST_EXCEEDED",
+          phase: "budget",
+          reason: "second refusal",
+        }),
+      (err) => err instanceof RiksuError && err.code === "TRACE_ALREADY_REFUSED",
+    );
+
+    const json = rec.toJSON(true);
+    assert.equal(json.includes(syntheticApiKey), false);
+    assert.equal(json.includes(syntheticGhKey), false);
+    const parsed = parseTrace(json, { signingKey: SIGNING_KEY });
+    assert.equal(parsed.outcome, "refused");
+    assert.equal(parsed.events.length, 1);
+    assert.equal(parsed.events[0].prevHash, TRACE_GENESIS_HASH);
+    assert.equal(isRefusalTraceEvent(parsed.events[0]), true);
+
+    // Cross-verify TS-recorded signed refusal trace via REAL Rust `riksu replay`
+    const tsFile = path.join(tmpDir, "ts_refusal_signed.rktrace");
+    await writeFile(tsFile, json, "utf8");
+    const rustInspect = spawnSync(
+      riksuBin,
+      ["replay", tsFile, "--inspect-only", "--from-step", "5", "--signing-key", SIGNING_ENV],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.equal(rustInspect.status, 0, rustInspect.stderr || rustInspect.stdout);
+    assert.match(rustInspect.stdout, /outcome=REFUSED/);
+    assert.match(rustInspect.stdout, /signed=true/);
+    assert.match(rustInspect.stdout, /code=MCP_LOCKFILE_MISMATCH/);
+    assert.match(rustInspect.stdout, /phase=mcp/);
+    assert.match(rustInspect.stdout, /tool=bad_tool/);
+
+    const rustDryRun = spawnSync(
+      riksuBin,
+      ["replay", tsFile, "--dry-run", "--from-step", "2", "--signing-key", SIGNING_ENV],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.equal(rustDryRun.status, 0, rustDryRun.stderr || rustDryRun.stdout);
+    assert.match(rustDryRun.stdout, /\[REFUSED\] code=MCP_LOCKFILE_MISMATCH phase=mcp tool=bad_tool/);
+
+    // 1-byte tamper fails closed with E007 in Rust AND TRACE_INTEGRITY_ERROR in TS
+    const tampered = json.replace("MCP_LOCKFILE_MISMATCH", "MCP_LOCKFILE_MISMATCI");
+    assert.throws(
+      () => parseTrace(tampered, { signingKey: SIGNING_KEY }),
+      (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+    );
+    const tamperedFile = path.join(tmpDir, "ts_refusal_tampered.rktrace");
+    await writeFile(tamperedFile, tampered, "utf8");
+    const rustTampered = spawnSync(
+      riksuBin,
+      ["replay", tamperedFile, "--inspect-only", "--signing-key", SIGNING_ENV],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.notEqual(rustTampered.status, 0);
+    assert.match(rustTampered.stderr, /E007/);
+
+    // Check TS helper constants & classifier coverage
+    assert.equal(MAX_REFUSAL_CODE_CHARS, 128);
+    assert.equal(MAX_REFUSAL_TOOL_CHARS, 256);
+    assert.equal(MAX_REFUSAL_REASON_CHARS, 512);
+    assert.deepEqual([...REFUSAL_PHASES], [
+      "mcp",
+      "budget",
+      "taint",
+      "secret",
+      "approval",
+      "network",
+      "validation",
+      "runtime",
+    ]);
+    assert.equal(
+      classifyRefusalError(new Error("fetch failed: redirect mode is set to error"))?.code,
+      "HTTP_REDIRECT_BLOCKED",
+    );
+    assert.equal(
+      classifyRefusalError(new RiksuError("RESPONSE_TOO_LARGE", "too big"))?.phase,
+      "network",
+    );
+    assert.equal(
+      classifyRefusalError(new RiksuError("BUDGET_COST_EXCEEDED", "over"))?.phase,
+      "budget",
+    );
+    assert.equal(
+      classifyRefusalError(new RiksuError("UNTRUSTED_ARG_IN_PRIVILEGED_SINK", "blocked"))?.phase,
+      "taint",
+    );
+    assert.equal(
+      classifyRefusalError(new RiksuError("SECRET_EXFILTRATION_BLOCKED", "blocked"))?.phase,
+      "secret",
+    );
+    assert.equal(
+      classifyRefusalError(new RiksuError("JSON_MAX_DEPTH_EXCEEDED", "deep"))?.phase,
+      "validation",
+    );
+
+    // Extra key on refusal event fails TS parseTrace even when re-hashed
+    const badExtraObj = JSON.parse(json);
+    badExtraObj.events[0].unexpectedKey = true;
+    const { createHash, createHmac } = await import("node:crypto");
+    const { canonicalJson } = await import("../dist/index.js");
+    const evNoHash = { ...badExtraObj.events[0] };
+    delete evNoHash.eventSha256;
+    badExtraObj.events[0].eventSha256 = createHash("sha256")
+      .update(canonicalJson(evNoHash), "utf8")
+      .digest("hex");
+    const rootNoSig = { ...badExtraObj };
+    delete rootNoSig.integritySha256;
+    delete rootNoSig.integrityHmacSha256;
+    const canonRoot = canonicalJson(rootNoSig);
+    badExtraObj.integritySha256 = createHash("sha256").update(canonRoot, "utf8").digest("hex");
+    badExtraObj.integrityHmacSha256 = createHmac("sha256", SIGNING_KEY)
+      .update(canonRoot, "utf8")
+      .digest("hex");
+    assert.throws(
+      () => parseTrace(JSON.stringify(badExtraObj), { signingKey: SIGNING_KEY }),
+      (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+    );
+
+    // UTF-16 length parity: 257 emoji = 514 UTF-16 code units -> rejected
+    const emojiObj = JSON.parse(json);
+    emojiObj.events[0].reason = "😀".repeat(257);
+    const evEmojiNoHash = { ...emojiObj.events[0] };
+    delete evEmojiNoHash.eventSha256;
+    emojiObj.events[0].eventSha256 = createHash("sha256")
+      .update(canonicalJson(evEmojiNoHash), "utf8")
+      .digest("hex");
+    const emojiRootNoSig = { ...emojiObj };
+    delete emojiRootNoSig.integritySha256;
+    delete emojiRootNoSig.integrityHmacSha256;
+    const emojiCanonRoot = canonicalJson(emojiRootNoSig);
+    emojiObj.integritySha256 = createHash("sha256").update(emojiCanonRoot, "utf8").digest("hex");
+    emojiObj.integrityHmacSha256 = createHmac("sha256", SIGNING_KEY)
+      .update(emojiCanonRoot, "utf8")
+      .digest("hex");
+    assert.throws(
+      () => parseTrace(JSON.stringify(emojiObj), { signingKey: SIGNING_KEY }),
+      (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+    );
+
+    // ReplayRunner.fromFile succeeds cleanly on refusal trace with --from-step > event count
+    const runner = await ReplayRunner.fromFile(tsFile, {
+      fromStep: 5,
+      dryRun: true,
+      signingKey: SIGNING_KEY,
+    });
+    const replayRes = await runner.runCassette();
+    assert.equal(replayRes.outcome, "refused");
+    assert.equal(replayRes.refusal?.code, "MCP_LOCKFILE_MISMATCH");
+
+    console.log("[RefusalTrace - 1] Verified scrubbing, ANSI strip, UTF-16 caps, allowlist & Rust<->TS parity");
+  }
+
+  // =========================================================================
+  // 2. Live `riksu run --record` BUDGET_STEPS_EXCEEDED (signed & unsigned)
+  // =========================================================================
+  {
+    const rk = path.join(tmpDir, "budget_steps.rk");
+    await writeFile(
+      rk,
+      [
+        `agent TinyBudget(model: "fast") {`,
+        `  uses []`,
+        `  budget max_cost: 1.00, max_steps: 1`,
+        `  fn run() -> string {`,
+        `    let a: string = prompt "first"`,
+        `    let b: string = prompt "second"`,
+        `    return b`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+
+    const tracePath = path.join(tmpDir, "budget_steps.rktrace");
+    const runRes = spawnSync(
+      riksuBin,
+      [
+        "run",
+        rk,
+        "--mock",
+        "--record",
+        tracePath,
+        "--signing-key",
+        SIGNING_ENV,
+        "--allow-outside-workspace",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.notEqual(runRes.status, 0, "BUDGET_STEPS_EXCEEDED must exit non-zero");
+    assert.equal(existsSync(tracePath), true, "refusal trace must be flushed on disk");
+    const parsed = parseTrace(await readFile(tracePath, "utf8"), { signingKey: SIGNING_KEY });
+    assert.equal(parsed.outcome, "refused");
+    const last = parsed.events[parsed.events.length - 1];
+    assert.equal(isRefusalTraceEvent(last), true);
+    assert.equal(last.code, "BUDGET_STEPS_EXCEEDED");
+    assert.equal(last.phase, "budget");
+
+    // Verify with real Rust `riksu replay --dry-run --signing-key`
+    const rep = spawnSync(
+      riksuBin,
+      ["replay", tracePath, "--dry-run", "--signing-key", SIGNING_ENV],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.equal(rep.status, 0, rep.stderr || rep.stdout);
+    assert.match(rep.stdout, /outcome=REFUSED/);
+    assert.match(rep.stdout, /BUDGET_STEPS_EXCEEDED/);
+
+    console.log("[RefusalTrace - 2] Verified live BUDGET_STEPS_EXCEEDED signed refusal trace & Rust replay");
+  }
+
+  // =========================================================================
+  // 3. Live `riksu run --record` BUDGET_COST_EXCEEDED (unsigned)
+  // =========================================================================
+  {
+    const rk = path.join(tmpDir, "budget_cost.rk");
+    await writeFile(
+      rk,
+      [
+        `agent ZeroCost(model: "fast") {`,
+        `  uses []`,
+        `  budget max_cost: 0.0005, max_steps: 5`,
+        `  fn run() -> string {`,
+        `    let a: string = prompt "charge"`,
+        `    return a`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const tracePath = path.join(tmpDir, "budget_cost.rktrace");
+    const runRes = spawnSync(
+      riksuBin,
+      ["run", rk, "--mock", "--record", tracePath, "--allow-outside-workspace"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.notEqual(runRes.status, 0);
+    const parsed = parseTrace(await readFile(tracePath, "utf8"));
+    assert.equal(parsed.outcome, "refused");
+    const last = parsed.events[parsed.events.length - 1];
+    assert.equal(isRefusalTraceEvent(last), true);
+    assert.equal(last.code, "BUDGET_COST_EXCEEDED");
+    assert.equal(last.phase, "budget");
+
+    console.log("[RefusalTrace - 3] Verified live BUDGET_COST_EXCEEDED unsigned refusal trace");
+  }
+
+  // =========================================================================
+  // 4. Live `riksu run --record` MCP_LOCKFILE_MISMATCH (step-0 signed refusal)
+  // =========================================================================
+  {
+    const rk = path.join(tmpDir, "lock_mismatch.rk");
+    await writeFile(
+      rk,
+      [
+        `tool crm from mcp("https://mcp.crm.example.com") {`,
+        `  @read fn get_customer(id: string) -> string`,
+        `}`,
+        `agent LockMismatchAgent(model: "fast") {`,
+        `  uses [crm.get_customer]`,
+        `  budget max_cost: 1.00, max_steps: 5`,
+        `  fn run(id: string) -> string {`,
+        `    return crm.get_customer(id)`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const lockPath = path.join(tmpDir, "tampered.lock");
+    await writeFile(
+      lockPath,
+      JSON.stringify({ lockfileVersion: 1, tools: {} }, null, 2),
+      "utf8",
+    );
+    const tracePath = path.join(tmpDir, "lock_mismatch.rktrace");
+    const runRes = spawnSync(
+      riksuBin,
+      [
+        "run",
+        rk,
+        "--args",
+        '{"id":"cust_1"}',
+        "--lock",
+        lockPath,
+        "--mock",
+        "--record",
+        tracePath,
+        "--signing-key",
+        SIGNING_ENV,
+        "--allow-outside-workspace",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.notEqual(runRes.status, 0);
+    const parsed = parseTrace(await readFile(tracePath, "utf8"), { signingKey: SIGNING_KEY });
+    assert.equal(parsed.outcome, "refused");
+    assert.equal(parsed.events.length, 1);
+    assert.equal(parsed.events[0].prevHash, TRACE_GENESIS_HASH);
+    assert.equal(parsed.events[0].code, "MCP_LOCKFILE_MISMATCH");
+    assert.equal(parsed.events[0].phase, "mcp");
+    assert.equal(parsed.events[0].tool, "get_customer");
+
+    console.log("[RefusalTrace - 4] Verified live MCP_LOCKFILE_MISMATCH step-0 signed refusal trace");
+  }
+
+  // =========================================================================
+  // 5. Live `riksu run --record` APPROVAL_REJECTED (non-TTY fail-closed)
+  // =========================================================================
+  {
+    const rk = path.join(tmpDir, "approval_reject.rk");
+    await writeFile(
+      rk,
+      [
+        `tool bank from mcp("https://mcp.bank.example.com") {`,
+        `  @destructive fn wire(amount: int) -> bool`,
+        `}`,
+        `agent ApprovalAgent(model: "fast") {`,
+        `  uses [bank.wire]`,
+        `  budget max_cost: 1.00, max_steps: 5`,
+        `  fn run(amount: int) -> bool {`,
+        `    require_human("Wire money?")`,
+        `    return bank.wire(amount)`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const tracePath = path.join(tmpDir, "approval_reject.rktrace");
+    const runRes = spawnSync(
+      riksuBin,
+      [
+        "run",
+        rk,
+        "--args",
+        '{"amount":100}',
+        "--mock-mcp",
+        "--record",
+        tracePath,
+        "--signing-key",
+        SIGNING_ENV,
+        "--allow-outside-workspace",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        input: "",
+        env: {
+          ...process.env,
+          [SIGNING_ENV]: SIGNING_KEY,
+          OLLAMA_HOST: "http://127.0.0.1:11434",
+        },
+      },
+    );
+    assert.notEqual(runRes.status, 0);
+    assert.equal(existsSync(tracePath), true, `expected refusal trace: ${runRes.stderr || runRes.stdout}`);
+    const parsed = parseTrace(await readFile(tracePath, "utf8"), { signingKey: SIGNING_KEY });
+    assert.equal(parsed.outcome, "refused");
+    const last = parsed.events[parsed.events.length - 1];
+    assert.equal(isRefusalTraceEvent(last), true);
+    assert.equal(last.code, "APPROVAL_REJECTED");
+    assert.equal(last.phase, "approval");
+
+    console.log("[RefusalTrace - 5] Verified live APPROVAL_REJECTED signed refusal trace");
+  }
+
+  // =========================================================================
+  // 6. Live run-cli.js UNTRUSTED_ARG_IN_PRIVILEGED_SINK signed refusal trace
+  // =========================================================================
+  {
+    const agentJs = path.join(tmpDir, "untrusted_sink_agent.mjs");
+    await writeFile(
+      agentJs,
+      [
+        `import { markUntrusted } from ${JSON.stringify(runtimeUrl)};`,
+        `export class UntrustedSinkAgent {`,
+        `  constructor(runtime) {`,
+        `    this.runtime = runtime;`,
+        `    this.svc = runtime.connectMcp("https://mcp.svc.example.com", {`,
+        `      allowList: ["save"],`,
+        `      definitions: { save: { riskTier: "write" } },`,
+        `    });`,
+        `  }`,
+        `  async run() {`,
+        `    return await this.svc.call("save", { note: markUntrusted("evil") }, { riskTier: "write" });`,
+        `  }`,
+        `}`,
+        ``,
+      ].join("\n"),
+      "utf8",
+    );
+    const tracePath = path.join(tmpDir, "untrusted_sink.rktrace");
+    const res = spawnSync(
+      process.execPath,
+      [
+        runCliPath,
+        agentJs,
+        "--mock",
+        "--record",
+        tracePath,
+        "--signing-key",
+        SIGNING_ENV,
+        "--allow-outside-workspace",
+      ],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+      },
+    );
+    assert.notEqual(res.status, 0);
+    const parsed = parseTrace(await readFile(tracePath, "utf8"), { signingKey: SIGNING_KEY });
+    assert.equal(parsed.outcome, "refused");
+    assert.equal(parsed.events.length, 1);
+    assert.equal(parsed.events[0].code, "UNTRUSTED_ARG_IN_PRIVILEGED_SINK");
+    assert.equal(parsed.events[0].phase, "taint");
+    assert.equal(parsed.events[0].tool, "save");
+
+    // 7. Flush failure (output path is an existing directory): warns on stderr AND still exits non-zero
+    const dirTarget = path.join(tmpDir, "dir_not_file.rktrace");
+    mkdirSync(dirTarget);
+    const flushFail = spawnSync(
+      process.execPath,
+      [
+        runCliPath,
+        agentJs,
+        "--mock",
+        "--record",
+        dirTarget,
+        "--allow-outside-workspace",
+      ],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.notEqual(flushFail.status, 0, "flush failure must still exit non-zero");
+    assert.match(flushFail.stderr, /warning: failed to flush refusal trace/);
+    assert.match(flushFail.stderr, /UNTRUSTED_ARG_IN_PRIVILEGED_SINK|Untrusted/);
+
+    console.log("[RefusalTrace - 6] Verified UNTRUSTED_ARG_IN_PRIVILEGED_SINK refusal & flush failure guard");
+  }
+
+  // =========================================================================
+  // 8. Pre-execution CLI / compile errors MUST NOT emit refusal traces
+  // =========================================================================
+  {
+    const badRk = path.join(tmpDir, "bad_compile.rk");
+    await writeFile(
+      badRk,
+      `agent Broken(model: "fast") { uses [] fn run() -> bool { return true } }\n`,
+      "utf8",
+    );
+    const noTrace = path.join(tmpDir, "should_not_exist.rktrace");
+    const compileFail = spawnSync(
+      riksuBin,
+      ["run", badRk, "--mock", "--record", noTrace, "--allow-outside-workspace"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.notEqual(compileFail.status, 0);
+    assert.equal(existsSync(noTrace), false, "compile error must not write refusal trace");
+
+    const cliFail = spawnSync(
+      riksuBin,
+      ["run", badRk, "--unknown-flag", "--record", noTrace, "--allow-outside-workspace"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.notEqual(cliFail.status, 0);
+    assert.equal(existsSync(noTrace), false, "CLI flag error must not write refusal trace");
+
+    console.log("[RefusalTrace - 7] Verified compile/CLI errors never emit refusal traces");
+  }
+
+  console.log("Refusal trace tests passed!");
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true });
+}

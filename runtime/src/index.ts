@@ -149,19 +149,27 @@ export {
 } from "./mcp-lock-sync.js";
 
 export {
+  MAX_REFUSAL_CODE_CHARS,
+  MAX_REFUSAL_REASON_CHARS,
+  MAX_REFUSAL_TOOL_CHARS,
+  REFUSAL_PHASES,
   ReplayRunner,
   TRACE_GENESIS_HASH,
   TraceRecorder,
+  isRefusalTraceEvent,
   parseTrace,
   verifyTraceIntegrity,
   type DryRunMockedCall,
   type LlmTraceEvent,
   type McpTraceEvent,
   type ParseTraceOptions,
+  type RefusalPhase,
+  type RefusalTraceEvent,
   type ReplayCassetteResult,
   type ReplayRunnerOptions,
   type RiksuTrace,
   type TraceEvent,
+  type TraceOutcome,
   type TraceRecorderOptions,
 } from "./trace.js";
 
@@ -202,6 +210,7 @@ export {
   safeJsonParseStrict,
   sanitize,
   sanitizeAsync,
+  stripAnsiAndControlChars,
   strip_tags,
   untrustedConcat,
   untrustedField,

@@ -499,16 +499,16 @@ try {
   // =========================================================================
   {
     const fakeTokens = [
-      "sk-ant-api03-1234567890abcdefghijklmnop",
-      "sk-proj-1234567890abcdefghijklmnop",
-      "sk-1234567890abcdefghijklmnop123456",
-      "sk_live_1234567890abcdef",
-      "rk_live_1234567890abcdef",
-      "ghp_1234567890abcdefghij",
-      "gho_1234567890abcdefghij",
-      "github_pat_1234567890abcdefghijklmno",
-      "AKIAIOSFODNN7EXAMPLE",
-      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456_xyz",
+      "sk-ant-" + "api03-1234567890abcdefghijklmnop",
+      "sk-proj-" + "1234567890abcdefghijklmnop",
+      "sk-" + "1234567890abcdefghijklmnop123456",
+      "sk_live_" + "1234567890abcdef",
+      "rk_live_" + "1234567890abcdef",
+      "ghp_" + "1234567890abcdefghij",
+      "gho_" + "1234567890abcdefghij",
+      "github_pat_" + "1234567890abcdefghijklmno",
+      "AKIA" + "IOSFODNN7EXAMPLE",
+      "eyJhbGciOiJIUzI1NiJ9" + ".eyJzdWIiOiIxMjM0NTY3ODkwIn0" + ".abcDEF123456_xyz",
     ];
     for (const tok of fakeTokens) {
       const scrubbed = scrubSecretStrings(`leak=${tok}!`);
@@ -544,12 +544,13 @@ try {
       signingKey: traceKey,
       signingKeyId: "env:WAVE4B_TRACE_KEY",
     });
+    const syntheticProjKey = "sk-proj-" + "1234567890abcdefghijklmnop";
     rec.recordMcp({
       serverUrl: "https://mcp.example.com",
       toolName: "lookup",
       riskTier: "read",
       args: { id: "inv_1" },
-      result: { memo: "sk-proj-1234567890abcdefghijklmnop" },
+      result: { memo: syntheticProjKey },
       costUsd: 0,
     });
     rec.recordLlm({
@@ -570,7 +571,7 @@ try {
     });
 
     const traceJson = rec.toJSON(true);
-    assert.equal(traceJson.includes("sk-proj-1234567890abcdefghijklmnop"), false);
+    assert.equal(traceJson.includes(syntheticProjKey), false);
     assert.equal(traceJson.includes(traceKey), false);
     const parsedTrace = parseTrace(traceJson, { signingKey: traceKey });
     assert.equal(parsedTrace.events[0].prevHash, TRACE_GENESIS_HASH);

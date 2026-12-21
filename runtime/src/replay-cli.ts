@@ -57,8 +57,9 @@ async function main(): Promise<void> {
   const runner = await ReplayRunner.fromFile(tracePath, { fromStep, dryRun, signingKey });
   const result = await runner.runCassette();
 
+  const outcomePart = result.outcome ? ` outcome=${result.outcome.toUpperCase()}` : "";
   console.log(
-    `Replay complete: agent=${result.agentName} cached=${result.cachedSteps} active=${result.activeSteps} mocked=${result.dryRunMockedCalls.length} apiCost=$${result.totalApiCostUsd.toFixed(4)} duration=${result.durationMs}ms`,
+    `Replay complete: agent=${result.agentName}${outcomePart} cached=${result.cachedSteps} active=${result.activeSteps} mocked=${result.dryRunMockedCalls.length} apiCost=$${result.totalApiCostUsd.toFixed(4)} duration=${result.durationMs}ms`,
   );
   if (result.dryRunMockedCalls.length > 0) {
     for (const call of result.dryRunMockedCalls) {
@@ -66,6 +67,11 @@ async function main(): Promise<void> {
         `  [DRY-RUN MOCKED] step=${call.step} tool=${call.toolName} (@${call.riskTier}) args=${JSON.stringify(call.args)}`,
       );
     }
+  }
+  if (result.refusal) {
+    const r = result.refusal;
+    const toolPart = r.tool ? ` tool=${r.tool}` : "";
+    console.log(`  [REFUSED] code=${r.code} phase=${r.phase}${toolPart} reason=${r.reason}`);
   }
 }
 

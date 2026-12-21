@@ -23,10 +23,43 @@ import {
   safeJsonParseStrict,
   scrubSecretStrings,
   scrubSecretsDeep,
+  stripAnsiAndControlChars,
 } from "./security.js";
 
 export const TRACE_GENESIS_HASH = "0".repeat(64);
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+const ISO_8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+export type TraceOutcome = "completed" | "refused";
+
+export const REFUSAL_PHASES = [
+  "mcp",
+  "budget",
+  "taint",
+  "secret",
+  "approval",
+  "network",
+  "validation",
+  "runtime",
+] as const;
+
+export type RefusalPhase = (typeof REFUSAL_PHASES)[number];
+
+const REFUSAL_PHASE_SET = new Set<string>(REFUSAL_PHASES);
+const REFUSAL_ALLOWED_KEYS = new Set<string>([
+  "type",
+  "code",
+  "phase",
+  "reason",
+  "timestamp",
+  "prevHash",
+  "eventSha256",
+  "tool",
+]);
+
+export const MAX_REFUSAL_CODE_CHARS = 128;
+export const MAX_REFUSAL_TOOL_CHARS = 256;
+export const MAX_REFUSAL_REASON_CHARS = 512;
 
 export interface LlmTraceEvent {
   step: number;
@@ -59,13 +92,29 @@ export interface McpTraceEvent {
   eventSha256?: string;
 }
 
-export type TraceEvent = LlmTraceEvent | McpTraceEvent;
+export interface RefusalTraceEvent {
+  type: "refusal";
+  code: string;
+  phase: RefusalPhase;
+  reason: string;
+  timestamp: string;
+  tool?: string;
+  prevHash?: string;
+  eventSha256?: string;
+}
+
+export type TraceEvent = LlmTraceEvent | McpTraceEvent | RefusalTraceEvent;
+
+export function isRefusalTraceEvent(ev: TraceEvent): ev is RefusalTraceEvent {
+  return "type" in ev && ev.type === "refusal";
+}
 
 export interface RiksuTrace {
   traceVersion: number;
   agentName: string;
   model: string;
   recordedAt: string;
+  outcome?: TraceOutcome;
   events: TraceEvent[];
   integrityKeyId?: string;
   integritySha256?: string;
@@ -104,6 +153,71 @@ export interface ReplayCassetteResult {
   dryRunMockedCalls: DryRunMockedCall[];
   totalApiCostUsd: number;
   durationMs: number;
+  outcome?: TraceOutcome;
+  refusal?: RefusalTraceEvent;
+}
+
+function isValidIso8601Timestamp(value: string): boolean {
+  const m = ISO_8601_RE.exec(value);
+  if (!m) {
+    return false;
+  }
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) {
+    return false;
+  }
+  if (hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  if (m[7]) {
+    const offHour = Number(m[8]);
+    const offMin = Number(m[9]);
+    if (offHour > 23 || offMin > 59) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function truncateUtf16Safe(text: string, maxUnits: number, suffix = "...[truncated]"): string {
+  if (text.length <= maxUnits) {
+    return text;
+  }
+  const effectiveSuffix = suffix.length >= maxUnits ? "" : suffix;
+  let end = maxUnits - effectiveSuffix.length;
+  if (end > 0) {
+    const last = text.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return `${text.slice(0, end)}${effectiveSuffix}`;
+}
+
+function sanitizeRefusalText(
+  raw: unknown,
+  secrets: readonly string[],
+  maxUnits: number,
+  suffix = "...[truncated]",
+): string {
+  const scrubbed = scrubSecretsDeep(raw, secrets);
+  let text: string;
+  if (typeof scrubbed === "string") {
+    text = scrubbed;
+  } else {
+    try {
+      text = JSON.stringify(scrubbed) ?? String(scrubbed);
+    } catch {
+      text = String(scrubbed);
+    }
+  }
+  const stripped = stripAnsiAndControlChars(text).replace(/\s+/g, " ").trim();
+  const rescrubbed = scrubSecretStrings(stripped, secrets);
+  return truncateUtf16Safe(rescrubbed, maxUnits, suffix);
 }
 
 function redactTraceValue(
@@ -198,50 +312,29 @@ export function verifyTraceIntegrity(
   trace: RiksuTrace,
   options: { signingKey?: string | Uint8Array } = {},
 ): void {
+  if (Object.prototype.hasOwnProperty.call(trace, "outcome")) {
+    const outcome = (trace as unknown as Record<string, unknown>).outcome;
+    if (outcome !== "completed" && outcome !== "refused") {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace outcome must be "completed" or "refused" when present`,
+      );
+    }
+  }
+
   if (!Array.isArray(trace.events)) {
     throw new RiksuError("TRACE_INTEGRITY_ERROR", "Trace is missing events array");
   }
 
   let expectedPrev = TRACE_GENESIS_HASH;
   let prevStep = 0;
+  let refusalCount = 0;
   for (let i = 0; i < trace.events.length; i += 1) {
     const ev = trace.events[i] as unknown as Record<string, unknown> | null;
     if (ev === null || typeof ev !== "object" || Array.isArray(ev)) {
       throw new RiksuError(
         "TRACE_INTEGRITY_ERROR",
         `Trace event at index ${i} must be a JSON object`,
-      );
-    }
-    // Structural parity with Rust compiler/src/replay.rs
-    if (
-      typeof ev.step !== "number" ||
-      !Number.isSafeInteger(ev.step) ||
-      ev.step < 1 ||
-      ev.step <= prevStep
-    ) {
-      throw new RiksuError(
-        "TRACE_INTEGRITY_ERROR",
-        `Trace event at index ${i} step must be a strictly ascending positive safe integer`,
-      );
-    }
-    prevStep = ev.step;
-    if (ev.kind === "mcp") {
-      if (typeof ev.toolName !== "string" || ev.toolName.length === 0) {
-        throw new RiksuError(
-          "TRACE_INTEGRITY_ERROR",
-          `Trace mcp event at index ${i} must include non-empty toolName`,
-        );
-      }
-      if (ev.riskTier !== "read" && ev.riskTier !== "write" && ev.riskTier !== "destructive") {
-        throw new RiksuError(
-          "TRACE_INTEGRITY_ERROR",
-          `Trace mcp event at index ${i} riskTier must be "read", "write", or "destructive"`,
-        );
-      }
-    } else if (ev.kind !== "llm") {
-      throw new RiksuError(
-        "TRACE_INTEGRITY_ERROR",
-        `Trace event at index ${i} has unknown kind "${String(ev.kind)}" (expected "llm" or "mcp")`,
       );
     }
     if (typeof ev.prevHash !== "string" || !HEX_64_RE.test(ev.prevHash)) {
@@ -289,6 +382,125 @@ export function verifyTraceIntegrity(
       );
     }
     expectedPrev = expectedEventDigest.toString("hex");
+
+    // Structural parity with Rust compiler/src/replay.rs
+    if (Object.prototype.hasOwnProperty.call(ev, "type")) {
+      if (ev.type !== "refusal") {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace event at index ${i} has unknown type "${String(ev.type)}" (expected "refusal")`,
+        );
+      }
+      for (const key of Object.keys(ev)) {
+        if (!REFUSAL_ALLOWED_KEYS.has(key)) {
+          throw new RiksuError(
+            "TRACE_INTEGRITY_ERROR",
+            `Trace refusal event at index ${i} contains unknown key "${key}"`,
+          );
+        }
+      }
+      if (refusalCount > 0 || i !== trace.events.length - 1) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace refusal event at index ${i} must be unique and strictly the final event`,
+        );
+      }
+      if (
+        typeof ev.code !== "string" ||
+        ev.code.trim().length === 0 ||
+        ev.code.length > MAX_REFUSAL_CODE_CHARS
+      ) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace refusal event at index ${i} code must be a non-empty string <= ${MAX_REFUSAL_CODE_CHARS} UTF-16 code units`,
+        );
+      }
+      if (typeof ev.phase !== "string" || !REFUSAL_PHASE_SET.has(ev.phase)) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace refusal event at index ${i} phase "${String(ev.phase)}" is invalid`,
+        );
+      }
+      if (typeof ev.reason !== "string" || ev.reason.length > MAX_REFUSAL_REASON_CHARS) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace refusal event at index ${i} reason must be a string <= ${MAX_REFUSAL_REASON_CHARS} UTF-16 code units`,
+        );
+      }
+      if (typeof ev.timestamp !== "string" || !isValidIso8601Timestamp(ev.timestamp)) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace refusal event at index ${i} timestamp must be a valid ISO-8601 string`,
+        );
+      }
+      if (Object.prototype.hasOwnProperty.call(ev, "tool")) {
+        if (
+          typeof ev.tool !== "string" ||
+          ev.tool.trim().length === 0 ||
+          ev.tool.length > MAX_REFUSAL_TOOL_CHARS
+        ) {
+          throw new RiksuError(
+            "TRACE_INTEGRITY_ERROR",
+            `Trace refusal event at index ${i} tool must be a non-empty string <= ${MAX_REFUSAL_TOOL_CHARS} UTF-16 code units`,
+          );
+        }
+      }
+      refusalCount += 1;
+      continue;
+    }
+
+    if (refusalCount > 0) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} cannot follow a terminal refusal event`,
+      );
+    }
+
+    if (
+      typeof ev.step !== "number" ||
+      !Number.isSafeInteger(ev.step) ||
+      ev.step < 1 ||
+      ev.step <= prevStep
+    ) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} step must be a strictly ascending positive safe integer`,
+      );
+    }
+    prevStep = ev.step;
+    if (ev.kind === "mcp") {
+      if (typeof ev.toolName !== "string" || ev.toolName.length === 0) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace mcp event at index ${i} must include non-empty toolName`,
+        );
+      }
+      if (ev.riskTier !== "read" && ev.riskTier !== "write" && ev.riskTier !== "destructive") {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          `Trace mcp event at index ${i} riskTier must be "read", "write", or "destructive"`,
+        );
+      }
+    } else if (ev.kind !== "llm") {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        `Trace event at index ${i} has unknown kind "${String(ev.kind)}" (expected "llm" or "mcp")`,
+      );
+    }
+  }
+
+  if (trace.outcome === "refused") {
+    if (trace.events.length === 0 || refusalCount !== 1) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        'Trace with outcome "refused" must be non-empty and end with exactly one refusal event',
+      );
+    }
+  } else if (refusalCount !== 0) {
+    throw new RiksuError(
+      "TRACE_INTEGRITY_ERROR",
+      'Trace with outcome "completed" or omitted outcome must contain zero refusal events',
+    );
   }
 
   if (typeof trace.integritySha256 !== "string" || !HEX_64_RE.test(trace.integritySha256)) {
@@ -372,6 +584,7 @@ export class TraceRecorder {
   readonly model: string;
   readonly recordedAt: string;
   private readonly events: TraceEvent[] = [];
+  private outcome: TraceOutcome = "completed";
   #redactedSecrets: string[] = [];
   #signingKey?: Buffer;
   #signingKeyId?: string;
@@ -405,6 +618,12 @@ export class TraceRecorder {
   }
 
   recordLlm(entry: Omit<LlmTraceEvent, "step" | "kind" | "timestamp">): LlmTraceEvent {
+    if (this.outcome === "refused") {
+      throw new RiksuError(
+        "TRACE_ALREADY_REFUSED",
+        "Cannot record trace events after a terminal refusal event",
+      );
+    }
     const secrets = this.#redactedSecrets;
     const event: LlmTraceEvent = {
       step: this.events.length + 1,
@@ -430,7 +649,7 @@ export class TraceRecorder {
   updateLastLlmBudget(snapshot: BudgetSnapshot): void {
     for (let i = this.events.length - 1; i >= 0; i -= 1) {
       const ev = this.events[i];
-      if (ev && ev.kind === "llm") {
+      if (ev && !isRefusalTraceEvent(ev) && ev.kind === "llm") {
         ev.budgetAfter = { ...snapshot };
         return;
       }
@@ -438,6 +657,12 @@ export class TraceRecorder {
   }
 
   recordMcp(entry: Omit<McpTraceEvent, "step" | "kind" | "timestamp">): McpTraceEvent {
+    if (this.outcome === "refused") {
+      throw new RiksuError(
+        "TRACE_ALREADY_REFUSED",
+        "Cannot record trace events after a terminal refusal event",
+      );
+    }
     const secrets = this.#redactedSecrets;
     const event: McpTraceEvent = {
       step: this.events.length + 1,
@@ -458,6 +683,55 @@ export class TraceRecorder {
     return event;
   }
 
+  recordRefusal(entry: {
+    code: string;
+    phase: RefusalPhase;
+    reason: string;
+    tool?: string;
+    timestamp?: string;
+  }): RefusalTraceEvent {
+    if (this.outcome === "refused") {
+      throw new RiksuError(
+        "TRACE_ALREADY_REFUSED",
+        "Cannot record trace events after a terminal refusal event",
+      );
+    }
+    if (!REFUSAL_PHASE_SET.has(entry.phase)) {
+      throw new RiksuError(
+        "INVALID_REFUSAL_EVENT",
+        `Invalid refusal phase "${String(entry.phase)}"`,
+      );
+    }
+    const secrets = this.#redactedSecrets;
+    const code = sanitizeRefusalText(entry.code, secrets, MAX_REFUSAL_CODE_CHARS, "");
+    if (!code) {
+      throw new RiksuError("INVALID_REFUSAL_EVENT", "Refusal event code must not be empty");
+    }
+    const reason = sanitizeRefusalText(entry.reason, secrets, MAX_REFUSAL_REASON_CHARS, "...[truncated]");
+    const timestamp = entry.timestamp ?? new Date().toISOString();
+    if (!isValidIso8601Timestamp(timestamp)) {
+      throw new RiksuError(
+        "INVALID_REFUSAL_EVENT",
+        `Refusal event timestamp must be a valid ISO-8601 string, got "${timestamp}"`,
+      );
+    }
+    const cleanTool =
+      entry.tool !== undefined
+        ? sanitizeRefusalText(entry.tool, secrets, MAX_REFUSAL_TOOL_CHARS, "")
+        : "";
+    const event: RefusalTraceEvent = {
+      type: "refusal",
+      code,
+      phase: entry.phase,
+      reason,
+      timestamp,
+      ...(cleanTool.length > 0 ? { tool: cleanTool } : {}),
+    };
+    this.events.push(event);
+    this.outcome = "refused";
+    return event;
+  }
+
   getEvents(): readonly TraceEvent[] {
     return finalizeChainedEvents(this.events);
   }
@@ -469,6 +743,7 @@ export class TraceRecorder {
       agentName: this.agentName,
       model: this.model,
       recordedAt: this.recordedAt,
+      outcome: this.outcome,
       events: chainedEvents,
       ...(this.#signingKey && this.#signingKeyId !== undefined
         ? { integrityKeyId: this.#signingKeyId }
@@ -608,7 +883,9 @@ export class ReplayRunner {
       },
       complete: async (request: LlmRequest): Promise<LlmResponse> => {
         const step = cursor;
-        const cached = traceEvents.find((ev) => ev.step === step);
+        const cached = traceEvents.find(
+          (ev): ev is LlmTraceEvent | McpTraceEvent => !isRefusalTraceEvent(ev) && ev.step === step,
+        );
         cursor += 1;
 
         if (step < fromStep && cached && cached.kind === "llm") {
@@ -648,7 +925,9 @@ export class ReplayRunner {
         opts: CascadeExecutionOptions<T>,
       ): Promise<CascadeExecutionResult<T>> => {
         const step = cursor;
-        const cached = traceEvents.find((ev) => ev.step === step);
+        const cached = traceEvents.find(
+          (ev): ev is LlmTraceEvent | McpTraceEvent => !isRefusalTraceEvent(ev) && ev.step === step,
+        );
         cursor += 1;
 
         if (step < fromStep && cached && cached.kind === "llm") {
@@ -738,7 +1017,9 @@ export class ReplayRunner {
 
     const mcpBeforeCall: McpBeforeCallHook = async ({ serverUrl, toolName, riskTier, args }) => {
       const step = cursor;
-      const cached = traceEvents.find((ev) => ev.step === step);
+      const cached = traceEvents.find(
+        (ev): ev is LlmTraceEvent | McpTraceEvent => !isRefusalTraceEvent(ev) && ev.step === step,
+      );
       cursor += 1;
 
       if (step < fromStep && cached && cached.kind === "mcp" && cached.toolName === toolName) {
@@ -784,9 +1065,14 @@ export class ReplayRunner {
     let cachedSteps = 0;
     let activeSteps = 0;
     let totalApiCostUsd = 0;
+    let refusal: RefusalTraceEvent | undefined;
     this.dryRunMockedCalls.length = 0;
 
     for (const ev of this.trace.events) {
+      if (isRefusalTraceEvent(ev)) {
+        refusal = ev;
+        continue;
+      }
       if (ev.step < this.fromStep) {
         cachedSteps += 1;
         continue;
@@ -840,6 +1126,8 @@ export class ReplayRunner {
       dryRunMockedCalls: [...this.dryRunMockedCalls],
       totalApiCostUsd,
       durationMs: Date.now() - startMs,
+      ...(this.trace.outcome !== undefined ? { outcome: this.trace.outcome } : {}),
+      ...(refusal ? { refusal } : {}),
     };
   }
 }

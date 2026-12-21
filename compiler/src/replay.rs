@@ -5,6 +5,47 @@ use crate::sha256::{constant_time_eq_bytes, hmac_sha256_hex, sha256_hex};
 pub const TRACE_GENESIS_HASH: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+pub const MAX_REFUSAL_CODE_UTF16: usize = 128;
+pub const MAX_REFUSAL_TOOL_UTF16: usize = 256;
+pub const MAX_REFUSAL_REASON_UTF16: usize = 512;
+
+const REFUSAL_PHASES: &[&str] = &[
+    "mcp",
+    "budget",
+    "taint",
+    "secret",
+    "approval",
+    "network",
+    "validation",
+    "runtime",
+];
+
+const REFUSAL_ALLOWED_KEYS: &[&str] = &[
+    "type",
+    "code",
+    "phase",
+    "reason",
+    "timestamp",
+    "prevHash",
+    "eventSha256",
+    "tool",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceOutcome {
+    Completed,
+    Refused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalEventSummary {
+    pub code: String,
+    pub phase: String,
+    pub reason: String,
+    pub timestamp: String,
+    pub tool: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceEventKind {
     Llm,
@@ -12,6 +53,7 @@ pub enum TraceEventKind {
         tool_name: String,
         risk_tier: String,
     },
+    Refusal(RefusalEventSummary),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +68,8 @@ pub struct TraceSummary {
     pub trace_version: u64,
     pub agent_name: String,
     pub model: String,
+    pub outcome: Option<TraceOutcome>,
+    pub refusal: Option<RefusalEventSummary>,
     pub events: Vec<TraceEventSummary>,
     pub integrity_sha256: String,
     pub signed: bool,
@@ -33,17 +77,39 @@ pub struct TraceSummary {
 
 impl TraceSummary {
     pub fn format_plan(&self, from_step: usize, dry_run: bool) -> String {
+        let total_steps = self
+            .events
+            .iter()
+            .filter(|e| !matches!(e.kind, TraceEventKind::Refusal(_)))
+            .count();
+        let outcome_part = match self.outcome {
+            Some(TraceOutcome::Completed) => " outcome=COMPLETED",
+            Some(TraceOutcome::Refused) => " outcome=REFUSED",
+            None => "",
+        };
         let mut out = String::new();
         out.push_str(&format!(
-            "Riksu Replay Plan: agent={} model={} total_steps={} from_step={} dry_run={} signed={}\n",
+            "Riksu Replay Plan: agent={} model={}{} total_steps={} from_step={} dry_run={} signed={}\n",
             self.agent_name,
             self.model,
-            self.events.len(),
+            outcome_part,
+            total_steps,
             from_step,
             dry_run,
             self.signed
         ));
         for ev in &self.events {
+            if let TraceEventKind::Refusal(r) = &ev.kind {
+                let tool_part = match &r.tool {
+                    Some(t) => format!(" tool={}", t),
+                    None => String::new(),
+                };
+                out.push_str(&format!(
+                    "  refusal [REFUSED]: code={} phase={}{} reason={}\n",
+                    r.code, r.phase, tool_part, r.reason
+                ));
+                continue;
+            }
             let mode = if ev.step < from_step {
                 "[CACHED $0.00]".to_string()
             } else if dry_run {
@@ -66,10 +132,98 @@ impl TraceSummary {
                     tool_name,
                     risk_tier,
                 } => format!("mcp.{} (@{})", tool_name, risk_tier),
+                TraceEventKind::Refusal(_) => unreachable!(),
             };
             out.push_str(&format!("  step {}: {} {}\n", ev.step, desc, mode));
         }
         out
+    }
+}
+
+fn parse_ascii_digits(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
+    let slice = bytes.get(start..start + len)?;
+    let mut val: u32 = 0;
+    for &b in slice {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u32;
+    }
+    Some(val)
+}
+
+fn is_valid_iso8601_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    if b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || b.get(10) != Some(&b'T')
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
+        return false;
+    }
+    if parse_ascii_digits(b, 0, 4).is_none() {
+        return false;
+    }
+    let Some(month) = parse_ascii_digits(b, 5, 2) else {
+        return false;
+    };
+    let Some(day) = parse_ascii_digits(b, 8, 2) else {
+        return false;
+    };
+    let Some(hour) = parse_ascii_digits(b, 11, 2) else {
+        return false;
+    };
+    let Some(minute) = parse_ascii_digits(b, 14, 2) else {
+        return false;
+    };
+    let Some(second) = parse_ascii_digits(b, 17, 2) else {
+        return false;
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return false;
+    }
+
+    let mut pos = 19usize;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while let Some(&ch) = b.get(pos) {
+            if ch.is_ascii_digit() {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return false;
+        }
+    }
+
+    match b.get(pos) {
+        Some(b'Z') => pos + 1 == b.len(),
+        Some(b'+') | Some(b'-') => {
+            if pos + 6 != b.len() || b.get(pos + 3) != Some(&b':') {
+                return false;
+            }
+            let Some(off_hour) = parse_ascii_digits(b, pos + 1, 2) else {
+                return false;
+            };
+            let Some(off_min) = parse_ascii_digits(b, pos + 4, 2) else {
+                return false;
+            };
+            off_hour <= 23 && off_min <= 59
+        }
+        _ => false,
     }
 }
 
@@ -286,10 +440,38 @@ pub fn parse_and_validate_trace_with_key(
         _ => "default".to_string(),
     };
 
+    let outcome: Option<TraceOutcome> = match obj.get("outcome") {
+        Some((JsonVal::String(s), _)) if s == "completed" => Some(TraceOutcome::Completed),
+        Some((JsonVal::String(s), _)) if s == "refused" => Some(TraceOutcome::Refused),
+        Some((JsonVal::String(other), sp)) => {
+            errors.push(Diagnostic::error(
+                ERR_REPLAY,
+                format!("invalid `outcome` `{}`; expected `completed` or `refused`", other),
+                file,
+                *sp,
+            ));
+            None
+        }
+        Some((_, sp)) => {
+            errors.push(Diagnostic::error(
+                ERR_REPLAY,
+                "`outcome` must be a string (`completed` or `refused`)",
+                file,
+                *sp,
+            ));
+            None
+        }
+        None => None,
+    };
+
     let mut events = Vec::new();
+    let mut refusal_count: usize = 0;
+    let mut refusal_summary: Option<RefusalEventSummary> = None;
+    let mut events_total_len: usize = 0;
     let mut expected_prev = TRACE_GENESIS_HASH.to_string();
     match obj.get("events") {
         Some((JsonVal::Array(arr), _)) => {
+            events_total_len = arr.len();
             let mut prev_step = 0usize;
             for (idx, (ev_val, ev_span)) in arr.iter().enumerate() {
                 let ev_obj = match ev_val {
@@ -382,9 +564,262 @@ pub fn parse_and_validate_trace_with_key(
                 }
                 expected_prev = computed_ev_hash;
 
+                if ev_obj.contains_key("type") {
+                    match ev_obj.get("type") {
+                        Some((JsonVal::String(ev_type), _)) if ev_type == "refusal" => {}
+                        Some((JsonVal::String(other), sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                format!(
+                                    "unknown event type `{}` at index {}; expected `refusal`",
+                                    other, idx
+                                ),
+                                file,
+                                *sp,
+                            ));
+                            continue;
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                format!("event `type` at index {} must be string `refusal`", idx),
+                                file,
+                                *sp,
+                            ));
+                            continue;
+                        }
+                        None => continue,
+                    }
+
+                    for (key, (_, ksp)) in ev_obj.iter() {
+                        if !REFUSAL_ALLOWED_KEYS.contains(&key.as_str()) {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                format!(
+                                    "unknown key `{}` in refusal event at index {}",
+                                    key, idx
+                                ),
+                                file,
+                                *ksp,
+                            ));
+                        }
+                    }
+
+                    if refusal_count > 0 || idx + 1 != arr.len() {
+                        errors.push(Diagnostic::error(
+                            ERR_REPLAY,
+                            format!(
+                                "refusal event at index {} must be unique and strictly the final event",
+                                idx
+                            ),
+                            file,
+                            *ev_span,
+                        ));
+                    }
+
+                    let code = match ev_obj.get("code") {
+                        Some((JsonVal::String(s), sp)) => {
+                            if s.trim().is_empty()
+                                || s.encode_utf16().count() > MAX_REFUSAL_CODE_UTF16
+                            {
+                                errors.push(Diagnostic::error(
+                                    ERR_REPLAY,
+                                    format!(
+                                        "refusal event `code` must be non-empty and <= {} UTF-16 code units",
+                                        MAX_REFUSAL_CODE_UTF16
+                                    ),
+                                    file,
+                                    *sp,
+                                ));
+                            }
+                            s.clone()
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event `code` must be a string",
+                                file,
+                                *sp,
+                            ));
+                            String::new()
+                        }
+                        None => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event is missing required `code` field",
+                                file,
+                                *ev_span,
+                            ));
+                            String::new()
+                        }
+                    };
+
+                    let phase = match ev_obj.get("phase") {
+                        Some((JsonVal::String(s), sp)) => {
+                            if !REFUSAL_PHASES.contains(&s.as_str()) {
+                                errors.push(Diagnostic::error(
+                                    ERR_REPLAY,
+                                    format!("invalid refusal event `phase` `{}`", s),
+                                    file,
+                                    *sp,
+                                ));
+                            }
+                            s.clone()
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event `phase` must be a string",
+                                file,
+                                *sp,
+                            ));
+                            String::new()
+                        }
+                        None => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event is missing required `phase` field",
+                                file,
+                                *ev_span,
+                            ));
+                            String::new()
+                        }
+                    };
+
+                    let reason = match ev_obj.get("reason") {
+                        Some((JsonVal::String(s), sp)) => {
+                            if s.encode_utf16().count() > MAX_REFUSAL_REASON_UTF16 {
+                                errors.push(Diagnostic::error(
+                                    ERR_REPLAY,
+                                    format!(
+                                        "refusal event `reason` exceeds {} UTF-16 code units",
+                                        MAX_REFUSAL_REASON_UTF16
+                                    ),
+                                    file,
+                                    *sp,
+                                ));
+                            }
+                            s.clone()
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event `reason` must be a string",
+                                file,
+                                *sp,
+                            ));
+                            String::new()
+                        }
+                        None => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event is missing required `reason` field",
+                                file,
+                                *ev_span,
+                            ));
+                            String::new()
+                        }
+                    };
+
+                    let timestamp = match ev_obj.get("timestamp") {
+                        Some((JsonVal::String(s), sp)) => {
+                            if !is_valid_iso8601_timestamp(s) {
+                                errors.push(Diagnostic::error(
+                                    ERR_REPLAY,
+                                    format!(
+                                        "refusal event `timestamp` `{}` is not a valid ISO-8601 string",
+                                        s
+                                    ),
+                                    file,
+                                    *sp,
+                                ));
+                            }
+                            s.clone()
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event `timestamp` must be an ISO-8601 string",
+                                file,
+                                *sp,
+                            ));
+                            String::new()
+                        }
+                        None => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event is missing required `timestamp` field",
+                                file,
+                                *ev_span,
+                            ));
+                            String::new()
+                        }
+                    };
+
+                    let tool = match ev_obj.get("tool") {
+                        Some((JsonVal::String(s), sp)) => {
+                            if s.trim().is_empty()
+                                || s.encode_utf16().count() > MAX_REFUSAL_TOOL_UTF16
+                            {
+                                errors.push(Diagnostic::error(
+                                    ERR_REPLAY,
+                                    format!(
+                                        "refusal event `tool` must be non-empty and <= {} UTF-16 code units",
+                                        MAX_REFUSAL_TOOL_UTF16
+                                    ),
+                                    file,
+                                    *sp,
+                                ));
+                            }
+                            Some(s.clone())
+                        }
+                        Some((_, sp)) => {
+                            errors.push(Diagnostic::error(
+                                ERR_REPLAY,
+                                "refusal event `tool` must be a non-empty string when present",
+                                file,
+                                *sp,
+                            ));
+                            None
+                        }
+                        None => None,
+                    };
+
+                    refusal_count += 1;
+                    let summary = RefusalEventSummary {
+                        code,
+                        phase,
+                        reason,
+                        timestamp,
+                        tool,
+                    };
+                    refusal_summary = Some(summary.clone());
+                    events.push(TraceEventSummary {
+                        step: 0,
+                        kind: TraceEventKind::Refusal(summary),
+                        cost_usd: 0.0,
+                    });
+                    continue;
+                }
+
+                if refusal_count > 0 {
+                    errors.push(Diagnostic::error(
+                        ERR_REPLAY,
+                        format!(
+                            "event at index {} cannot follow a terminal refusal event",
+                            idx
+                        ),
+                        file,
+                        *ev_span,
+                    ));
+                }
+
                 let step = match ev_obj.get("step") {
                     Some((JsonVal::Number(n), _sp))
-                        if *n >= 1.0 && n.fract() == 0.0 && (*n as usize) > prev_step =>
+                        if *n >= 1.0
+                            && *n <= 9_007_199_254_740_991.0
+                            && n.fract() == 0.0
+                            && (*n as usize) > prev_step =>
                     {
                         let s = *n as usize;
                         prev_step = s;
@@ -504,6 +939,29 @@ pub fn parse_and_validate_trace_with_key(
                 file,
                 root_span,
             ));
+        }
+    }
+
+    match outcome {
+        Some(TraceOutcome::Refused) => {
+            if events_total_len == 0 || refusal_count != 1 {
+                errors.push(Diagnostic::error(
+                    ERR_REPLAY,
+                    "trace with `outcome: \"refused\"` must be non-empty and end with exactly one `refusal` event",
+                    file,
+                    root_span,
+                ));
+            }
+        }
+        Some(TraceOutcome::Completed) | None => {
+            if refusal_count != 0 {
+                errors.push(Diagnostic::error(
+                    ERR_REPLAY,
+                    "trace with `outcome: \"completed\"` or omitted `outcome` must contain zero `refusal` events",
+                    file,
+                    root_span,
+                ));
+            }
         }
     }
 
@@ -631,6 +1089,8 @@ pub fn parse_and_validate_trace_with_key(
             trace_version,
             agent_name,
             model,
+            outcome,
+            refusal: refusal_summary,
             events,
             integrity_sha256,
             signed,

@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { approvals } from "./approval.js";
 import { BudgetGuard } from "./budget.js";
-import { RiksuError } from "./errors.js";
+import { McpToolError, RiksuError } from "./errors.js";
 import { MockLlmProvider, type LlmProvider } from "./llm.js";
 import {
   FORBIDDEN_MCP_HEADERS,
@@ -19,7 +19,7 @@ import {
 import { providers } from "./providers.js";
 import { RiksuRuntime } from "./runtime.js";
 import { createSecret, markUntrusted, safeJsonParse } from "./security.js";
-import { TraceRecorder } from "./trace.js";
+import { TraceRecorder, type RefusalPhase } from "./trace.js";
 
 export interface ManifestParam {
   name: string;
@@ -898,6 +898,129 @@ function normalizeComparePath(target: string): string {
 
 let activeRedactedSecrets: string[] = [];
 
+const REFUSAL_CODE_PHASE_MAP = new Map<string, RefusalPhase>([
+  // mcp
+  ["MCP_LOCKFILE_MISMATCH", "mcp"],
+  ["MCP_TOOL_NOT_ALLOWED", "mcp"],
+  ["MCP_INPUT_VALIDATION_FAILED", "mcp"],
+  ["MCP_OUTPUT_VALIDATION_FAILED", "mcp"],
+  ["INVALID_LOCKFILE", "mcp"],
+  ["INVALID_MCP_HEADER", "mcp"],
+  // budget
+  ["BUDGET_COST_EXCEEDED", "budget"],
+  ["BUDGET_STEPS_EXCEEDED", "budget"],
+  ["INVALID_BUDGET_USAGE", "budget"],
+  ["INVALID_BUDGET", "budget"],
+  // taint
+  ["UNTRUSTED_ARG_IN_PRIVILEGED_SINK", "taint"],
+  ["UNTRUSTED_DATA_COERCION_ERROR", "taint"],
+  ["SANITIZATION_FAILED", "taint"],
+  ["INVALID_SANITIZER", "taint"],
+  ["FORBIDDEN_FIELD_ACCESS", "taint"],
+  // secret
+  ["SECRET_EXFILTRATION_BLOCKED", "secret"],
+  ["SECRET_SANITIZE_FORBIDDEN", "secret"],
+  // approval
+  ["APPROVAL_REJECTED", "approval"],
+  ["APPROVAL_PENDING", "approval"],
+  ["INSECURE_WEBHOOK_URL", "approval"],
+  ["INVALID_WEBHOOK_URL", "approval"],
+  ["WEBHOOK_REPLAY_DETECTED", "approval"],
+  ["WEBHOOK_REPLAY_STORE_FULL", "approval"],
+  ["WEBHOOK_SIGNATURE_INVALID", "approval"],
+  ["WEBHOOK_TIMESTAMP_EXPIRED", "approval"],
+  ["WEBHOOK_TIMESTAMP_FUTURE", "approval"],
+  ["WEBHOOK_TIMESTAMP_INVALID", "approval"],
+  ["WEBHOOK_HEADER_INVALID", "approval"],
+  ["WEBHOOK_SECRET_REQUIRED", "approval"],
+  ["WEBHOOK_PAYLOAD_INVALID", "approval"],
+  ["WEBHOOK_CONFIG_INVALID", "approval"],
+  ["INVALID_CHECKPOINT_ID", "approval"],
+  ["CHECKPOINT_NOT_FOUND", "approval"],
+  ["CHECKPOINT_ALREADY_RESOLVED", "approval"],
+  // network
+  ["RESPONSE_TOO_LARGE", "network"],
+  ["HTTP_REDIRECT_BLOCKED", "network"],
+  ["PROVIDER_HTTP_ERROR", "network"],
+  // validation
+  ["JSON_MAX_DEPTH_EXCEEDED", "validation"],
+  ["DUPLICATE_JSON_KEY", "validation"],
+  ["FORBIDDEN_JSON_KEY", "validation"],
+  ["SCHEMA_VALIDATION_FAILED", "validation"],
+]);
+
+function hasCauseCode(err: unknown, code: string): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof RiksuError && current.code === code) {
+      return true;
+    }
+    if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function hasRedirectMessage(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if (current instanceof Error) {
+      if (/redirect/i.test(current.message)) {
+        return true;
+      }
+      current = (current as { cause?: unknown }).cause;
+    } else if (typeof current === "string") {
+      return /redirect/i.test(current);
+    } else if (typeof current === "object" && "cause" in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+/**
+ * Maps any fail-closed runtime security or policy error thrown during agent execution
+ * to a closed `RefusalPhase` entry suitable for `TraceRecorder.recordRefusal()`.
+ */
+export function classifyRefusalError(
+  err: unknown,
+): { code: string; phase: RefusalPhase; reason: string; tool?: string } | null {
+  const tool = err instanceof McpToolError && err.toolName ? err.toolName : undefined;
+  const rawMessage = err instanceof Error ? err.message : String(err);
+
+  if (err instanceof RiksuError) {
+    if (err.code === "MCP_TOOL_EXECUTION_FAILED") {
+      if (hasCauseCode(err, "RESPONSE_TOO_LARGE") || /exceeded maximum allowed size/i.test(rawMessage)) {
+        return { code: "RESPONSE_TOO_LARGE", phase: "network", reason: rawMessage, ...(tool ? { tool } : {}) };
+      }
+      if (hasRedirectMessage(err)) {
+        return { code: "HTTP_REDIRECT_BLOCKED", phase: "network", reason: rawMessage, ...(tool ? { tool } : {}) };
+      }
+      return { code: err.code, phase: "mcp", reason: rawMessage, ...(tool ? { tool } : {}) };
+    }
+    if (err.code === "PROVIDER_HTTP_ERROR" && hasRedirectMessage(err)) {
+      return { code: "HTTP_REDIRECT_BLOCKED", phase: "network", reason: rawMessage, ...(tool ? { tool } : {}) };
+    }
+    const phase = REFUSAL_CODE_PHASE_MAP.get(err.code) ?? "runtime";
+    return { code: err.code, phase, reason: rawMessage, ...(tool ? { tool } : {}) };
+  }
+
+  if (err instanceof Error && hasRedirectMessage(err)) {
+    return { code: "HTTP_REDIRECT_BLOCKED", phase: "network", reason: rawMessage };
+  }
+
+  return null;
+}
+
 async function main(): Promise<void> {
   try {
     dns.setDefaultResultOrder("ipv4first");
@@ -998,7 +1121,27 @@ async function main(): Promise<void> {
   }
 
   const fn = agent[method] as (...fnArgs: unknown[]) => Promise<unknown>;
-  const result = await fn.apply(agent, resolvedArgs);
+  let result: unknown;
+  try {
+    result = await fn.apply(agent, resolvedArgs);
+  } catch (err) {
+    if (traceRecorder && resolvedTracePath) {
+      const refusal = classifyRefusalError(err);
+      if (refusal) {
+        try {
+          traceRecorder.recordRefusal(refusal);
+          await traceRecorder.saveToFile(resolvedTracePath);
+        } catch (flushErr) {
+          const rawFlush = flushErr instanceof Error ? flushErr.message : String(flushErr);
+          const safeFlush = scrubSecretStrings(rawFlush, activeRedactedSecrets);
+          console.error(
+            `warning: failed to flush refusal trace to "${resolvedTracePath}": ${safeFlush}`,
+          );
+        }
+      }
+    }
+    throw err;
+  }
 
   if (traceRecorder && resolvedTracePath) {
     await traceRecorder.saveToFile(resolvedTracePath);

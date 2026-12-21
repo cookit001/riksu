@@ -990,6 +990,22 @@ export function safeJsonParseStrict(text: string): unknown {
 const ANSI_ESCAPE_RE =
   /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
+/**
+ * Strips ANSI escape sequences, C0/C1 control characters, Unicode format/BiDi chars,
+ * and invisible fillers/variation selectors, normalizing CR/LF/TAB to single spaces
+ * for safe single-line audit and refusal trace rendering.
+ */
+export function stripAnsiAndControlChars(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")
+    .replace(/\p{Cf}/gu, "")
+    .replace(/[\u034F\u115F\u1160\u180E\u3164\uFE00-\uFE0F\uFFA0]/g, "")
+    .replace(/[\u{E0100}-\u{E01EF}]/gu, "");
+}
+
 function stripUnsafeTextChars(raw: string): string {
   // Always apply NFKC normalization FIRST so compatibility forms like fullwidth
   // angle brackets (`＜script＞`) collapse before control/format/BiDi/tag stripping.
