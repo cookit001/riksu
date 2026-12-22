@@ -1,6 +1,6 @@
 {
   "name": "riksu",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Statically-checked, security-first compiler and runtime for autonomous AI agents",
   "license": "Apache-2.0",
   "repository": {
@@ -48,11 +48,11 @@
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
-    "@riksu-lang/win32-x64": "0.2.0",
-    "@riksu-lang/darwin-arm64": "0.2.0",
-    "@riksu-lang/darwin-x64": "0.2.0",
-    "@riksu-lang/linux-x64": "0.2.0",
-    "@riksu-lang/linux-arm64": "0.2.0"
+    "@riksu-lang/win32-x64": "0.2.1",
+    "@riksu-lang/darwin-arm64": "0.2.1",
+    "@riksu-lang/darwin-x64": "0.2.1",
+    "@riksu-lang/linux-x64": "0.2.1",
+    "@riksu-lang/linux-arm64": "0.2.1"
   },
   "publishConfig": {
     "access": "public"

@@ -1,10 +1,11 @@
-# Riksu Language Specification (v0.2.0)
+# Riksu Language Specification (v0.2.1)
 
 **Riksu** (Akkadian: *binding treaty*) is a statically-checked, security-first programming language for autonomous AI agents. It compiles `.rk` source files into clean, ejectable TypeScript using a zero-dependency **Rust** compiler.
 
 ## 1. Architecture & Repo Layout
 * **Compiler (`riksu`):** Written in Rust. Compiles `.rk` -> `.ts` + `agent.json` (A2A manifest) + optional signed `<stem>.attest.json`.
-* **Runtime (`riksu/runtime`):** Lightweight TypeScript package imported by generated code (handles LLM API calls, multi-tier cascades, MCP client bindings, budget tracking, opaque `WeakMap`-backed `UntrustedBox` and `SecretBox` containers, `safeJsonParse` / `safeJsonParseStrict` prototype-pollution and duplicate-key defenses, NFKC/invisible/homoglyph validators, generic secret-prefix and query-param scrubbing, inbound webhook replay verification, hash-chained/signed `.rktrace` tracing & replay, and `require_human` pause/resume).
+* **Runtime (`riksu/runtime`):** Lightweight TypeScript package imported by generated code (handles LLM API calls, multi-tier cascades, MCP client bindings, budget tracking, opaque `WeakMap`-backed `UntrustedBox` and `SecretBox` containers, `safeJsonParse` / `safeJsonParseStrict` prototype-pollution and duplicate-key defenses, NFKC/invisible/homoglyph validators, generic secret-prefix and query-param scrubbing, inbound webhook replay verification, hash-chained/signed `.rktrace` tracing & replay including refusal traces, and `require_human` pause/resume).
+* **TypeScript Builder (`riksu/builder` & `riksu/builder/node`):** Pure zero-I/O declarative TypeScript builder lowering deterministically to canonical LF `.rk` source, paired with a Node CLI bridge (`checkProgram`, `buildProgram`, `parseCompilerDiagnostics`, `resolveRiksuBin`) that delegates verification and codegen to the Rust compiler.
 
 ```text
 riksu/
@@ -32,7 +33,7 @@ riksu/
 
 ---
 
-## 2. Core Primitives (v0.2.0)
+## 2. Core Primitives (v0.2.1)
 
 ### A. Tool Declarations (Native MCP)
 Tools are imported with an explicit allow-list and risk tier (`@read`, `@write`, `@destructive`). All non-void return values from external MCP tools default to `Untrusted<T>` (preventing indirect prompt injection).
@@ -89,7 +90,7 @@ agent SupportAgent(model: "fast") {
 
 ---
 
-## 3. The 5 Compile-Time Laws (v0.2.0 Security Checker)
+## 3. The 5 Compile-Time Laws (v0.2.1 Security Checker)
 The Rust `checker/` **must reject compilation** with a clear error if any of these are violated:
 
 1. **No Unlisted Tools (Capability Law):** Calling any tool function not explicitly listed in the agent's `uses [...]` block is a compile error (`E101`/`E102`).
@@ -111,20 +112,19 @@ Generated TypeScript must be human-readable, ejectable, and import directly from
 
 ---
 
-## 5. Planned Extensions (v0.2.1 Target Contracts)
+## 5. TypeScript Builder & Signed Refusal Traces (v0.2.1)
 
-> **Status: Planned (`v0.2.1`).** The contracts below define target behavior for `v0.2.1` and are not implemented in `v0.2.0`.
-
-### A. TypeScript Builder Lowering Contract (`riksu/builder`)
-* `riksu/builder` is a constrained, Zod-style declarative TypeScript builder (`import { r } from "riksu/builder"`) that lowers deterministically to canonical `.rk` source and invokes the zero-dependency Rust compiler.
+### A. TypeScript Builder Lowering Contract (`riksu/builder` & `riksu/builder/node`)
+* `riksu/builder` is a pure zero-I/O, Zod-style declarative TypeScript builder exporting `r`, `emitRk`, `emitExpr`, `emitType`, `escapeSingleString`, `escapeTripleStringSegment`, and `RiksuBuilderError` (see [`examples/ts-builder/support-agent.ts`](../examples/ts-builder/support-agent.ts) for a full runnable example). It lowers deterministically to canonical LF `.rk` source.
+* `riksu/builder/node` provides the Node CLI bridge exporting `checkProgram`, `buildProgram`, `parseCompilerDiagnostics`, and `resolveRiksuBin` to invoke the zero-dependency Rust compiler against lowered `.rk` programs.
 * The Rust compiler remains the single source of truth for all 5 Compile-Time Laws (`E101`-`E504`), schema bounds, and codegen. Riksu does not perform static taint analysis on arbitrary host TypeScript.
 * **Attestation boundary:** `sourceSha256` in `<stem>.attest.json` binds the emitted canonical `.rk` artifact, not arbitrary host TypeScript executed during spec assembly.
 
 ### B. Signed Refusal Traces (`.rktrace` v0.2.1 Extension)
-* Extend `.rktrace` with a top-level `outcome` field (`"completed" | "refused"`) and a `refusal` event (`type: "refusal"`, `code`, `phase`, `reason`, `timestamp`, and optional `tool`) chained into `prevHash`, `eventSha256`, `integritySha256`, and optional `integrityKeyId` + `integrityHmacSha256`.
+* `.rktrace` includes a top-level `outcome` field (`"completed" | "refused"`) and a `refusal` event (`type: "refusal"`, `code`, `phase`, `reason`, `timestamp`, and optional `tool`) chained into `prevHash`, `eventSha256`, `integritySha256`, and optional `integrityKeyId` + `integrityHmacSha256`.
 * **Conditional integrity binding:** `outcome` is included in the canonical `integritySha256` (and `integrityHmacSha256`) preimage if and only if present in the trace root object, matching `integrityKeyId`. Legacy `v0.2.0` traces omitting `outcome` remain valid, while stripping or flipping `outcome` on any `v0.2.1` trace fails closed with `E007` / `TRACE_INTEGRITY_ERROR`.
-* **Closed `phase` enum and strict key allowlist:** `phase` MUST be one of `"mcp" | "budget" | "taint" | "secret" | "approval" | "network" | "validation" | "runtime"`. Refusal events allow ONLY keys `type`, `code`, `phase`, `reason`, `timestamp`, `prevHash`, `eventSha256`, and optional `tool`; any unknown key fails closed with `E007` / `TRACE_INTEGRITY_ERROR`.
-* **Secret scrubbing and UTF-16 length caps:** `reason` (and optional `tool`) MUST pass through `scrubSecretsDeep` and ANSI/control/BiDi stripping before hashing or disk flush so blocked error messages cannot leak echoed secrets or inject terminal sequences. UTF-16 code-unit bounds are enforced identically in Rust and TypeScript: `reason <= 512`, `code <= 128` (non-empty), and optional `tool <= 256` (non-empty when present).
-* **Single-terminal-refusal invariant:** At most one `refusal` event is allowed per trace, strictly as the final event (`events[events.length - 1]`). Any event after `refusal` fails closed (`E007` / `TRACE_INTEGRITY_ERROR`). Traces with `outcome: "refused"` MUST be non-empty and end with a `refusal` event (supporting 1-event step-0 refusal traces chained off the genesis `prevHash`). Traces with `outcome: "completed"` or omitted `outcome` MUST contain zero `refusal` events.
-* **Runtime recording and flush guard:** When `riksu run --record` fails closed on a runtime security or policy block (`MCP_LOCKFILE_MISMATCH`, `MCP_TOOL_NOT_ALLOWED`, `MCP_INPUT_VALIDATION_FAILED`, `BUDGET_COST_EXCEEDED`, `BUDGET_STEPS_EXCEEDED`, `INVALID_BUDGET_USAGE`, `UNTRUSTED_ARG_IN_PRIVILEGED_SINK`, `UNTRUSTED_DATA_COERCION_ERROR`, `SANITIZATION_FAILED`, `SECRET_EXFILTRATION_BLOCKED`, `APPROVAL_REJECTED`, `APPROVAL_PENDING`, `INSECURE_WEBHOOK_URL`, `WEBHOOK_REPLAY_DETECTED`, `RESPONSE_TOO_LARGE`, `JSON_MAX_DEPTH_EXCEEDED`, `DUPLICATE_JSON_KEY`, `FORBIDDEN_JSON_KEY`, or HTTP redirect/network blocks), the runtime flushes the signed `.rktrace` once before exiting non-zero. Pre-execution CLI or compile errors do not emit refusal traces. If flushing fails (e.g., disk error or unwritable path), the runtime logs a `stderr` warning and MUST still exit non-zero.
+* **Closed `phase` enum and strict key allowlist:** `phase` must be one of `"mcp" | "budget" | "taint" | "secret" | "approval" | "network" | "validation" | "runtime"`. Refusal events allow only keys `type`, `code`, `phase`, `reason`, `timestamp`, `prevHash`, `eventSha256`, and optional `tool`; any unknown key fails closed with `E007` / `TRACE_INTEGRITY_ERROR`.
+* **Secret scrubbing and UTF-16 length caps:** `reason` (and optional `tool`) passes through `scrubSecretsDeep` and ANSI/control/BiDi stripping before hashing or disk flush so blocked error messages cannot leak echoed secrets or inject terminal sequences. UTF-16 code-unit bounds are enforced identically in Rust and TypeScript: `reason <= 512`, `code <= 128` (non-empty), and optional `tool <= 256` (non-empty when present).
+* **Single-terminal-refusal invariant:** At most one `refusal` event is allowed per trace, strictly as the final event (`events[events.length - 1]`). Any event after `refusal` fails closed (`E007` / `TRACE_INTEGRITY_ERROR`). Traces with `outcome: "refused"` must be non-empty and end with a `refusal` event (supporting 1-event step-0 refusal traces chained off the genesis `prevHash`). Traces with `outcome: "completed"` or omitted `outcome` must contain zero `refusal` events.
+* **Runtime recording and flush guard:** When `riksu run --record` fails closed on a runtime security or policy block (`MCP_LOCKFILE_MISMATCH`, `MCP_TOOL_NOT_ALLOWED`, `MCP_INPUT_VALIDATION_FAILED`, `BUDGET_COST_EXCEEDED`, `BUDGET_STEPS_EXCEEDED`, `INVALID_BUDGET_USAGE`, `UNTRUSTED_ARG_IN_PRIVILEGED_SINK`, `UNTRUSTED_DATA_COERCION_ERROR`, `SANITIZATION_FAILED`, `SECRET_EXFILTRATION_BLOCKED`, `APPROVAL_REJECTED`, `APPROVAL_PENDING`, `INSECURE_WEBHOOK_URL`, `WEBHOOK_REPLAY_DETECTED`, `RESPONSE_TOO_LARGE`, `JSON_MAX_DEPTH_EXCEEDED`, `DUPLICATE_JSON_KEY`, `FORBIDDEN_JSON_KEY`, or HTTP redirect/network blocks), the runtime flushes the signed `.rktrace` once before exiting non-zero. Pre-execution CLI or compile errors do not emit refusal traces. If flushing fails (e.g., disk error or unwritable path), the runtime logs a `stderr` warning and still exits non-zero.
 * **Verification and replay contract:** `riksu replay <refusal.rktrace> --inspect-only` and `--dry-run` (with or without `--signing-key` and `--from-step`) exit `0` when integrity, optional HMAC signature, and structural invariants are valid, displaying `REFUSED`, `code`, `phase`, optional `tool`, and `reason`. Any tamper, missing/invalid signature, or structural invariant violation fails closed with `E007` / `TRACE_INTEGRITY_ERROR`.

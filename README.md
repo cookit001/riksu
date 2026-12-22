@@ -1,12 +1,12 @@
-# Riksu (v0.2.0)
+# Riksu (v0.2.1)
 
 **Riksu** (*Akkadian: binding treaty*) is a statically-checked, security-first programming language and compiler for autonomous AI agents. Write `.rk` agent specs verified at compile time against five security laws, and compile them into clean, ejectable TypeScript powered by `riksu/runtime`.
 
 [![Try Playground 2.0: Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
-[![npm v0.2.0](https://img.shields.io/badge/npm-v0.2.0-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
+[![npm v0.2.1](https://img.shields.io/badge/npm-v0.2.1-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
 
-**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.0`) · `402 KB` (`144 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
+**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.1`) · `401 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
 
 [![Riksu Playground 2.0: Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
 
@@ -69,6 +69,32 @@ riksu init my-agent
 docker run --rm -v "$PWD:/work" -w /work ghcr.io/cookit001/riksu check agent.rk
 ```
 
+### Author in TypeScript (`riksu/builder`)
+
+```ts
+import { emitRk, r } from "riksu/builder";
+
+const TriageResult = r.schema("TriageResult", { category: r.string({ min: 1, max: 64 }), urgent: r.bool() });
+const starter = r.agent("StarterAgent", {
+  route: [r.route.cloud("gemini-3.5-flash-lite")],
+  budget: { maxCost: 0.05, maxSteps: 4 },
+  methods: {
+    triage: r.method({
+      params: { message: r.untrusted(r.string()) },
+      returns: TriageResult,
+      body: (ctx, p) => {
+        const clean = ctx.let("clean", ctx.sanitize(p.message, r.validators.strip_tags));
+        const res = ctx.let("res", ctx.prompt(ctx.tpl`Classify: ${clean}`, TriageResult));
+        ctx.return(res);
+      },
+    }),
+  },
+});
+export const rk = emitRk(r.program({ schemas: [TriageResult], agents: [starter] }));
+```
+
+See [`examples/ts-builder/support-agent.ts`](examples/ts-builder/support-agent.ts) for the full runnable example, and use `checkProgram` / `buildProgram` from `"riksu/builder/node"` to invoke the Rust compiler directly.
+
 ## Example (`.rk` -> TypeScript)
 
 ```riksu
@@ -123,13 +149,14 @@ import { providers } from "riksu/runtime";
   - `--args-file <path.json>`: Load JSON object arguments from disk (strips UTF-8 BOM; mutually exclusive with `--args`).
   - `--mock`: Mock both LLM and MCP tool calls.
   - `--mock-mcp`: Use a live LLM provider (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_HOST`) while mocking MCP tool calls.
+  - `--record <out.rktrace>`: Runtime security blocks flush signed `outcome: "refused"` `.rktrace` bundles verifiable via `riksu replay`.
   - `--mcp-header <Name:Value>`: Repeatable custom HTTP header for live MCP requests (supports `$env:VAR` expansion without logging secrets).
 - `riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]` - Deterministically replay or inspect a recorded `.rktrace` cassette.
 
 ## Documentation
 
 - [`docs/SPEC.md`](docs/SPEC.md) - Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.0` hardening status, and security roadmap.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.1` hardening status, and security roadmap.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) - Engineering governance rules and verification workflow.
 - [`SECURITY.md`](SECURITY.md) - Private vulnerability reporting policy.
 

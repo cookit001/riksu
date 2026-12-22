@@ -1,6 +1,6 @@
 {
   "name": "@riksu-lang/linux-x64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Prebuilt Linux x64 native binary for the Riksu compiler and CLI",
   "license": "Apache-2.0",
   "repository": {

@@ -1,6 +1,6 @@
 {
   "name": "@riksu-lang/darwin-x64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Prebuilt macOS x64 native binary for the Riksu compiler and CLI",
   "license": "Apache-2.0",
   "repository": {

@@ -53,7 +53,7 @@ function buildSecurityIssueUrl(params: {
   const makeUrl = (snippet: string) => {
     const body = [
       "### Environment",
-      "- Version: `v0.2.0` (Offline WASM Playground)",
+      "- Version: `v0.2.1` (Offline WASM Playground)",
       `- Tier: \`${tier}\` · Preset: \`${presetId}\``,
       `- Status: ${diagSummary}`,
       "",
@@ -71,7 +71,7 @@ function buildSecurityIssueUrl(params: {
     ].join("\n");
 
     const qs = new URLSearchParams({
-      title: "[Security] Potential bypass in Riksu v0.2.0",
+      title: "[Security] Potential bypass in Riksu v0.2.1",
       labels: "security",
       body,
     });
@@ -371,7 +371,7 @@ export function App() {
           <div class="brand-text">
             <div class="brand-title">
               <h1>Riksu Playground</h1>
-              <span class="version-chip">v0.2.0</span>
+              <span class="version-chip">v0.2.1</span>
             </div>
             <span class="brand-sub">Zero-backend offline WASM security compiler</span>
           </div>

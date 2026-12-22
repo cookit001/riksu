@@ -1,8 +1,12 @@
 {
   "name": "@riksu/runtime",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Minimal TypeScript runtime for compiled Riksu agents",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cookit001/riksu.git"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
