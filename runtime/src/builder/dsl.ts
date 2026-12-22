@@ -56,6 +56,9 @@ import {
   assertValidMcpUrl,
   assertValidRouteTier,
   assertValidString,
+  assertValidToolFnRef,
+  assertValidTypeNode,
+  deepFreeze,
 } from "./validation.js";
 
 function validateStringConstraints(constraints?: StringConstraints): StringConstraints | undefined {
@@ -110,13 +113,8 @@ function normalizeParams(params?: ParamMap): readonly ParamDef[] {
   const out: ParamDef[] = [];
   for (const [paramName, paramType] of Object.entries(params)) {
     const validName = assertValidIdentifier(paramName, "Parameter name");
-    if (!paramType || typeof paramType !== "object" || typeof paramType.kind !== "string") {
-      throw new RiksuBuilderError(
-        "INVALID_ARGUMENT",
-        `Parameter "${validName}" must have a valid type node`,
-      );
-    }
-    out.push(Object.freeze({ name: validName, type: paramType }));
+    assertValidTypeNode(paramType, `Parameter "${validName}" type`);
+    out.push(deepFreeze({ name: validName, type: paramType }));
   }
   return Object.freeze(out);
 }
@@ -127,16 +125,10 @@ function makeToolFn<
   R extends AnyTypeNode = VoidTypeNode,
 >(tier: Tier, params: P, returnType?: R): ToolFnSpec<Tier, P, R> {
   const normalizedParams = normalizeParams(params);
-  if (
-    returnType !== undefined &&
-    (typeof returnType !== "object" || returnType === null || typeof returnType.kind !== "string")
-  ) {
-    throw new RiksuBuilderError(
-      "INVALID_ARGUMENT",
-      `Tool function (@${tier}) returnType must be a valid type node`,
-    );
+  if (returnType !== undefined) {
+    assertValidTypeNode(returnType, `Tool function (@${tier}) returnType`);
   }
-  return Object.freeze({
+  return deepFreeze({
     kind: "tool_fn_spec" as const,
     tier,
     params: normalizedParams,
@@ -195,21 +187,24 @@ export const r = Object.freeze({
   },
 
   untrusted<T extends AnyTypeNode>(inner: T): UntrustedTypeNode<InferType<T>> {
-    return Object.freeze({
+    assertValidTypeNode(inner, "r.untrusted inner type");
+    return deepFreeze({
       kind: "untrusted" as const,
       inner,
     });
   },
 
   secret<T extends AnyTypeNode>(inner: T): SecretTypeNode<InferType<T>> {
-    return Object.freeze({
+    assertValidTypeNode(inner, "r.secret inner type");
+    return deepFreeze({
       kind: "secret" as const,
       inner,
     });
   },
 
   list<T extends AnyTypeNode>(inner: T): ListTypeNode<InferType<T>> {
-    return Object.freeze({
+    assertValidTypeNode(inner, "r.list inner type");
+    return deepFreeze({
       kind: "list" as const,
       inner,
     });
@@ -217,7 +212,7 @@ export const r = Object.freeze({
 
   opaque<const Name extends string>(name: Name): OpaqueTypeNode<Name> {
     const validName = assertValidIdentifier(name, "Opaque type name") as Name;
-    return Object.freeze({
+    return deepFreeze({
       kind: "opaque" as const,
       name: validName,
     });
@@ -237,9 +232,10 @@ export const r = Object.freeze({
     const fieldDefs: SchemaFieldDef[] = [];
     for (const [fieldName, fieldType] of Object.entries(fields)) {
       const validField = assertValidIdentifier(fieldName, `Schema "${validName}" field name`);
-      fieldDefs.push(Object.freeze({ name: validField, type: fieldType }));
+      assertValidTypeNode(fieldType, `Schema "${validName}" field "${validField}" type`);
+      fieldDefs.push(deepFreeze({ name: validField, type: fieldType }));
     }
-    return Object.freeze({
+    return deepFreeze({
       kind: "schema" as const,
       name: validName,
       fields: Object.freeze(fieldDefs),
@@ -287,7 +283,7 @@ export const r = Object.freeze({
     }
 
     const fnDefs: ToolFnDef[] = [];
-    const handle: Record<PropertyKey, unknown> = {};
+    const handle = Object.create(null) as Record<PropertyKey, unknown>;
 
     for (const [fnName, spec] of Object.entries(options.functions)) {
       const validFnName = assertValidIdentifier(fnName, `Tool "${validName}" function name`);
@@ -298,14 +294,14 @@ export const r = Object.freeze({
         );
       }
       fnDefs.push(
-        Object.freeze({
+        deepFreeze({
           tier: spec.tier,
           name: validFnName,
           params: spec.params,
           ...(spec.returnType !== undefined ? { returnType: spec.returnType } : {}),
         }),
       );
-      const ref: ToolFnRef = Object.freeze({
+      const ref: ToolFnRef = deepFreeze({
         kind: "tool_fn_ref" as const,
         tool: validName,
         name: validFnName,
@@ -316,13 +312,13 @@ export const r = Object.freeze({
       handle[validFnName] = ref;
     }
 
-    handle[TOOL_DEF_KEY] = Object.freeze({
+    handle[TOOL_DEF_KEY] = deepFreeze({
       name: validName,
       mcp,
       functions: Object.freeze(fnDefs),
     });
 
-    return Object.freeze(handle) as ToolDecl<Name, Fns>;
+    return deepFreeze(handle) as ToolDecl<Name, Fns>;
   },
 
   route: Object.freeze({
@@ -353,10 +349,13 @@ export const r = Object.freeze({
 
     const params = normalizeParams(options.params);
     const returnType = options.returns;
+    if (returnType !== undefined) {
+      assertValidTypeNode(returnType, "r.method returns type");
+    }
 
     const blockState = createBlockState();
     const ctx = createMethodContext<InferType<R>>(blockState);
-    const paramHandlesObj: Record<string, unknown> = {};
+    const paramHandlesObj = Object.create(null) as Record<string, unknown>;
     for (const p of params) {
       paramHandlesObj[p.name] = createExprHandle<unknown>({ kind: "ident", name: p.name }, []);
     }
@@ -367,7 +366,7 @@ export const r = Object.freeze({
       blockState.closed = true;
     }
 
-    return Object.freeze({
+    return deepFreeze({
       kind: "method" as const,
       params,
       ...(returnType !== undefined ? { returnType } : {}),
@@ -396,7 +395,18 @@ export const r = Object.freeze({
           )
         : undefined;
 
-    const uses = Object.freeze([...(options.uses ?? [])]);
+    if (options.uses !== undefined && !Array.isArray(options.uses)) {
+      throw new RiksuBuilderError(
+        "INVALID_ARGUMENT",
+        `r.agent("${validName}") uses must be an array of tool function references`,
+      );
+    }
+    const uses = Object.freeze(
+      (options.uses ?? []).map((entry, idx) => {
+        assertValidToolFnRef(entry, `Agent "${validName}" uses[${idx}]`);
+        return deepFreeze(entry);
+      }),
+    );
 
     let budget: { readonly maxCost: number; readonly maxSteps: number } | undefined;
     if (options.budget !== undefined) {
@@ -428,7 +438,7 @@ export const r = Object.freeze({
       methods.push(Object.freeze({ name: validMethodName, decl }));
     }
 
-    return Object.freeze({
+    return deepFreeze({
       kind: "agent" as const,
       name: validName,
       ...(model !== undefined ? { model } : {}),
@@ -468,6 +478,17 @@ export const r = Object.freeze({
             "r.program({ schemas }) entries must be created with r.schema(...)",
           );
         }
+        assertValidIdentifier(s.name, "Program schema name");
+        if (!Array.isArray(s.fields)) {
+          throw new RiksuBuilderError(
+            "INVALID_ARGUMENT",
+            `Program schema "${s.name}" fields must be an array`,
+          );
+        }
+        for (const field of s.fields) {
+          assertValidIdentifier(field.name, `Program schema "${s.name}" field name`);
+          assertValidTypeNode(field.type, `Program schema "${s.name}" field "${field.name}" type`);
+        }
         return s;
       }),
     );
@@ -484,7 +505,7 @@ export const r = Object.freeze({
       }),
     );
 
-    return Object.freeze({
+    return deepFreeze({
       kind: "program" as const,
       tools,
       schemas,

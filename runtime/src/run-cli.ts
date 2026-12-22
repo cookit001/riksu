@@ -1002,6 +1002,15 @@ export function classifyRefusalError(
       if (hasCauseCode(err, "RESPONSE_TOO_LARGE") || /exceeded maximum allowed size/i.test(rawMessage)) {
         return { code: "RESPONSE_TOO_LARGE", phase: "network", reason: rawMessage, ...(tool ? { tool } : {}) };
       }
+      if (hasCauseCode(err, "DUPLICATE_JSON_KEY")) {
+        return { code: "DUPLICATE_JSON_KEY", phase: "validation", reason: rawMessage, ...(tool ? { tool } : {}) };
+      }
+      if (hasCauseCode(err, "FORBIDDEN_JSON_KEY")) {
+        return { code: "FORBIDDEN_JSON_KEY", phase: "validation", reason: rawMessage, ...(tool ? { tool } : {}) };
+      }
+      if (hasCauseCode(err, "JSON_MAX_DEPTH_EXCEEDED")) {
+        return { code: "JSON_MAX_DEPTH_EXCEEDED", phase: "validation", reason: rawMessage, ...(tool ? { tool } : {}) };
+      }
       if (hasRedirectMessage(err)) {
         return { code: "HTTP_REDIRECT_BLOCKED", phase: "network", reason: rawMessage, ...(tool ? { tool } : {}) };
       }

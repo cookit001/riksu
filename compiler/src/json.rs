@@ -537,6 +537,12 @@ impl<'a> JsonParser<'a> {
                 ));
             }
             let key = self.parse_string()?;
+            if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+                return Err(self.err(
+                    format!("forbidden prototype-pollution key `{}` in JSON object", key),
+                    Span::point(key_line, key_col),
+                ));
+            }
             self.skip_ws();
             if self.advance() != Some(':') {
                 return Err(self.err(

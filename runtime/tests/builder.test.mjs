@@ -14,6 +14,7 @@ import * as pureBuilder from "../dist/builder/index.js";
 import {
   RiksuBuilderError,
   emitRk,
+  emitType,
   r,
 } from "../dist/builder/index.js";
 import * as nodeBuilder from "../dist/builder/node.js";
@@ -1132,6 +1133,187 @@ try {
     assert.ok(buildRes.artifacts.agentJson?.includes("SupportAgent"));
 
     console.log("[Builder - 10] Verified examples/ts-builder/support-agent.ts against staged riksu exports");
+  }
+
+  // =========================================================================
+  // 11. Red-team regressions: forged IR, prototype keys, null-proto & deepFreeze
+  // =========================================================================
+  {
+    const expectBuilderErr = (label, expectedCode, fn) => {
+      assert.throws(
+        fn,
+        (err) => err instanceof RiksuBuilderError && err.code === expectedCode,
+        `${label} must throw RiksuBuilderError(${expectedCode})`,
+      );
+    };
+
+    const dummyMethod = r.method({
+      returns: r.bool(),
+      body: (ctx) => {
+        ctx.return(true);
+      },
+    });
+
+    // High #2: Forged `uses` entries rejected in both r.agent() and emitRk()
+    const forgedUsesEntries = [
+      { kind: "fake_ref", tool: "stripe", name: "get_invoice" },
+      { kind: "tool_fn_ref", tool: "stripe] }\nagent Evil { uses [", name: "x" },
+      { kind: "tool_fn_ref", tool: "stripe", name: "get_invoice] }\nfn evil() {" },
+      { kind: "tool_fn_ref", tool: "__proto__", name: "get_invoice" },
+      { kind: "tool_fn_ref", tool: "stripe", name: "constructor" },
+      null,
+      "stripe.get_invoice",
+    ];
+    for (const [idx, badUse] of forgedUsesEntries.entries()) {
+      const expectedCode = badUse && badUse.kind === "tool_fn_ref" ? "INVALID_IDENTIFIER" : "INVALID_ARGUMENT";
+      expectBuilderErr(`r.agent forged uses[${idx}]`, expectedCode, () => {
+        r.agent("SafeAgent", {
+          model: "fast",
+          uses: [badUse],
+          budget: { maxCost: 0.1, maxSteps: 2 },
+          methods: { run: dummyMethod },
+        });
+      });
+
+      const forgedProg = {
+        kind: "program",
+        tools: [],
+        schemas: [],
+        agents: [
+          {
+            kind: "agent",
+            name: "SafeAgent",
+            model: "fast",
+            uses: [badUse],
+            budget: { maxCost: 0.1, maxSteps: 2 },
+            methods: [{ name: "run", decl: dummyMethod }],
+          },
+        ],
+      };
+      expectBuilderErr(`emitRk forged uses[${idx}]`, expectedCode, () => emitRk(forgedProg));
+    }
+
+    // High #3: Forged TypeNode.name rejected in emitType(), emitRk(), and r.* constructors
+    const forgedTypes = [
+      { kind: "opaque", name: "Inv\n}\nagent Evil { uses [] }" },
+      { kind: "schema", name: "Doc { x: string }\nagent Evil { uses [] }" },
+      { kind: "opaque", name: "__proto__" },
+      { kind: "schema", name: "prototype" },
+      { kind: "list", inner: { kind: "opaque", name: "Bad<Type>" } },
+      { kind: "untrusted", inner: { kind: "schema", name: "Bad Type" } },
+      { kind: "secret", inner: { kind: "opaque", name: "constructor" } },
+    ];
+    for (const [idx, badType] of forgedTypes.entries()) {
+      expectBuilderErr(`emitType forged[${idx}]`, "INVALID_IDENTIFIER", () => emitType(badType));
+      expectBuilderErr(`r.untrusted forged[${idx}]`, "INVALID_IDENTIFIER", () => r.untrusted(badType));
+      expectBuilderErr(`r.secret forged[${idx}]`, "INVALID_IDENTIFIER", () => r.secret(badType));
+      expectBuilderErr(`r.list forged[${idx}]`, "INVALID_IDENTIFIER", () => r.list(badType));
+      expectBuilderErr(`r.schema forged[${idx}]`, "INVALID_IDENTIFIER", () =>
+        r.schema("Wrap", { f: badType }),
+      );
+      expectBuilderErr(`r.method returns forged[${idx}]`, "INVALID_IDENTIFIER", () =>
+        r.method({ returns: badType, body: () => {} }),
+      );
+      expectBuilderErr(`emitRk forged schema field[${idx}]`, "INVALID_IDENTIFIER", () =>
+        emitRk({
+          kind: "program",
+          tools: [],
+          schemas: [{ kind: "schema", name: "Wrap", fields: [{ name: "f", type: badType }] }],
+          agents: [],
+        }),
+      );
+    }
+
+    // Medium #3: __proto__, constructor, prototype rejected by assertValidIdentifier everywhere
+    for (const badId of ["__proto__", "constructor", "prototype"]) {
+      expectBuilderErr(`r.opaque(${badId})`, "INVALID_IDENTIFIER", () => r.opaque(badId));
+      expectBuilderErr(`r.schema(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.schema(badId, { ok: r.bool() }),
+      );
+      expectBuilderErr(`r.schema field(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.schema("Ok", { [badId]: r.bool() }),
+      );
+      expectBuilderErr(`r.tool(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.tool(badId, { mcp: "https://mcp.example.com", functions: { ping: r.fn.read({}) } }),
+      );
+      expectBuilderErr(`r.tool fn(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.tool("svc", { mcp: "https://mcp.example.com", functions: { [badId]: r.fn.read({}) } }),
+      );
+      expectBuilderErr(`r.agent(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.agent(badId, { model: "fast", uses: [], budget: { maxCost: 0.1, maxSteps: 1 }, methods: { run: dummyMethod } }),
+      );
+      expectBuilderErr(`r.method param(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.method({ params: { [badId]: r.string() }, body: () => {} }),
+      );
+      expectBuilderErr(`ctx.let(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.method({
+          body: (ctx) => {
+            ctx.let(badId, "val");
+          },
+        }),
+      );
+      expectBuilderErr(`expr.field(${badId})`, "INVALID_IDENTIFIER", () =>
+        r.method({
+          params: { doc: r.opaque("Doc") },
+          body: (_ctx, p) => {
+            p.doc.field(badId);
+          },
+        }),
+      );
+    }
+
+    // Medium #4: toolHandle and paramHandlesObj have null prototype
+    const toolHandle = r.tool("null_proto_tool", {
+      mcp: "https://mcp.example.com",
+      functions: { ping: r.fn.read({ id: r.string() }, r.bool()) },
+    });
+    assert.equal(Object.getPrototypeOf(toolHandle), null, "toolHandle must have null prototype");
+    let capturedParamsProto = undefined;
+    const frozenMethod = r.method({
+      params: { id: r.string() },
+      returns: r.bool(),
+      body: (ctx, p) => {
+        capturedParamsProto = Object.getPrototypeOf(p);
+        assert.equal(Object.isFrozen(p.id.node), true, "ExprHandle.node must be frozen");
+        assert.throws(() => {
+          p.id.node.name = "injected";
+        }, TypeError);
+        ctx.let("x", ctx.call(toolHandle.ping, p.id));
+        ctx.return(true);
+      },
+    });
+    assert.equal(capturedParamsProto, null, "paramHandlesObj must have null prototype");
+
+    // Low #3: Post-construction mutation of IR fails closed with TypeError
+    assert.throws(() => {
+      frozenMethod.body.stmts.push({ kind: "return" });
+    }, TypeError);
+    assert.throws(() => {
+      frozenMethod.body.stmts[0].name = "hacked";
+    }, TypeError);
+
+    const frozenAgent = r.agent("FrozenAgent", {
+      model: "fast",
+      uses: [toolHandle.ping],
+      budget: { maxCost: 0.1, maxSteps: 2 },
+      methods: { run: frozenMethod },
+    });
+    assert.throws(() => {
+      frozenAgent.uses.push(toolHandle.ping);
+    }, TypeError);
+    assert.throws(() => {
+      frozenAgent.uses[0].tool = "evil";
+    }, TypeError);
+    assert.throws(() => {
+      frozenAgent.methods[0].decl.body.stmts[0].value.callee.field = "nuke";
+    }, TypeError);
+
+    const frozenProg = r.program({ tools: [toolHandle], agents: [frozenAgent] });
+    assert.throws(() => {
+      frozenProg.tools[0].name = "evil";
+    }, TypeError);
+
+    console.log("[Builder - 11] Verified forged IR rejection, proto bans, null-proto handles & deepFreeze");
   }
 
   console.log("ALL builder tests passed!");

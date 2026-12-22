@@ -14,7 +14,6 @@ import {
   assertSafeOutboundArgContainer,
   isSecret,
   isUntrustedBox,
-  safeJsonParse,
   safeJsonParseStrict,
   scrubSecretStrings,
   scrubSecretsDeep,
@@ -530,11 +529,19 @@ function parseSseJsonRpcResponse(rawSse: string, expectedId: number | string): J
       return;
     }
     try {
-      const parsed = safeJsonParse(rawData);
+      const parsed = safeJsonParseStrict(rawData);
       if (isPlainObject(parsed)) {
         payloads.push(parsed as JsonRpcEnvelope);
       }
-    } catch {
+    } catch (err) {
+      if (
+        err instanceof RiksuError &&
+        (err.code === "DUPLICATE_JSON_KEY" ||
+          err.code === "FORBIDDEN_JSON_KEY" ||
+          err.code === "JSON_MAX_DEPTH_EXCEEDED")
+      ) {
+        throw err;
+      }
       // Ignore non-JSON SSE control/keepalive payloads
     }
   };
@@ -636,12 +643,32 @@ export async function postMcpJsonRpc<T = unknown>(
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   let envelope: JsonRpcEnvelope;
   if (contentType.includes("text/event-stream")) {
-    envelope = parseSseJsonRpcResponse(bodyText, request.id);
+    try {
+      envelope = parseSseJsonRpcResponse(bodyText, request.id);
+    } catch (err) {
+      if (
+        err instanceof RiksuError &&
+        (err.code === "DUPLICATE_JSON_KEY" ||
+          err.code === "FORBIDDEN_JSON_KEY" ||
+          err.code === "JSON_MAX_DEPTH_EXCEEDED")
+      ) {
+        throw new RiksuError(err.code, scrub(err.message), err);
+      }
+      throw err;
+    }
   } else {
     let parsed: unknown;
     try {
-      parsed = safeJsonParse(bodyText);
+      parsed = safeJsonParseStrict(bodyText);
     } catch (err) {
+      if (
+        err instanceof RiksuError &&
+        (err.code === "DUPLICATE_JSON_KEY" ||
+          err.code === "FORBIDDEN_JSON_KEY" ||
+          err.code === "JSON_MAX_DEPTH_EXCEEDED")
+      ) {
+        throw new RiksuError(err.code, scrub(err.message), err);
+      }
       throw new Error(
         scrub(
           `MCP server ${serverUrl} returned non-JSON body: ${err instanceof Error ? err.message : String(err)}`,
@@ -744,9 +771,14 @@ function unwrapMcpCallResult(result: unknown): unknown {
     if (textParts.length > 0) {
       const joined = textParts.join("\n");
       try {
-        return safeJsonParse(joined);
+        return safeJsonParseStrict(joined);
       } catch (err) {
-        if (err instanceof RiksuError && err.code === "JSON_MAX_DEPTH_EXCEEDED") {
+        if (
+          err instanceof RiksuError &&
+          (err.code === "DUPLICATE_JSON_KEY" ||
+            err.code === "FORBIDDEN_JSON_KEY" ||
+            err.code === "JSON_MAX_DEPTH_EXCEEDED")
+        ) {
           throw err;
         }
         return joined;
@@ -1109,7 +1141,7 @@ export class McpClient {
       throw new McpToolError(
         "MCP_TOOL_EXECUTION_FAILED",
         `Failed to query tools/list on "${this.serverUrl}" for lockfile verification: ${message}`,
-        { serverUrl: this.serverUrl, toolName, riskTier },
+        { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
       );
     }
 
@@ -1365,7 +1397,7 @@ export class McpClient {
         throw new McpToolError(
           "MCP_TOOL_EXECUTION_FAILED",
           `MCP tool "${toolName}" failed: ${message}`,
-          { serverUrl: this.serverUrl, toolName, riskTier },
+          { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
         );
       }
     }

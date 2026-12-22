@@ -718,6 +718,68 @@ try {
     console.log("[Wave 4C - 10] Verified streaming fetch hardening (302 fail-closed & chunked byte cap)");
   }
 
+  // =========================================================================
+  // 11. Medium #2: Hostile MCP strict JSON parsing (application/json & SSE)
+  // =========================================================================
+  {
+    const hostilePayloads = [
+      {
+        label: "duplicate key",
+        raw: '{"jsonrpc":"2.0","id":1,"result":{"ok":true,"ok":false}}',
+        expectedCode: "DUPLICATE_JSON_KEY",
+      },
+      {
+        label: "__proto__ key",
+        raw: '{"jsonrpc":"2.0","id":1,"result":{"__proto__":{"polluted":true}}}',
+        expectedCode: "FORBIDDEN_JSON_KEY",
+      },
+      {
+        label: "constructor key",
+        raw: '{"jsonrpc":"2.0","id":1,"result":{"constructor":{"x":1}}}',
+        expectedCode: "FORBIDDEN_JSON_KEY",
+      },
+      {
+        label: "prototype key",
+        raw: '{"jsonrpc":"2.0","id":1,"result":{"prototype":{}}}',
+        expectedCode: "FORBIDDEN_JSON_KEY",
+      },
+    ];
+
+    let activeBody = "";
+    let activeContentType = "application/json";
+    const hostileSrv = http.createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": activeContentType });
+      res.end(activeBody);
+    });
+    await new Promise((resolve) => hostileSrv.listen(0, "127.0.0.1", resolve));
+    const hostileUrl = `http://127.0.0.1:${hostileSrv.address().port}/mcp`;
+    try {
+      for (const mode of ["json", "sse"]) {
+        for (const testCase of hostilePayloads) {
+          activeContentType = mode === "sse" ? "text/event-stream" : "application/json";
+          activeBody =
+            mode === "sse" ? `event: message\ndata: ${testCase.raw}\n\n` : testCase.raw;
+          await assert.rejects(
+            () =>
+              postMcpJsonRpc(
+                hostileUrl,
+                { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+                { timeoutMs: 5_000 },
+              ),
+            (err) => err instanceof RiksuError && err.code === testCase.expectedCode,
+            `Hostile MCP (${mode}) ${testCase.label} must throw ${testCase.expectedCode}`,
+          );
+        }
+      }
+    } finally {
+      hostileSrv.closeAllConnections?.();
+      await new Promise((resolve) => hostileSrv.close(resolve));
+    }
+
+    console.log("[Wave 4C - 11] Verified strict hostile-MCP JSON parsing across application/json & SSE");
+  }
+
   console.log("Wave 4C tests passed!");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });

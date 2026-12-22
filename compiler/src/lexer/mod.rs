@@ -267,6 +267,18 @@ impl<'a> Scanner<'a> {
                 }
             };
 
+            if ch == '\0' {
+                let err_line = self.line;
+                let err_col = self.col;
+                self.advance();
+                return Err(Diagnostic::error(
+                    ERR_LEXER,
+                    "forbidden NUL (U+0000) character in string literal",
+                    self.file,
+                    Span::point(err_line, err_col),
+                ));
+            }
+
             if !is_triple && ch == '\n' {
                 return Err(Diagnostic::error(
                     ERR_LEXER,
@@ -655,7 +667,14 @@ pub fn lex_with_offset(
     let mut line = start_line.max(1);
     let mut col = start_col.max(1);
     for ch in clean.chars() {
-        if is_bidi_control(ch) {
+        if ch == '\0' {
+            bidi_errors.push(Diagnostic::error(
+                ERR_LEXER,
+                "forbidden NUL (U+0000) character in source",
+                file,
+                Span::point(line, col),
+            ));
+        } else if is_bidi_control(ch) {
             bidi_errors.push(Diagnostic::error(
                 ERR_LEXER,
                 format!("forbidden Unicode bidirectional control character U+{:04X}", ch as u32),

@@ -14,8 +14,30 @@ import type {
 import {
   assertFiniteNumber,
   assertNoUnsafeTripleQuotes,
+  assertSafeInteger,
+  assertValidEnumVariants,
+  assertValidIdentifier,
+  assertValidRouteTier,
   assertValidString,
+  assertValidToolFnRef,
 } from "./validation.js";
+
+const VALID_RISK_TIERS: ReadonlySet<string> = new Set(["read", "write", "destructive"]);
+const VALID_UNARY_OPS: ReadonlySet<string> = new Set(["!", "-"]);
+const VALID_BINARY_OPS: ReadonlySet<string> = new Set([
+  "+",
+  "-",
+  "*",
+  "/",
+  "==",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "&&",
+  "||",
+]);
 
 const INDENT_UNIT = "    ";
 
@@ -109,6 +131,9 @@ function formatNumber(value: number, label: string): string {
 }
 
 export function emitType(node: AnyTypeNode): string {
+  if (!node || typeof node !== "object" || Array.isArray(node)) {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", "Type node must be an object");
+  }
   const anyNode = node as {
     readonly kind: string;
     readonly constraints?: { readonly min?: number; readonly max?: number; readonly pattern?: string };
@@ -125,10 +150,10 @@ export function emitType(node: AnyTypeNode): string {
       }
       const parts: string[] = [];
       if (c.min !== undefined) {
-        parts.push(`min: ${formatNumber(c.min, "string min constraint")}`);
+        parts.push(`min: ${formatNumber(assertSafeInteger(c.min, "string min constraint"), "string min constraint")}`);
       }
       if (c.max !== undefined) {
-        parts.push(`max: ${formatNumber(c.max, "string max constraint")}`);
+        parts.push(`max: ${formatNumber(assertSafeInteger(c.max, "string max constraint"), "string max constraint")}`);
       }
       if (c.pattern !== undefined) {
         parts.push(`pattern: "${escapeSingleString(c.pattern)}"`);
@@ -142,10 +167,10 @@ export function emitType(node: AnyTypeNode): string {
       }
       const parts: string[] = [];
       if (c.min !== undefined) {
-        parts.push(`min: ${formatNumber(c.min, "int min constraint")}`);
+        parts.push(`min: ${formatNumber(assertSafeInteger(c.min, "int min constraint"), "int min constraint")}`);
       }
       if (c.max !== undefined) {
-        parts.push(`max: ${formatNumber(c.max, "int max constraint")}`);
+        parts.push(`max: ${formatNumber(assertSafeInteger(c.max, "int max constraint"), "int max constraint")}`);
       }
       return `int(${parts.join(", ")})`;
     }
@@ -168,7 +193,7 @@ export function emitType(node: AnyTypeNode): string {
     case "void":
       return "void";
     case "enum": {
-      const variants = anyNode.variants ?? [];
+      const variants = assertValidEnumVariants(anyNode.variants as readonly unknown[]);
       return `enum(${variants.map((v) => `"${escapeSingleString(v)}"`).join(", ")})`;
     }
     case "untrusted":
@@ -188,17 +213,16 @@ export function emitType(node: AnyTypeNode): string {
       return `List<${emitType(anyNode.inner)}>`;
     case "opaque":
     case "schema":
-      if (!anyNode.name) {
-        throw new RiksuBuilderError("INVALID_ARGUMENT", `${anyNode.kind} type is missing name`);
-      }
-      return anyNode.name;
+      return assertValidIdentifier(anyNode.name, `${anyNode.kind} type name`);
     default:
       throw new RiksuBuilderError("INVALID_ARGUMENT", `Unknown type node kind: "${anyNode.kind}"`);
   }
 }
 
 function emitParams(params: readonly ParamDef[]): string {
-  return params.map((p) => `${p.name}: ${emitType(p.type)}`).join(", ");
+  return params
+    .map((p) => `${assertValidIdentifier(p.name, "Parameter name")}: ${emitType(p.type)}`)
+    .join(", ");
 }
 
 function emitTemplateParts(parts: readonly TemplatePartNode[], isTriple: boolean): string {
@@ -239,9 +263,9 @@ export function emitExpr(expr: ExprNode): string {
     case "bool":
       return expr.value ? "true" : "false";
     case "ident":
-      return expr.name;
+      return assertValidIdentifier(expr.name, "Identifier expression");
     case "field_access":
-      return `${emitExpr(expr.object)}.${expr.field}`;
+      return `${emitExpr(expr.object)}.${assertValidIdentifier(expr.field, "Field access name")}`;
     case "call":
       return `${emitExpr(expr.callee)}(${expr.args.map(emitExpr).join(", ")})`;
     case "prompt": {
@@ -250,8 +274,14 @@ export function emitExpr(expr: ExprNode): string {
       return `prompt """${body}"""`;
     }
     case "unary":
+      if (!VALID_UNARY_OPS.has(expr.op)) {
+        throw new RiksuBuilderError("INVALID_ARGUMENT", `Invalid unary operator: ${JSON.stringify(expr.op)}`);
+      }
       return `${expr.op}${emitExpr(expr.expr)}`;
     case "binary":
+      if (!VALID_BINARY_OPS.has(expr.op)) {
+        throw new RiksuBuilderError("INVALID_ARGUMENT", `Invalid binary operator: ${JSON.stringify(expr.op)}`);
+      }
       return `(${emitExpr(expr.left)} ${expr.op} ${emitExpr(expr.right)})`;
   }
 }
@@ -268,8 +298,9 @@ function emitStmt(stmt: StmtNode, level: number): string {
   const pad = indent(level);
   switch (stmt.kind) {
     case "let": {
+      const letName = assertValidIdentifier(stmt.name, "let variable name");
       const typeAnn = stmt.type !== undefined ? `: ${emitType(stmt.type)}` : "";
-      return `${pad}let ${stmt.name}${typeAnn} = ${emitExpr(stmt.value)}`;
+      return `${pad}let ${letName}${typeAnn} = ${emitExpr(stmt.value)}`;
     }
     case "if": {
       const thenStr = emitBlock(stmt.thenBranch, level);
@@ -292,32 +323,43 @@ function emitStmt(stmt: StmtNode, level: number): string {
 }
 
 function emitTool(tool: ToolDef): string {
-  const lines: string[] = [`tool ${tool.name} from mcp("${escapeSingleString(tool.mcp)}") {`];
+  const toolName = assertValidIdentifier(tool.name, "Tool name");
+  const lines: string[] = [`tool ${toolName} from mcp("${escapeSingleString(tool.mcp)}") {`];
   for (const fn of tool.functions) {
+    if (!VALID_RISK_TIERS.has(fn.tier)) {
+      throw new RiksuBuilderError(
+        "INVALID_ARGUMENT",
+        `Invalid risk tier on "${toolName}.${String(fn.name)}": ${JSON.stringify(fn.tier)}`,
+      );
+    }
+    const fnName = assertValidIdentifier(fn.name, `Tool "${toolName}" function name`);
     const ret =
       fn.returnType !== undefined && fn.returnType.kind !== "void"
         ? ` -> ${emitType(fn.returnType)}`
         : "";
-    lines.push(`${indent(1)}@${fn.tier} fn ${fn.name}(${emitParams(fn.params)})${ret}`);
+    lines.push(`${indent(1)}@${fn.tier} fn ${fnName}(${emitParams(fn.params)})${ret}`);
   }
   lines.push("}");
   return lines.join("\n");
 }
 
 function emitSchema(schema: AnySchemaDecl): string {
-  const lines: string[] = [`schema ${schema.name} {`];
+  const schemaName = assertValidIdentifier(schema.name, "Schema name");
+  const lines: string[] = [`schema ${schemaName} {`];
   for (const field of schema.fields) {
-    lines.push(`${indent(1)}${field.name}: ${emitType(field.type)}`);
+    const fieldName = assertValidIdentifier(field.name, `Schema "${schemaName}" field name`);
+    lines.push(`${indent(1)}${fieldName}: ${emitType(field.type)}`);
   }
   lines.push("}");
   return lines.join("\n");
 }
 
 function emitAgent(agent: AgentDecl): string {
+  const agentName = assertValidIdentifier(agent.name, "Agent name");
   const header =
     agent.model !== undefined
-      ? `agent ${agent.name}(model: "${escapeSingleString(agent.model)}") {`
-      : `agent ${agent.name} {`;
+      ? `agent ${agentName}(model: "${escapeSingleString(agent.model)}") {`
+      : `agent ${agentName} {`;
   const lines: string[] = [header];
 
   if (agent.route && agent.route.length > 0) {
@@ -327,15 +369,27 @@ function emitAgent(agent: AgentDecl): string {
       if (!tier) {
         continue;
       }
+      const validTier = assertValidRouteTier(tier.tier);
       const comma = i < agent.route.length - 1 ? "," : "";
-      lines.push(`${indent(2)}${tier.tier}("${escapeSingleString(tier.model)}")${comma}`);
+      lines.push(`${indent(2)}${validTier}("${escapeSingleString(tier.model)}")${comma}`);
     }
     lines.push(`${indent(1)}]`);
   } else if (agent.route) {
     lines.push(`${indent(1)}route: []`);
   }
 
-  const usesList = agent.uses.map((u) => `${u.tool}.${u.name}`).join(", ");
+  if (!Array.isArray(agent.uses)) {
+    throw new RiksuBuilderError(
+      "INVALID_ARGUMENT",
+      `Agent "${agentName}" uses must be an array of tool_fn_ref objects`,
+    );
+  }
+  const usesList = agent.uses
+    .map((u, idx) => {
+      const validRef = assertValidToolFnRef(u, `Agent "${agentName}" uses[${idx}]`);
+      return `${validRef.tool}.${validRef.name}`;
+    })
+    .join(", ");
   lines.push(`${indent(1)}uses [${usesList}]`);
 
   if (agent.budget !== undefined) {
@@ -346,12 +400,13 @@ function emitAgent(agent: AgentDecl): string {
 
   for (const entry of agent.methods) {
     lines.push("");
+    const methodName = assertValidIdentifier(entry.name, `Agent "${agentName}" method name`);
     const ret =
       entry.decl.returnType !== undefined && entry.decl.returnType.kind !== "void"
         ? ` -> ${emitType(entry.decl.returnType)}`
         : "";
     const body = emitBlock(entry.decl.body, 1);
-    lines.push(`${indent(1)}fn ${entry.name}(${emitParams(entry.decl.params)})${ret} ${body}`);
+    lines.push(`${indent(1)}fn ${methodName}(${emitParams(entry.decl.params)})${ret} ${body}`);
   }
 
   lines.push("}");

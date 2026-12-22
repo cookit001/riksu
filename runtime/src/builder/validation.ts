@@ -3,6 +3,12 @@ import { RiksuBuilderError } from "./errors.js";
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const PROGRAM_NAME_RE = /^[A-Za-z0-9_-]+$/;
 
+const FORBIDDEN_PROTO_IDENTIFIERS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
 /** Keywords reserved by `compiler/src/lexer/mod.rs`. */
 export const RIKSU_KEYWORDS: ReadonlySet<string> = new Set([
   "tool",
@@ -75,6 +81,12 @@ export function assertValidIdentifier(name: unknown, label: string): string {
       `${label} must match /^[A-Za-z_][A-Za-z0-9_]*$/, got ${JSON.stringify(name)}`,
     );
   }
+  if (FORBIDDEN_PROTO_IDENTIFIERS.has(name)) {
+    throw new RiksuBuilderError(
+      "INVALID_IDENTIFIER",
+      `${label} cannot be a forbidden prototype property name: "${name}"`,
+    );
+  }
   if (RIKSU_KEYWORDS.has(name)) {
     throw new RiksuBuilderError(
       "INVALID_IDENTIFIER",
@@ -141,6 +153,176 @@ export function assertValidRouteTier(tier: unknown): "local" | "cloud" | "fronti
     );
   }
   return tier;
+}
+
+/**
+ * Recursively freezes an IR object graph so post-construction mutation fails closed.
+ */
+export function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return value;
+  }
+  seen.add(value);
+  const rec = value as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(rec, key);
+    if (desc && "value" in desc) {
+      deepFreeze(desc.value, seen);
+    }
+  }
+  return Object.freeze(value);
+}
+
+/**
+ * Validates a tool function reference used in `agent.uses` (defense-in-depth against forged IR).
+ */
+export function assertValidToolFnRef(
+  entry: unknown,
+  label: string,
+): { readonly kind: "tool_fn_ref"; readonly tool: string; readonly name: string } {
+  if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} must be a tool_fn_ref object`);
+  }
+  const obj = entry as { readonly kind?: unknown; readonly tool?: unknown; readonly name?: unknown };
+  if (obj.kind !== "tool_fn_ref") {
+    throw new RiksuBuilderError(
+      "INVALID_ARGUMENT",
+      `${label} must have kind "tool_fn_ref", got ${JSON.stringify(obj.kind)}`,
+    );
+  }
+  const tool = assertValidIdentifier(obj.tool, `${label}.tool`);
+  const name = assertValidIdentifier(obj.name, `${label}.name`);
+  return { kind: "tool_fn_ref", tool, name };
+}
+
+/**
+ * Recursively validates a TypeNode (including forged IR objects) so named type
+ * references (`opaque` / `schema`) and constraints can never inject raw `.rk` syntax.
+ */
+export function assertValidTypeNode(
+  node: unknown,
+  label: string,
+  seen = new WeakSet<object>(),
+): void {
+  if (node === null || typeof node !== "object" || Array.isArray(node)) {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} must be a valid type node`);
+  }
+  if (seen.has(node)) {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} must not contain circular references`);
+  }
+  const rec = node as {
+    readonly kind?: unknown;
+    readonly constraints?: unknown;
+    readonly variants?: unknown;
+    readonly inner?: unknown;
+    readonly name?: unknown;
+  };
+  if (typeof rec.kind !== "string") {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} is missing a valid type kind`);
+  }
+  seen.add(node);
+  try {
+    switch (rec.kind) {
+      case "string": {
+        if (rec.constraints !== undefined) {
+          if (
+            rec.constraints === null ||
+            typeof rec.constraints !== "object" ||
+            Array.isArray(rec.constraints)
+          ) {
+            throw new RiksuBuilderError(
+              "INVALID_ARGUMENT",
+              `${label} string constraints must be an object`,
+            );
+          }
+          const c = rec.constraints as {
+            readonly min?: unknown;
+            readonly max?: unknown;
+            readonly pattern?: unknown;
+          };
+          if (c.min !== undefined) {
+            assertSafeInteger(c.min, `${label} string min constraint`);
+          }
+          if (c.max !== undefined) {
+            assertSafeInteger(c.max, `${label} string max constraint`);
+          }
+          if (c.pattern !== undefined) {
+            assertValidString(c.pattern, `${label} string pattern constraint`);
+          }
+        }
+        return;
+      }
+      case "int": {
+        if (rec.constraints !== undefined) {
+          if (
+            rec.constraints === null ||
+            typeof rec.constraints !== "object" ||
+            Array.isArray(rec.constraints)
+          ) {
+            throw new RiksuBuilderError(
+              "INVALID_ARGUMENT",
+              `${label} int constraints must be an object`,
+            );
+          }
+          const c = rec.constraints as { readonly min?: unknown; readonly max?: unknown };
+          if (c.min !== undefined) {
+            assertSafeInteger(c.min, `${label} int min constraint`);
+          }
+          if (c.max !== undefined) {
+            assertSafeInteger(c.max, `${label} int max constraint`);
+          }
+        }
+        return;
+      }
+      case "float": {
+        if (rec.constraints !== undefined) {
+          if (
+            rec.constraints === null ||
+            typeof rec.constraints !== "object" ||
+            Array.isArray(rec.constraints)
+          ) {
+            throw new RiksuBuilderError(
+              "INVALID_ARGUMENT",
+              `${label} float constraints must be an object`,
+            );
+          }
+          const c = rec.constraints as { readonly min?: unknown; readonly max?: unknown };
+          if (c.min !== undefined) {
+            assertFiniteNumber(c.min, `${label} float min constraint`);
+          }
+          if (c.max !== undefined) {
+            assertFiniteNumber(c.max, `${label} float max constraint`);
+          }
+        }
+        return;
+      }
+      case "bool":
+      case "void":
+        return;
+      case "enum":
+        assertValidEnumVariants(rec.variants as readonly unknown[]);
+        return;
+      case "untrusted":
+      case "secret":
+      case "list":
+        assertValidTypeNode(rec.inner, `${label} inner type`, seen);
+        return;
+      case "opaque":
+      case "schema":
+        assertValidIdentifier(rec.name, `${label} ${rec.kind} type name`);
+        return;
+      default:
+        throw new RiksuBuilderError(
+          "INVALID_ARGUMENT",
+          `${label} has unknown type node kind: "${rec.kind}"`,
+        );
+    }
+  } finally {
+    seen.delete(node);
+  }
 }
 
 /**

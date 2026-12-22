@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -10,6 +11,7 @@ import {
   MAX_REFUSAL_CODE_CHARS,
   MAX_REFUSAL_REASON_CHARS,
   MAX_REFUSAL_TOOL_CHARS,
+  McpToolError,
   REFUSAL_PHASES,
   ReplayRunner,
   RiksuError,
@@ -17,6 +19,7 @@ import {
   TraceRecorder,
   isRefusalTraceEvent,
   parseTrace,
+  verifyTraceIntegrity,
 } from "../dist/index.js";
 import { classifyRefusalError } from "../dist/run-cli.js";
 
@@ -569,6 +572,214 @@ try {
     assert.equal(existsSync(noTrace), false, "CLI flag error must not write refusal trace");
 
     console.log("[RefusalTrace - 7] Verified compile/CLI errors never emit refusal traces");
+  }
+
+  // =========================================================================
+  // 9. Red-team regressions: ANSI-split API key leak, lone UTF-16 surrogates,
+  //    & MCP DUPLICATE_JSON_KEY / FORBIDDEN_JSON_KEY refusal classification
+  // =========================================================================
+  {
+    // High #1: ANSI escape sequence injected mid-token must NOT split an API key across redaction boundary
+    const antPrefix = "sk-ant-api03-";
+    const antPartA = "1234567890abcd";
+    const antPartB = "efghijklmnopqrstuvwxyz";
+    const antFull = antPrefix + antPartA + antPartB;
+    const antWithAnsi = `${antPrefix}${antPartA}\u001b[31m${antPartB}`;
+
+    const ghPrefix = "ghp_";
+    const ghPartA = "1234567890";
+    const ghPartB = "abcdefghijklmnop";
+    const ghWithAnsi = `${ghPrefix}${ghPartA}\u001b[0m${ghPartB}`;
+
+    const customSecretA = "CUSTOM_TOP_";
+    const customSecretB = "SECRET_TOKEN_XYZ999";
+    const customSecretFull = customSecretA + customSecretB;
+    const customWithAnsi = `${customSecretA}\u001b[31m${customSecretB}`;
+
+    const ansiRec = new TraceRecorder({
+      agentName: "AnsiSplitAgent",
+      model: "fast",
+      signingKey: SIGNING_KEY,
+      signingKeyId: `env:${SIGNING_ENV}`,
+    });
+    ansiRec.addRedactedSecrets([customSecretFull]);
+    const ansiEv = ansiRec.recordRefusal({
+      code: "MCP_TOOL_EXECUTION_FAILED",
+      phase: "mcp",
+      reason: `leaked ${antWithAnsi} and ${ghWithAnsi} and ${customWithAnsi} ` + "😀".repeat(300),
+    });
+    assert.equal(ansiEv.reason.includes(antFull), false);
+    assert.equal(ansiEv.reason.includes(antPartB), false, "ANSI-split Anthropic key tail must NOT leak");
+    assert.equal(ansiEv.reason.includes(ghPartB), false, "ANSI-split GitHub key tail must NOT leak");
+    assert.equal(ansiEv.reason.includes(customSecretB), false, "ANSI-split custom secret tail must NOT leak");
+    assert.equal(ansiEv.reason.includes("\u001b"), false);
+    assert.ok(ansiEv.reason.includes("[REDACTED]"));
+    assert.ok(ansiEv.reason.length <= MAX_REFUSAL_REASON_CHARS);
+    assert.equal(ansiEv.reason.isWellFormed?.() ?? true, true);
+
+    // Non-string reason path with ANSI-split key inside object
+    const objEv = new TraceRecorder({ agentName: "AnsiObjAgent", model: "fast" }).recordRefusal({
+      code: "RUNTIME_BLOCK",
+      phase: "runtime",
+      reason: { msg: `obj=${antWithAnsi}` },
+    });
+    assert.equal(objEv.reason.includes(antPartB), false, "ANSI-split key in object reason must NOT leak");
+    assert.ok(objEv.reason.includes("[REDACTED]"));
+
+    // Low #1: Reject unpaired UTF-16 surrogates in strings AND object keys (trace.ts <-> json.rs parity)
+    const cleanRec = new TraceRecorder({ agentName: "SurrogateOk 😀", model: "fast" });
+    cleanRec.recordLlm({ model: "fast", prompt: "hi 😀", response: "{}", costUsd: 0 });
+    const cleanTraceJson = cleanRec.toJSON();
+    assert.doesNotThrow(() => parseTrace(cleanTraceJson));
+
+    for (const [label, rawBad] of [
+      ["lone high value", cleanTraceJson.replace("hi 😀", "hi \\uD83D")],
+      ["lone low value", cleanTraceJson.replace("hi 😀", "hi \\uDC00")],
+      ["lone high key", cleanTraceJson.replace('"agentName":', '"bad\\uD83Dkey": "x", "agentName":')],
+      ["lone low key", cleanTraceJson.replace('"model": "fast"', '"model": "fast", "k\\uDC00": 1')],
+    ]) {
+      assert.throws(
+        () => parseTrace(rawBad, { verifyIntegrity: false }),
+        (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+        `parseTrace (verifyIntegrity: false) must reject ${label}`,
+      );
+      assert.throws(
+        () => parseTrace(rawBad),
+        (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+        `parseTrace must reject ${label}`,
+      );
+    }
+
+    const directBadObj = cleanRec.toTrace();
+    directBadObj.events[0].prompt = "lone \uD83D surrogate";
+    assert.throws(
+      () => verifyTraceIntegrity(directBadObj),
+      (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+    );
+    const directBadKeyObj = cleanRec.toTrace();
+    directBadKeyObj["bad\uDC00key"] = 1;
+    assert.throws(
+      () => verifyTraceIntegrity(directBadKeyObj),
+      (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+    );
+
+    // Low #2: classifyRefusalError maps direct & McpToolError-wrapped DUPLICATE_JSON_KEY / FORBIDDEN_JSON_KEY
+    for (const code of ["DUPLICATE_JSON_KEY", "FORBIDDEN_JSON_KEY", "JSON_MAX_DEPTH_EXCEEDED"]) {
+      const direct = classifyRefusalError(new RiksuError(code, "bad json"));
+      assert.equal(direct?.code, code);
+      assert.equal(direct?.phase, "validation");
+
+      const wrapped = classifyRefusalError(
+        new McpToolError("MCP_TOOL_EXECUTION_FAILED", `MCP tool failed: ${code}`, {
+          serverUrl: "http://127.0.0.1:1",
+          toolName: "evil_tool",
+          riskTier: "read",
+          cause: new RiksuError(code, "bad json"),
+        }),
+      );
+      assert.equal(wrapped?.code, code);
+      assert.equal(wrapped?.phase, "validation");
+      assert.equal(wrapped?.tool, "evil_tool");
+    }
+
+    // Live run-cli.js against hostile local MCP server returning duplicate JSON key -> signed refusal trace
+    const hostileSrv = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => {
+        body += c;
+      });
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"jsonrpc":"2.0","id":1,"result":{"ok":true,"ok":false}}');
+      });
+    });
+    await new Promise((resolve) => hostileSrv.listen(0, "127.0.0.1", resolve));
+    const hostilePort = hostileSrv.address().port;
+    try {
+      const hostileAgentJs = path.join(tmpDir, "hostile_mcp_agent.mjs");
+      await writeFile(
+        hostileAgentJs,
+        [
+          `export class HostileMcpAgent {`,
+          `  constructor(runtime) {`,
+          `    this.svc = runtime.connectMcp("http://127.0.0.1:${hostilePort}/mcp", {`,
+          `      allowList: ["ping"],`,
+          `      definitions: { ping: { riskTier: "read" } },`,
+          `    });`,
+          `  }`,
+          `  async run() {`,
+          `    return await this.svc.call("ping", {}, { riskTier: "read" });`,
+          `  }`,
+          `}`,
+          ``,
+        ].join("\n"),
+        "utf8",
+      );
+      const hostileTracePath = path.join(tmpDir, "hostile_mcp_dup.rktrace");
+      const hostileRun = await new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [
+            runCliPath,
+            hostileAgentJs,
+            "--record",
+            hostileTracePath,
+            "--signing-key",
+            SIGNING_ENV,
+            "--allow-outside-workspace",
+          ],
+          {
+            cwd: repoRoot,
+            env: {
+              ...process.env,
+              [SIGNING_ENV]: SIGNING_KEY,
+              OLLAMA_HOST: "http://127.0.0.1:11434",
+            },
+          },
+        );
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("close", (status) => {
+          resolve({ status, stdout, stderr });
+        });
+      });
+      assert.notEqual(hostileRun.status, 0);
+      assert.equal(
+        existsSync(hostileTracePath),
+        true,
+        `hostile MCP duplicate key must flush refusal trace: ${hostileRun.stderr || hostileRun.stdout}`,
+      );
+      const hostileJson = await readFile(hostileTracePath, "utf8");
+      const hostileParsed = parseTrace(hostileJson, { signingKey: SIGNING_KEY });
+      assert.equal(hostileParsed.outcome, "refused");
+      assert.equal(hostileParsed.events[0].code, "DUPLICATE_JSON_KEY");
+      assert.equal(hostileParsed.events[0].phase, "validation");
+      assert.equal(hostileParsed.events[0].tool, "ping");
+
+      const rustHostile = spawnSync(
+        riksuBin,
+        ["replay", hostileTracePath, "--inspect-only", "--signing-key", SIGNING_ENV],
+        {
+          cwd: repoRoot,
+          encoding: "utf8",
+          env: { ...process.env, [SIGNING_ENV]: SIGNING_KEY },
+        },
+      );
+      assert.equal(rustHostile.status, 0, rustHostile.stderr || rustHostile.stdout);
+      assert.match(rustHostile.stdout, /code=DUPLICATE_JSON_KEY/);
+      assert.match(rustHostile.stdout, /phase=validation/);
+    } finally {
+      hostileSrv.closeAllConnections?.();
+      await new Promise((resolve) => hostileSrv.close(resolve));
+    }
+
+    console.log("[RefusalTrace - 8] Verified ANSI-split secret redaction, lone surrogates & hostile MCP refusal trace");
   }
 
   console.log("Refusal trace tests passed!");

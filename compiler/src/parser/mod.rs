@@ -9,7 +9,7 @@ use ast::{
     TypeExpr, UnaryOp,
 };
 
-const MAX_RECURSION_DEPTH: usize = 128;
+const MAX_RECURSION_DEPTH: usize = 64;
 
 pub fn parse(file: &str, tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
     let mut parser = Parser::new(file, tokens);

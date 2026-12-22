@@ -29,6 +29,8 @@ import {
   assertFiniteNumber,
   assertValidIdentifier,
   assertValidString,
+  assertValidTypeNode,
+  deepFreeze,
 } from "./validation.js";
 
 export function createBlockState(): BlockState {
@@ -40,9 +42,9 @@ export function createBlockState(): BlockState {
 }
 
 export function finalizeBlockState(state: BlockState): BlockNode {
-  return {
+  return deepFreeze({
     stmts: state.stmts.map((entry) => entry.stmt),
-  };
+  });
 }
 
 function assertBlockActive(block: BlockState, op: string): void {
@@ -192,18 +194,21 @@ export function createExprHandle<T>(
   pendingCalls: readonly PendingCallToken[] = [],
   extra?: { promptTarget?: AnyTypeNode; isCallExpr?: boolean },
 ): ExprHandle<T> {
+  const frozenNode = deepFreeze(node);
+  // Only shallow-freeze a copy of pendingCalls: PendingCallToken.consumed and originBlock stay mutable.
+  const frozenPending = Object.freeze([...pendingCalls]);
   const fieldFn = (fieldName: string): ExprHandle<unknown> => {
     const validField = assertValidIdentifier(fieldName, "Field access name");
     return createExprHandle<unknown>(
-      { kind: "field_access", object: node, field: validField },
-      pendingCalls,
+      { kind: "field_access", object: frozenNode, field: validField },
+      frozenPending,
     );
   };
 
   const base: Record<PropertyKey, unknown> = {
     [EXPR_BRAND_KEY]: true,
-    node,
-    pendingCalls,
+    node: frozenNode,
+    pendingCalls: frozenPending,
     field: fieldFn as FieldAccessor<T>,
   };
 
@@ -211,7 +216,8 @@ export function createExprHandle<T>(
     base.kind = "call_expr";
   }
   if (extra?.promptTarget !== undefined) {
-    base[PROMPT_TARGET_KEY] = extra.promptTarget;
+    assertValidTypeNode(extra.promptTarget, "prompt targetType");
+    base[PROMPT_TARGET_KEY] = deepFreeze(extra.promptTarget);
   }
 
   return Object.freeze(base) as unknown as ExprHandle<T>;
@@ -260,9 +266,12 @@ export function createMethodContext<Ret = void>(block: BlockState): MethodContex
       consumePendingCalls(block, normalized.pendingCalls);
 
       let explicitType = type;
-      if (explicitType === undefined && isExprHandle(value)) {
+      if (explicitType !== undefined) {
+        assertValidTypeNode(explicitType, `let "${validName}" type`);
+      } else if (isExprHandle(value)) {
         const promptTarget = (value as unknown as Record<symbol, unknown>)[PROMPT_TARGET_KEY];
         if (promptTarget !== undefined) {
+          assertValidTypeNode(promptTarget, `prompt targetType for let "${validName}"`);
           explicitType = promptTarget as AnyTypeNode;
         }
       }
@@ -344,6 +353,10 @@ export function createMethodContext<Ret = void>(block: BlockState): MethodContex
           "INVALID_PROMPT",
           "ctx.prompt() expects a string or expression handle (e.g. ctx.tpl`...`)",
         );
+      }
+
+      if (targetType !== undefined) {
+        assertValidTypeNode(targetType, "ctx.prompt targetType");
       }
 
       return createExprHandle<unknown>(

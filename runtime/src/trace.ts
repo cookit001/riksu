@@ -198,13 +198,113 @@ function truncateUtf16Safe(text: string, maxUnits: number, suffix = "...[truncat
   return `${text.slice(0, end)}${effectiveSuffix}`;
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+      } else {
+        return true;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function assertNoLoneSurrogatesDeep(value: unknown, seen = new WeakSet<object>()): void {
+  if (typeof value === "string") {
+    if (hasLoneSurrogate(value)) {
+      throw new RiksuError(
+        "TRACE_INTEGRITY_ERROR",
+        "Trace contains an unpaired UTF-16 surrogate in string value",
+      );
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") {
+    return;
+  }
+  if (seen.has(value)) {
+    return;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoLoneSurrogatesDeep(value[i], seen);
+    }
+  } else {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (hasLoneSurrogate(k)) {
+        throw new RiksuError(
+          "TRACE_INTEGRITY_ERROR",
+          "Trace contains an unpaired UTF-16 surrogate in object key",
+        );
+      }
+      assertNoLoneSurrogatesDeep(v, seen);
+    }
+  }
+  seen.delete(value);
+}
+
+function stripAnsiInValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (isSecret(value)) {
+    return "[REDACTED]";
+  }
+  if (isUntrustedBox(value)) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return stripAnsiAndControlChars(value);
+  }
+  if (Array.isArray(value)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out = value.map((item) => stripAnsiInValue(item, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") {
+        continue;
+      }
+      Object.defineProperty(out, k, {
+        value: stripAnsiInValue(v, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
+  return value;
+}
+
 function sanitizeRefusalText(
   raw: unknown,
   secrets: readonly string[],
   maxUnits: number,
   suffix = "...[truncated]",
 ): string {
-  const scrubbed = scrubSecretsDeep(raw, secrets);
+  if (typeof raw === "string") {
+    const normalized = stripAnsiAndControlChars(raw).replace(/\s+/g, " ").trim();
+    const redacted = scrubSecretStrings(normalized, secrets);
+    return truncateUtf16Safe(redacted, maxUnits, suffix);
+  }
+  const ansiStripped = stripAnsiInValue(raw);
+  const scrubbed = scrubSecretsDeep(ansiStripped, secrets);
   let text: string;
   if (typeof scrubbed === "string") {
     text = scrubbed;
@@ -312,6 +412,8 @@ export function verifyTraceIntegrity(
   trace: RiksuTrace,
   options: { signingKey?: string | Uint8Array } = {},
 ): void {
+  assertNoLoneSurrogatesDeep(trace);
+
   if (Object.prototype.hasOwnProperty.call(trace, "outcome")) {
     const outcome = (trace as unknown as Record<string, unknown>).outcome;
     if (outcome !== "completed" && outcome !== "refused") {
@@ -804,6 +906,7 @@ export function parseTrace(raw: string, options: ParseTraceOptions = {}): RiksuT
     }
     throw err;
   }
+  assertNoLoneSurrogatesDeep(parsed);
   if (
     parsed === null ||
     typeof parsed !== "object" ||

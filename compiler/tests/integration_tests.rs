@@ -3888,3 +3888,114 @@ fn v021_signed_refusal_traces_replay_and_tamper_parity() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v021_redteam_hardening_regressions() {
+    // High #4: MAX_RECURSION_DEPTH lowered to 64 so deeply nested lists, interpolations,
+    // and parens return clean E002 well before Windows debug 1 MiB stack limit.
+    let deep_cases = [
+        format!(
+            "agent D(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r(x:{}string{})->int{{return 0}}}}",
+            "List<".repeat(70),
+            ">".repeat(70)
+        ),
+        format!(
+            "agent D(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r(x:{}string{})->int{{return 0}}}}",
+            "List<".repeat(200),
+            ">".repeat(200)
+        ),
+        format!(
+            "agent D(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r()->string{{return {}x{}}}}}",
+            "\"{".repeat(70).replace('x', ""),
+            "}\"".repeat(70)
+        ),
+        format!(
+            "agent D(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r()->int{{return {}1{}}}}}",
+            "(".repeat(70),
+            ")".repeat(70)
+        ),
+    ];
+    for (idx, src) in deep_cases.iter().enumerate() {
+        let errs = compile_source("deep_v021.rk", src)
+            .expect_err(&format!("v021 depth case {} must fail cleanly with E002", idx));
+        assert!(
+            errs.iter().any(|d| d.code == "E002"),
+            "v021 depth case {} expected E002, got {:?}",
+            idx,
+            errs
+        );
+    }
+
+    // Properly nested 70-level string interpolation (separate check to ensure valid syntax inside braces)
+    let mut interp_src = String::from("\"a\"");
+    for _ in 0..70 {
+        interp_src = format!("\"x{{{}}}\"", interp_src);
+    }
+    let deep_interp_prog = format!(
+        "agent DI(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r()->string{{return {}}}}}",
+        interp_src
+    );
+    let interp_errs =
+        compile_source("deep_interp_v021.rk", &deep_interp_prog).expect_err("deep interp must fail");
+    assert!(
+        interp_errs.iter().any(|d| d.code == "E002"),
+        "deep interp expected E002, got {:?}",
+        interp_errs
+    );
+
+    // Moderate nesting (10 levels) still compiles cleanly.
+    let moderate_list = format!(
+        "agent M(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r(x:{}string{})->int{{return 0}}}}",
+        "List<".repeat(10),
+        ">".repeat(10)
+    );
+    assert!(compile_source("mod_list.rk", &moderate_list).is_ok());
+
+    let moderate_parens = format!(
+        "agent MP(model:\"fast\"){{uses[] budget max_cost:0.1,max_steps:1 fn r()->int{{return {}1{}}}}}",
+        "(".repeat(10),
+        ")".repeat(10)
+    );
+    assert!(compile_source("mod_parens.rk", &moderate_parens).is_ok());
+
+    // Medium #5: Embedded U+0000 NUL bytes in single-quoted and triple-quoted strings rejected with E001.
+    let single_nul = "agent N(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"a\0b\"}}";
+    let triple_nul = "agent N(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"\"\"a\0b\"\"\"}}";
+    for (label, src) in [("single", single_nul), ("triple", triple_nul)] {
+        let errs = compile_source("nul.rk", src)
+            .expect_err(&format!("{} string with NUL must fail with E001", label));
+        assert!(
+            errs.iter().any(|d| d.code == "E001"),
+            "{} string with NUL expected E001, got {:?}",
+            label,
+            errs
+        );
+    }
+
+    // Medium #1: Rust json.rs & replay.rs reject __proto__, constructor, prototype (incl. Unicode-escaped).
+    for (label, payload) in [
+        ("proto", r#"{"__proto__":{"polluted":true}}"#),
+        ("constructor", r#"{"constructor":{"prototype":{"x":1}}}"#),
+        ("prototype", r#"{"nested":{"prototype":{}}}"#),
+        ("escaped_proto", r#"{"\u005f\u005fproto__":{"polluted":true}}"#),
+    ] {
+        let err = riksu::json::parse_json("proto.json", payload, "E007")
+            .expect_err(&format!("json.rs must reject {} key", label));
+        assert_eq!(err.code, "E007", "case {} expected E007", label);
+        assert!(
+            err.message.contains("forbidden prototype-pollution key"),
+            "case {} unexpected message: {}",
+            label,
+            err.message
+        );
+    }
+
+    let proto_trace = r#"{"traceVersion":1,"agentName":"A","model":"fast","__proto__":{"x":1},"events":[]}"#;
+    let trace_err = riksu::replay::parse_and_validate_trace("proto.rktrace", proto_trace, 1)
+        .expect_err("replay.rs must reject __proto__ key in .rktrace");
+    assert!(
+        trace_err.iter().any(|d| d.code == "E007"),
+        "expected E007 for __proto__ in .rktrace, got {:?}",
+        trace_err
+    );
+}
