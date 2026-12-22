@@ -12,7 +12,7 @@ use crate::diagnostics::{
 };
 use crate::parser::ast::{
     AgentDecl, BinaryOp, Block, Expr, FnDecl, Item, Program, RiskTier, SchemaDecl, Stmt,
-    TemplatePart, ToolDecl, ToolFnDecl, TypeExpr,
+    TemplatePart, ToolDecl, ToolFnDecl, TypeExpr, UnaryOp,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2006,9 +2006,9 @@ impl<'a> Checker<'a> {
                 condition,
                 then_branch,
                 else_branch,
-                span: _,
+                span,
             } => {
-                let _ = self.check_expr(
+                let cond_ty = self.check_expr(
                     method_name,
                     condition,
                     scopes,
@@ -2018,6 +2018,42 @@ impl<'a> Checker<'a> {
                     None,
                     proof_builder,
                 );
+                if cond_ty.is_secret {
+                    if let Some(t) = self.trace.as_mut() {
+                        let origins = t.get_expr_origins(condition.span());
+                        if !origins.is_empty() {
+                            let sink_id = t.add_node(
+                                "log_sink",
+                                "if (...)",
+                                "Conditional branch",
+                                method_name,
+                                *span,
+                            );
+                            for src in origins {
+                                if t.node_kind(&src) == Some("secret") {
+                                    t.add_edge(
+                                        &src,
+                                        &sink_id,
+                                        "blocked_edge",
+                                        "secret branch blocked",
+                                        method_name,
+                                        Some(ERR_LAW5_SECRET_LOG),
+                                        condition.span(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            ERR_LAW5_SECRET_LOG,
+                            "Law 5 (Secret Containment Law): `Secret<T>` value cannot be used in an `if` condition (implicit flow)",
+                            self.file,
+                            condition.span(),
+                        )
+                        .with_hint("avoid branching on `Secret<T>` values; implicit control flow leaks secrets via observable side effects or return values"),
+                    );
+                }
 
                 let mut then_flow = *flow;
                 self.check_block(
@@ -2235,6 +2271,7 @@ impl<'a> Checker<'a> {
             Expr::Prompt { parts, span } => {
                 let mut untrusted_parts = Vec::with_capacity(parts.len());
                 let mut prompt_inputs: Vec<(Span, bool, bool, Vec<String>)> = Vec::new();
+                let mut any_secret = false;
                 for part in parts {
                     match part {
                         TemplatePart::Literal(_, _) => untrusted_parts.push(false),
@@ -2251,6 +2288,7 @@ impl<'a> Checker<'a> {
                             );
                             // Law 5: Secret<T> can never be interpolated into a prompt.
                             if inner_ty.is_secret {
+                                any_secret = true;
                                 self.diagnostics.push(
                                     Diagnostic::error(
                                         ERR_LAW5_SECRET_PROMPT,
@@ -2358,7 +2396,7 @@ impl<'a> Checker<'a> {
                         SecurityType {
                             base: BaseType::Schema(name),
                             is_untrusted: false,
-                            is_secret: schema_secret,
+                            is_secret: schema_secret || any_secret,
                             has_tainted_prompt_fields: any_untrusted,
                             from_llm_prompt: false,
                         }
@@ -2366,7 +2404,7 @@ impl<'a> Checker<'a> {
                     None => SecurityType {
                         base: BaseType::String,
                         is_untrusted: any_untrusted,
-                        is_secret: false,
+                        is_secret: any_secret,
                         has_tainted_prompt_fields: false,
                         from_llm_prompt: any_untrusted,
                     },
@@ -2505,7 +2543,7 @@ impl<'a> Checker<'a> {
                 agent_methods,
                 proof_builder,
             ),
-            Expr::Unary { op: _, expr: inner, span } => {
+            Expr::Unary { op, expr: inner, span } => {
                 let ty = self.check_expr(
                     method_name,
                     inner,
@@ -2520,7 +2558,13 @@ impl<'a> Checker<'a> {
                     let origins = t.get_expr_origins(inner.span());
                     t.set_expr_origins(*span, origins);
                 }
-                ty
+                SecurityType {
+                    base: match op {
+                        UnaryOp::Not => BaseType::Bool,
+                        UnaryOp::Neg => ty.base,
+                    },
+                    ..ty
+                }
             }
             Expr::Binary {
                 left,
@@ -3867,7 +3911,7 @@ impl<'a> Checker<'a> {
                 else_branch,
                 ..
             } => {
-                let _ = self.check_purity_expr(
+                let cond_ty = self.check_purity_expr(
                     condition,
                     scopes,
                     flow,
@@ -3876,6 +3920,9 @@ impl<'a> Checker<'a> {
                     pure_cache,
                     sanitizer_cache,
                 )?;
+                if cond_ty.is_secret {
+                    return Err("branching on `Secret<T>` is not allowed inside a sanitizer helper".to_string());
+                }
                 let mut then_flow = *flow;
                 self.check_purity_block(
                     then_branch,

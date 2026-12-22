@@ -515,7 +515,7 @@ interface JsonRpcEnvelope {
 }
 
 function parseSseJsonRpcResponse(rawSse: string, expectedId: number | string): JsonRpcEnvelope {
-  const lines = rawSse.split(/\r?\n/);
+  const lines = rawSse.split(/\r\n|\r|\n/);
   const payloads: JsonRpcEnvelope[] = [];
   let dataBuffer: string[] = [];
 

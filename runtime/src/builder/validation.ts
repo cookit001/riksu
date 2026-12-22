@@ -1,7 +1,7 @@
 import { RiksuBuilderError } from "./errors.js";
 
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const PROGRAM_NAME_RE = /^[A-Za-z0-9_-]+$/;
+const PROGRAM_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 
 const FORBIDDEN_PROTO_IDENTIFIERS: ReadonlySet<string> = new Set([
   "__proto__",
@@ -100,7 +100,7 @@ export function assertValidProgramName(name: unknown): string {
   if (typeof name !== "string" || !PROGRAM_NAME_RE.test(name)) {
     throw new RiksuBuilderError(
       "INVALID_PROGRAM_NAME",
-      `Program name must match /^[A-Za-z0-9_-]+$/, got ${JSON.stringify(name)}`,
+      `Program name must match /^[A-Za-z0-9_][A-Za-z0-9_-]*$/, got ${JSON.stringify(name)}`,
     );
   }
   return name;

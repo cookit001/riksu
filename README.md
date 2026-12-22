@@ -6,7 +6,7 @@
 [![npm v0.2.1](https://img.shields.io/badge/npm-v0.2.1-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
 
-**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.1`) · `401 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
+**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.1`) · `403 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
 
 [![Riksu Playground 2.0: Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
 

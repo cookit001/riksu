@@ -32,6 +32,7 @@ import {
   safeJsonParse,
   safeJsonParseStrict,
   scrubSecretStrings,
+  stripAnsiAndControlChars,
   untrustedConcat,
   untrustedTemplate,
   verifyWebhookApproval,
@@ -778,6 +779,179 @@ try {
     }
 
     console.log("[Wave 4C - 11] Verified strict hostile-MCP JSON parsing across application/json & SSE");
+  }
+
+  // =========================================================================
+  // 12. F2, F3, F4 & F9: ECMA-48 control-string stripping, adjacent & obfuscated
+  //     secret redaction across all call sites, and WHATWG SSE bare `\r`
+  // =========================================================================
+  {
+    // F2: Full ECMA-48 control-string body stripping (7-bit & 8-bit DCS/SOS/PM/APC/OSC)
+    const ansiCases = [
+      ["7-bit DCS+ST", "ok\x1bP1$rHIDDEN_DCS\x1b\\end", "okend"],
+      ["8-bit DCS+ST", "ok\x90HIDDEN_DCS8\x9cend", "okend"],
+      ["7-bit SOS+ST", "ok\x1bXHIDDEN_SOS\x1b\\end", "okend"],
+      ["8-bit SOS+ST", "ok\x98HIDDEN_SOS8\x9cend", "okend"],
+      ["7-bit PM+ST", "ok\x1b^HIDDEN_PM\x1b\\end", "okend"],
+      ["8-bit PM+ST", "ok\x9eHIDDEN_PM8\x9cend", "okend"],
+      ["7-bit APC+ST", "ok\x1b_HIDDEN_APC\x1b\\end", "okend"],
+      ["8-bit APC+ST", "ok\x9fHIDDEN_APC8\x9cend", "okend"],
+      ["7-bit OSC+BEL", "ok\x1b]0;HIDDEN_OSC\x07end", "okend"],
+      ["7-bit OSC+ST", "ok\x1b]0;HIDDEN_OSC_ST\x1b\\end", "okend"],
+      ["8-bit OSC+ST", "ok\x9d0;HIDDEN_OSC8\x9cend", "okend"],
+      ["unterminated DCS", "ok\x1bPHIDDEN_UNTERM_DCS", "ok"],
+      ["unterminated APC", "ok\x1b_HIDDEN_UNTERM_APC", "ok"],
+      ["unterminated OSC", "ok\x1b]0;HIDDEN_UNTERM_OSC", "ok"],
+    ];
+    for (const [label, input, expected] of ansiCases) {
+      assert.equal(stripAnsiAndControlChars(input), expected, `F2 failed for ${label}`);
+    }
+
+    // F2: 50KB unterminated DCS ReDoS timing check (< 50ms)
+    const largeUntermDcs = "\x1bP" + "a\x1b".repeat(25_000);
+    assert.ok(largeUntermDcs.length > 50_000);
+    stripAnsiAndControlChars("\x1bPwarmup");
+    const f2Start = performance.now();
+    const f2Out = stripAnsiAndControlChars(largeUntermDcs);
+    const f2ElapsedMs = performance.now() - f2Start;
+    assert.equal(f2Out, "");
+    assert.ok(
+      f2ElapsedMs < 50,
+      `F2 50KB unterminated DCS scan took ${f2ElapsedMs.toFixed(2)}ms (expected < 50ms)`,
+    );
+
+    // F3: Directly adjacent concatenated secrets MUST redact BOTH completely
+    const orKey = "sk-or-" + "v1-" + "0123456789abcdef0123456789abcdef";
+    const ghKey = "ghp_" + "AbCdEf0123456789AbCdEf012345";
+    const geminiKey = "AIza" + "SyA1234567890_bcdefghijklmnopqrstuv";
+    const aqKey = "AQ." + "AbCdEf0123456789_AbCdEf0123456789_AbC";
+    const adjacentPairs = [
+      ["OR+GH", orKey, ghKey],
+      ["GH+OR", ghKey, orKey],
+      ["GEMINI+OR", geminiKey, orKey],
+      ["OR+GEMINI", orKey, geminiKey],
+      ["GH+AQ", ghKey, aqKey],
+      ["OR+AQ", orKey, aqKey],
+      ["GEMINI+GEMINI", geminiKey, geminiKey],
+      ["GH+GH", ghKey, ghKey],
+    ];
+    for (const [label, a, b] of adjacentPairs) {
+      const out = scrubSecretStrings(`leak=${a}${b}`);
+      assert.ok(out.includes("[REDACTED]"), `F3 ${label} must include [REDACTED]`);
+      assert.equal(out.includes(a.slice(-8)), false, `F3 ${label} leaked tail of first secret`);
+      assert.equal(out.includes(b.slice(-8)), false, `F3 ${label} leaked tail of second secret`);
+      assert.equal(out.includes(a.slice(0, 6)), false, `F3 ${label} leaked head of first secret`);
+      assert.equal(out.includes(b.slice(0, 6)), false, `F3 ${label} leaked head of second secret`);
+      assert.equal(out, "leak=[REDACTED]", `F3 ${label} unexpected output: ${out}`);
+    }
+
+    // F4: ANSI-split (CSI/DCS/APC/OSC), zero-width, BiDi, and NFKC fullwidth obfuscated secrets
+    const antA = "sk-ant-api03-";
+    const antB = "1234567890abcdefghijklmno";
+    const toFullwidth = (s) =>
+      Array.from(s)
+        .map((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= 0x21 && code <= 0x7e ? String.fromCharCode(code + 0xfee0) : ch;
+        })
+        .join("");
+    const obfuscatedSamples = [
+      ["CSI-split", `${antA}\x1b[31m${antB}`],
+      ["DCS-split", `${antA}\x1bP1$rnoise\x1b\\${antB}`],
+      ["APC-split", `${antA}\x1b_noise\x1b\\${antB}`],
+      ["OSC-split", `${antA}\x1b]0;title\x07${antB}`],
+      ["ZWSP-split", `${antA}\u200B${antB}`],
+      ["ZWNJ-split", `${antA}\u200C${antB}`],
+      ["ZWJ-split", `${antA}\u200D${antB}`],
+      ["WJ-split", `${antA}\u2060${antB}`],
+      ["BOM-split", `${antA}\uFEFF${antB}`],
+      ["SHY-split", `${antA}\u00AD${antB}`],
+      ["BiDi-RLO-split", `${antA}\u202E${antB}`],
+      ["BiDi-LRI-split", `${antA}\u2066${antB}`],
+      ["BiDi-ALM-split", `${antA}\u061C${antB}`],
+      ["BiDi-LRM-split", `${antA}\u200E${antB}`],
+      ["BiDi-RLM-split", `${antA}\u200F${antB}`],
+      ["NFKC-fullwidth", toFullwidth(antA + antB)],
+    ];
+    for (const [label, sample] of obfuscatedSamples) {
+      const scrubbed = scrubSecretStrings(`msg=${sample}`);
+      assert.equal(scrubbed.includes(antB), false, `F4 scrubSecretStrings(${label}) leaked secret tail`);
+      assert.ok(scrubbed.includes("[REDACTED]"), `F4 scrubSecretStrings(${label}) must redact`);
+    }
+
+    // F4: Benign non-secret Unicode stays intact
+    const benignUnicode = "Привет мир 😀 café — 日本語";
+    assert.equal(scrubSecretStrings(benignUnicode), benignUnicode);
+
+    // F4: TraceRecorder.recordLlm & recordMcp redact obfuscated secrets
+    const obfRec = new TraceRecorder({ agentName: "ObfTest", model: "fast" });
+    const obfKey = `${antA}\u200B${antB}`;
+    const obfFwKey = toFullwidth(antA + antB);
+    const llmEv = obfRec.recordLlm({
+      model: "fast",
+      prompt: `p=${obfKey}`,
+      systemPrompt: `s=${obfFwKey}`,
+      response: `r=${antA}\x1bPnoise\x1b\\${antB}`,
+      costUsd: 0,
+    });
+    assert.equal(llmEv.prompt.includes(antB), false);
+    assert.equal(llmEv.systemPrompt.includes(antB), false);
+    assert.equal(llmEv.response.includes(antB), false);
+    assert.ok(llmEv.prompt.includes("[REDACTED]"));
+    assert.ok(llmEv.systemPrompt.includes("[REDACTED]"));
+    assert.ok(llmEv.response.includes("[REDACTED]"));
+
+    const mcpEv = obfRec.recordMcp({
+      serverUrl: `https://example.com/${obfKey}`,
+      toolName: "echo",
+      riskTier: "read",
+      args: { q: obfFwKey },
+      result: { text: `${antA}\u202E${antB}` },
+      costUsd: 0,
+    });
+    assert.equal(mcpEv.serverUrl.includes(antB), false);
+    assert.equal(String(mcpEv.args.q).includes(antB), false);
+    assert.equal(String(mcpEv.result.text).includes(antB), false);
+
+    // F4: postMcpJsonRpc error body redacts obfuscated secret
+    // F9: postMcpJsonRpc parses WHATWG SSE with bare `\r` line endings
+    let fSrvMode = "error";
+    const fSrv = http.createServer((req, res) => {
+      req.resume();
+      if (fSrvMode === "error") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end(`boom ${antA}\x1bPfoo\x1b\\\u200B${antB}`);
+      } else {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end('event: message\rdata: {"jsonrpc":"2.0",\rdata: "id":7,"result":{"ok":true}}\r\r');
+      }
+    });
+    await new Promise((resolve) => fSrv.listen(0, "127.0.0.1", resolve));
+    const fSrvUrl = `http://127.0.0.1:${fSrv.address().port}/mcp`;
+    try {
+      await assert.rejects(
+        () => postMcpJsonRpc(fSrvUrl, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        (err) => {
+          assert.equal(err.message.includes(antB), false, "F4 postMcpJsonRpc error leaked obfuscated secret");
+          assert.ok(err.message.includes("[REDACTED]"));
+          return true;
+        },
+      );
+
+      fSrvMode = "sse_cr";
+      const sseRes = await postMcpJsonRpc(fSrvUrl, {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/list",
+        params: {},
+      });
+      assert.deepEqual(sseRes.result, { ok: true });
+    } finally {
+      fSrv.closeAllConnections?.();
+      await new Promise((resolve) => fSrv.close(resolve));
+    }
+
+    console.log("[Wave 4C - 12] Verified F2/F3/F4 ANSI/adjacent/obfuscated redaction & F9 SSE bare CR");
   }
 
   console.log("Wave 4C tests passed!");

@@ -165,7 +165,36 @@ function findOnPath(): string | null {
   return null;
 }
 
+function assertValidCliStringOption(
+  value: unknown,
+  label: string,
+  rejectLeadingDash: boolean,
+): string {
+  if (typeof value !== "string") {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} must be a string`);
+  }
+  if (value.includes("\0")) {
+    throw new RiksuBuilderError(
+      "INVALID_ARGUMENT",
+      `${label} must not contain NUL (U+0000) characters`,
+    );
+  }
+  if (value.trim().length === 0) {
+    throw new RiksuBuilderError("INVALID_ARGUMENT", `${label} must not be empty`);
+  }
+  if (rejectLeadingDash && (value.startsWith("-") || value.trimStart().startsWith("-"))) {
+    throw new RiksuBuilderError(
+      "INVALID_ARGUMENT",
+      `${label} must not start with "-": ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
 export function resolveRiksuBin(override?: string): string {
+  if (override !== undefined) {
+    assertValidCliStringOption(override, "riksuBin", false);
+  }
   const trimmedOverride = override?.trim();
   if (trimmedOverride) {
     if (!isRunnableFile(trimmedOverride)) {
@@ -278,6 +307,17 @@ function runRiksu(
   args: readonly string[],
   cwd: string,
 ): { exitCode: number; stdout: string; stderr: string } {
+  assertValidCliStringOption(bin, "riksu binary path", false);
+  assertValidCliStringOption(cwd, "cwd", false);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new RiksuBuilderError(
+        "INVALID_ARGUMENT",
+        `CLI argument at index ${i} must be a string without NUL (U+0000) characters`,
+      );
+    }
+  }
   const res = spawnSync(bin, args, {
     cwd,
     encoding: "utf8",
@@ -302,6 +342,9 @@ export function checkProgram(
   options?: CompilerInvokeOptions,
 ): CheckProgramResult {
   const stem = assertValidProgramName(options?.name ?? "program");
+  if (options?.cwd !== undefined) {
+    assertValidCliStringOption(options.cwd, "cwd", false);
+  }
   const rk = emitRk(program);
   const bin = resolveRiksuBin(options?.riksuBin);
   const cwd = options?.cwd ?? process.cwd();
@@ -329,6 +372,18 @@ export function buildProgram(
   options?: BuildProgramOptions,
 ): BuildProgramResult {
   const stem = assertValidProgramName(options?.name ?? "program");
+  if (options?.cwd !== undefined) {
+    assertValidCliStringOption(options.cwd, "cwd", false);
+  }
+  if (options?.outDir !== undefined) {
+    assertValidCliStringOption(options.outDir, "outDir", true);
+  }
+  if (options?.lockfile !== undefined) {
+    assertValidCliStringOption(options.lockfile, "lockfile", true);
+  }
+  if (options?.signingKeyEnv !== undefined) {
+    assertValidCliStringOption(options.signingKeyEnv, "signingKeyEnv", true);
+  }
   const rk = emitRk(program);
   const bin = resolveRiksuBin(options?.riksuBin);
   const cwd = options?.cwd ?? process.cwd();

@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Lockstep `0.2.1` release:** Bumped `compiler/Cargo.toml`, `playground/wasm/Cargo.toml`, `runtime`, `packages/riksu` (including `optionalDependencies`), all `@riksu-lang/*` platform packages, and `playground` to `0.2.1`.
 - **Test-suite hygiene:** Split synthetic secret test literals in `runtime/tests/wave4b.test.mjs` and `runtime/tests/wave4c.test.mjs` so automated secret scanners stay clean without reducing test coverage.
 
+### Security
+- **Pre-release adversarial hardening pass (F1-F10):** Blocked Law 5 implicit-flow `Secret<T>` branching in `if` conditions (and propagated `is_secret` through unary `!`, `prompt`, and purity checks), enforced strict RFC 8259 JSON number and whitespace parity in `compiler/src/json.rs` and non-empty `agentName` parity in `runtime/src/trace.ts`, hardened ANSI/ECMA-48 control-string stripping (DCS/SOS/PM/APC/OSC), adjacent-secret boundary redaction, and NFKC/zero-width/BiDi obfuscation defense in `runtime/src/security.ts`, added WHATWG SSE bare `\r` line-ending handling in `runtime/src/mcp.ts`, and added cycle/shape guards and CLI input validation (NUL, leading `-` program names and flags) in `riksu/builder`.
+
 ### Community Feedback
 - Thanks to Jensen Ong (`@jo_architecture`) for feedback on Zod-style TypeScript builder ergonomics and Christopher Lee Sellers (`@SmallFounder`) for highlighting operator-inspectable signed refusal records.
 

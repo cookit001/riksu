@@ -10,6 +10,7 @@ import {
 } from "./http.js";
 import { canonicalJson } from "./mcp.js";
 import {
+  ANSI_ESCAPE_RE,
   formatUntrustedForAudit,
   isSecret,
   isUntrustedBox,
@@ -442,11 +443,8 @@ function extractPendingTools(state: Record<string, unknown>): PendingToolSummary
   return tools;
 }
 
-const ANSI_ESCAPE_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
-
 function sanitizeTerminalText(raw: string): string {
-  // Strip ANSI CSI/OSC sequences first, then strip all remaining C0/C1 control chars.
+  // Strip ANSI CSI/OSC/DCS/SOS/PM/APC sequences first, then strip all remaining C0/C1 control chars.
   return raw.replace(ANSI_ESCAPE_RE, "").replace(/[\x00-\x1f\x7f-\x9f]/g, "");
 }
 

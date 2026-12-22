@@ -3999,3 +3999,261 @@ fn v021_redteam_hardening_regressions() {
         trace_err
     );
 }
+
+#[test]
+fn f1_law5_blocks_secret_oracle_implicit_flow_and_propagates_secret_flag() {
+    let cases = [
+        (
+            "eq_direct",
+            r#"
+agent OracleEq(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(tok: Secret<string>) -> string {
+        if tok == "admin" {
+            return "yes"
+        }
+        return "no"
+    }
+}
+"#,
+        ),
+        (
+            "unary_not_bool",
+            r#"
+agent OracleNot(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(flag: Secret<bool>) -> string {
+        if !flag {
+            return "no"
+        }
+        return "yes"
+    }
+}
+"#,
+        ),
+        (
+            "and_via_let",
+            r#"
+agent OracleAnd(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(a: Secret<bool>, b: bool) -> string {
+        let cond = a && b
+        if cond {
+            return "yes"
+        }
+        return "no"
+    }
+}
+"#,
+        ),
+        (
+            "or_direct",
+            r#"
+agent OracleOr(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(a: bool, b: Secret<bool>) -> string {
+        if a || b {
+            return "yes"
+        }
+        return "no"
+    }
+}
+"#,
+        ),
+        (
+            "neq_direct",
+            r#"
+agent OracleNeq(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(tok: Secret<string>) -> string {
+        if tok != "x" {
+            return "diff"
+        }
+        return "same"
+    }
+}
+"#,
+        ),
+        (
+            "lt_direct",
+            r#"
+agent OracleLt(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(n: Secret<int>) -> string {
+        if n < 5 {
+            return "low"
+        }
+        return "high"
+    }
+}
+"#,
+        ),
+        (
+            "lte_direct",
+            r#"
+agent OracleLte(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(n: Secret<int>) -> string {
+        if n <= 5 {
+            return "low"
+        }
+        return "high"
+    }
+}
+"#,
+        ),
+        (
+            "gt_direct",
+            r#"
+agent OracleGt(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(n: Secret<int>) -> string {
+        if n > 5 {
+            return "high"
+        }
+        return "low"
+    }
+}
+"#,
+        ),
+        (
+            "gte_direct",
+            r#"
+agent OracleGte(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(n: Secret<int>) -> string {
+        if n >= 5 {
+            return "high"
+        }
+        return "low"
+    }
+}
+"#,
+        ),
+        (
+            "schema_secret_field",
+            r#"
+schema Creds {
+    api_key: Secret<string>
+}
+agent OracleSchema(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(creds: Creds) -> string {
+        if creds.api_key == "x" {
+            return "hit"
+        }
+        return "miss"
+    }
+}
+"#,
+        ),
+    ];
+
+    for (label, src) in cases {
+        let errs = compile_source(&format!("f1_{}.rk", label), src)
+            .expect_err(&format!("case {} must fail Law 5 implicit-flow check", label));
+        assert!(
+            errs.iter().any(|d| d.code == ERR_LAW5_SECRET_LOG),
+            "case {} expected {} (E502), got {:?}",
+            label,
+            ERR_LAW5_SECRET_LOG,
+            errs
+        );
+    }
+
+    // Taint-graph inspection records a blocked_edge for secret if conditions.
+    let inspect_src = r#"
+agent OracleGraph(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(tok: Secret<string>) -> string {
+        if tok == "admin" {
+            return "yes"
+        }
+        return "no"
+    }
+}
+"#;
+    let tokens = riksu::lexer::lex("f1_graph.rk", inspect_src).expect("lex failed");
+    let program = riksu::parser::parse("f1_graph.rk", tokens).expect("parse failed");
+    let report = riksu::checker::inspect_taint_graph("f1_graph.rk", program);
+    assert!(!report.ok);
+    assert!(
+        report
+            .edges
+            .iter()
+            .any(|e| e.kind == "blocked_edge" && e.diagnostic_code.as_deref() == Some(ERR_LAW5_SECRET_LOG)),
+        "expected blocked_edge with {} in taint graph, got {:?}",
+        ERR_LAW5_SECRET_LOG,
+        report.edges
+    );
+
+    // Negative control: branching on a non-secret condition in a method that also holds a Secret<string> param succeeds.
+    let ok_src = r#"
+agent OracleOk(model: "fast") {
+    uses []
+    budget max_cost: 0.5, max_steps: 2
+    fn check(tok: Secret<string>, public_flag: bool) -> string {
+        if public_flag {
+            return "on"
+        }
+        return "off"
+    }
+}
+"#;
+    compile_source("f1_ok.rk", ok_src)
+        .expect("non-secret if condition alongside unused Secret parameter must compile cleanly");
+}
+
+#[test]
+fn f5_f6_json_parser_enforces_strict_rfc8259_numbers_and_whitespace() {
+    // F5: Reject non-RFC-8259 numbers
+    for bad in [
+        "01", "-01", "00", "1.", "1.e5", "1e", "1e+", "1e-", "+1", ".5", "1.2.3", "1e999",
+    ] {
+        let err = riksu::json::parse_json("f5.json", bad, "E007")
+            .expect_err(&format!("parse_json must reject non-RFC-8259 number `{}`", bad));
+        assert_eq!(err.code, "E007", "bad number `{}` expected E007", bad);
+    }
+
+    // F5: Accept valid RFC 8259 numbers
+    for good in ["0", "-0", "0.5", "-0.5", "0e0", "42", "-12.34e+5", "1E-10"] {
+        riksu::json::parse_json("f5.json", good, "E007")
+            .unwrap_or_else(|e| panic!("parse_json must accept valid RFC 8259 number `{}`: {}", good, e));
+    }
+
+    // F6: Reject non-RFC-8259 whitespace (leading, internal, trailing)
+    for (name, ws) in [
+        ("NBSP", "\u{00A0}"),
+        ("LS", "\u{2028}"),
+        ("PS", "\u{2029}"),
+        ("VT", "\u{000B}"),
+        ("FF", "\u{000C}"),
+    ] {
+        for (pos, sample) in [
+            ("leading", format!("{}1", ws)),
+            ("internal", format!("{{\"a\":{}1}}", ws)),
+            ("trailing", format!("1{}", ws)),
+        ] {
+            let err = riksu::json::parse_json("f6.json", &sample, "E007").expect_err(&format!(
+                "parse_json must reject {} {} whitespace",
+                pos, name
+            ));
+            assert_eq!(err.code, "E007", "{} {} expected E007", pos, name);
+        }
+    }
+
+    // F6: Accept valid RFC 8259 whitespace (' ', '\t', '\n', '\r')
+    riksu::json::parse_json("f6.json", " \t\n\r{\r\n\t\"a\" : 1\t}\n\r ", "E007")
+        .expect("parse_json must accept RFC 8259 whitespace");
+}

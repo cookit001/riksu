@@ -414,6 +414,13 @@ export function verifyTraceIntegrity(
 ): void {
   assertNoLoneSurrogatesDeep(trace);
 
+  if (typeof trace.agentName !== "string" || trace.agentName.trim().length === 0) {
+    throw new RiksuError(
+      "TRACE_INTEGRITY_ERROR",
+      "Trace agentName must be a non-empty string",
+    );
+  }
+
   if (Object.prototype.hasOwnProperty.call(trace, "outcome")) {
     const outcome = (trace as unknown as Record<string, unknown>).outcome;
     if (outcome !== "completed" && outcome !== "refused") {
@@ -912,12 +919,17 @@ export function parseTrace(raw: string, options: ParseTraceOptions = {}): RiksuT
     typeof parsed !== "object" ||
     Array.isArray(parsed) ||
     parsed.traceVersion !== 1 ||
-    typeof parsed.agentName !== "string" ||
     !Array.isArray(parsed.events)
   ) {
     throw new RiksuError(
       "INVALID_TRACE",
       "Invalid .rktrace cassette: expected traceVersion === 1, agentName, and events array",
+    );
+  }
+  if (typeof parsed.agentName !== "string" || parsed.agentName.trim().length === 0) {
+    throw new RiksuError(
+      "TRACE_INTEGRITY_ERROR",
+      "Trace agentName must be a non-empty string",
     );
   }
   const trace = parsed as RiksuTrace;

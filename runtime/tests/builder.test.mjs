@@ -13,6 +13,7 @@ import {
 import * as pureBuilder from "../dist/builder/index.js";
 import {
   RiksuBuilderError,
+  emitExpr,
   emitRk,
   emitType,
   r,
@@ -1314,6 +1315,132 @@ try {
     }, TypeError);
 
     console.log("[Builder - 11] Verified forged IR rejection, proto bans, null-proto handles & deepFreeze");
+  }
+
+  // =========================================================================
+  // 12. F8 & F10: Emitter cycle/shape guards & CLI input validation
+  // =========================================================================
+  {
+    const expectBuilderErrCode = (label, fn) => {
+      assert.throws(
+        fn,
+        (err) => err instanceof RiksuBuilderError,
+        `${label} must throw RiksuBuilderError (not RangeError/TypeError)`,
+      );
+    };
+
+    // F8: Circular TypeNode, ExprNode, BlockNode/StmtNode
+    const circType = { kind: "list" };
+    circType.inner = circType;
+    expectBuilderErrCode("circular TypeNode", () => emitType(circType));
+
+    const circExpr = { kind: "unary", op: "!" };
+    circExpr.expr = circExpr;
+    expectBuilderErrCode("circular ExprNode", () => emitExpr(circExpr));
+
+    const circBlock = { stmts: [] };
+    const circIf = { kind: "if", condition: { kind: "bool", value: true }, thenBranch: circBlock };
+    circBlock.stmts.push(circIf);
+    const circProg = {
+      tools: [],
+      schemas: [],
+      agents: [
+        {
+          name: "CircAgent",
+          uses: [],
+          budget: { maxCost: 0.1, maxSteps: 1 },
+          methods: [{ name: "run", decl: { params: [], body: circBlock } }],
+        },
+      ],
+    };
+    expectBuilderErrCode("circular BlockNode/StmtNode", () => emitRk(circProg));
+
+    // F8: Malformed / null / non-object / non-array / unknown-kind IR
+    for (const [label, fn] of [
+      ["emitRk(null)", () => emitRk(null)],
+      ["emitRk(array)", () => emitRk([])],
+      ["emitRk(bad tools)", () => emitRk({ tools: "nope", schemas: [], agents: [] })],
+      ["emitRk(bad schemas)", () => emitRk({ tools: [], schemas: null, agents: [] })],
+      ["emitRk(bad agents)", () => emitRk({ tools: [], schemas: [], agents: {} })],
+      ["emitType(null)", () => emitType(null)],
+      ["emitType(unknown kind)", () => emitType({ kind: "bogus" })],
+      ["emitType(bad constraints)", () => emitType({ kind: "string", constraints: [] })],
+      ["emitExpr(null)", () => emitExpr(null)],
+      ["emitExpr(unknown kind)", () => emitExpr({ kind: "eval" })],
+      ["emitExpr(bad call args)", () => emitExpr({ kind: "call", callee: { kind: "ident", name: "f" }, args: "x" })],
+      ["emitExpr(bad template parts)", () => emitExpr({ kind: "string_template", isTriple: false, parts: null })],
+      ["emitExpr(bad template part)", () => emitExpr({ kind: "string_template", isTriple: false, parts: [null] })],
+      ["emitExpr(bad bool)", () => emitExpr({ kind: "bool", value: "true" })],
+    ]) {
+      expectBuilderErrCode(label, fn);
+    }
+
+    // Valid DAG reuse of the same TypeNode across multiple fields must still succeed
+    const SharedStr = r.string();
+    const DagSchema = r.schema("DagRecord", {
+      first: SharedStr,
+      second: SharedStr,
+      third: r.list(SharedStr),
+    });
+    const dagRk = emitRk(r.program({ schemas: [DagSchema] }));
+    assert.ok(dagRk.includes("first: string"));
+    assert.ok(dagRk.includes("second: string"));
+    assert.ok(dagRk.includes("third: List<string>"));
+
+    // F10: Program names cannot start with `-`
+    const okProg = r.program({
+      agents: [
+        r.agent("FlagGuardAgent", {
+          model: "fast",
+          uses: [],
+          budget: { maxCost: 0.1, maxSteps: 1 },
+          methods: {
+            run: r.method({
+              params: {},
+              returns: r.string(),
+              body: (ctx) => {
+                ctx.return("ok");
+              },
+            }),
+          },
+        }),
+      ],
+    });
+    for (const badName of ["-bad", "--help", "-o"]) {
+      assert.throws(
+        () => checkProgram(okProg, { name: badName, riksuBin }),
+        (err) => err instanceof RiksuBuilderError && err.code === "INVALID_PROGRAM_NAME",
+        `F10 checkProgram must reject program name ${badName}`,
+      );
+      assert.throws(
+        () => buildProgram(okProg, { name: badName, riksuBin }),
+        (err) => err instanceof RiksuBuilderError && err.code === "INVALID_PROGRAM_NAME",
+        `F10 buildProgram must reject program name ${badName}`,
+      );
+    }
+    assert.equal(checkProgram(okProg, { name: "my-agent", riksuBin }).ok, true);
+    assert.equal(checkProgram(okProg, { name: "_priv", riksuBin }).ok, true);
+
+    // F8 & F10: Reject NUL bytes and leading `-` in CLI path/env options before spawnSync
+    for (const [label, fn] of [
+      ["checkProgram cwd NUL", () => checkProgram(okProg, { cwd: "bad\0cwd", riksuBin })],
+      ["checkProgram riksuBin NUL", () => checkProgram(okProg, { riksuBin: "bad\0bin" })],
+      ["buildProgram outDir NUL", () => buildProgram(okProg, { outDir: "bad\0out", riksuBin })],
+      ["buildProgram lockfile NUL", () => buildProgram(okProg, { lockfile: "bad\0lock", riksuBin })],
+      ["buildProgram signingKeyEnv NUL", () => buildProgram(okProg, { signingKeyEnv: "BAD\0ENV", riksuBin })],
+      ["buildProgram cwd NUL", () => buildProgram(okProg, { cwd: "bad\0cwd", riksuBin })],
+      ["buildProgram outDir dash", () => buildProgram(okProg, { outDir: "--allow-outside-workspace", riksuBin })],
+      ["buildProgram lockfile dash", () => buildProgram(okProg, { lockfile: "-lock", riksuBin })],
+      ["buildProgram signingKeyEnv dash", () => buildProgram(okProg, { signingKeyEnv: "--env", riksuBin })],
+    ]) {
+      assert.throws(
+        fn,
+        (err) => err instanceof RiksuBuilderError && err.code === "INVALID_ARGUMENT",
+        `F8/F10 ${label} must throw RiksuBuilderError(INVALID_ARGUMENT)`,
+      );
+    }
+
+    console.log("[Builder - 12] Verified F8/F10 emitter cycle/shape guards & CLI input validation");
   }
 
   console.log("ALL builder tests passed!");

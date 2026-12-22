@@ -782,6 +782,72 @@ try {
     console.log("[RefusalTrace - 8] Verified ANSI-split secret redaction, lone surrogates & hostile MCP refusal trace");
   }
 
+  // =========================================================================
+  // 9. F7 (empty/whitespace/non-string agentName parity) & F4 (obfuscated refusal reason)
+  // =========================================================================
+  {
+    const baseRec = new TraceRecorder({ agentName: "ValidAgent", model: "fast" });
+    const baseTrace = baseRec.toTrace();
+
+    for (const [label, badAgentName] of [
+      ["empty", ""],
+      ["whitespace", "   \t\n  "],
+      ["number", 123],
+      ["null", null],
+    ]) {
+      const badTraceObj = { ...baseTrace, agentName: badAgentName };
+      const badTraceJson = JSON.stringify(badTraceObj);
+
+      assert.throws(
+        () => parseTrace(badTraceJson, { verifyIntegrity: false }),
+        (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+        `F7 parseTrace(verifyIntegrity: false) must reject ${label} agentName`,
+      );
+      assert.throws(
+        () => parseTrace(badTraceJson),
+        (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+        `F7 parseTrace must reject ${label} agentName`,
+      );
+      assert.throws(
+        () => verifyTraceIntegrity(badTraceObj),
+        (err) => err instanceof RiksuError && err.code === "TRACE_INTEGRITY_ERROR",
+        `F7 verifyTraceIntegrity must reject ${label} agentName`,
+      );
+
+      const badTracePath = path.join(tmpDir, `f7_${label}.rktrace`);
+      await writeFile(badTracePath, badTraceJson, "utf8");
+      const rustRes = spawnSync(riksuBin, ["replay", badTracePath, "--inspect-only"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      });
+      assert.notEqual(rustRes.status, 0, `F7 Rust replay must reject ${label} agentName`);
+      assert.match(rustRes.stderr, /E007/, `F7 Rust replay expected E007 for ${label} agentName`);
+    }
+
+    // F4: sanitizeRefusalText redacts DCS-split, zero-width-split, BiDi-split & NFKC fullwidth secrets
+    const antA = "sk-ant-api03-";
+    const antB = "1234567890abcdefghijklmno";
+    const toFullwidth = (s) =>
+      Array.from(s)
+        .map((ch) => {
+          const code = ch.charCodeAt(0);
+          return code >= 0x21 && code <= 0x7e ? String.fromCharCode(code + 0xfee0) : ch;
+        })
+        .join("");
+
+    const refRec = new TraceRecorder({ agentName: "RefObfAgent", model: "fast" });
+    const refEv = refRec.recordRefusal({
+      code: "MCP_TOOL_EXECUTION_FAILED",
+      phase: "mcp",
+      reason: `dcs=${antA}\x1bPnoise\x1b\\${antB} zw=${antA}\u200B${antB} bidi=${antA}\u202E${antB} fw=${toFullwidth(antA + antB)}`,
+    });
+    assert.equal(refEv.reason.includes(antB), false, "F4 refusal reason leaked obfuscated secret tail");
+    assert.equal(refEv.reason.includes("\x1b"), false);
+    assert.ok(refEv.reason.includes("[REDACTED]"));
+
+    console.log("[RefusalTrace - 9] Verified F7 agentName Rust<->TS parity & F4 obfuscated refusal redaction");
+  }
+
   console.log("Refusal trace tests passed!");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });

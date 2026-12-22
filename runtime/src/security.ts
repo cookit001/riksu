@@ -251,238 +251,414 @@ function unboxForPromptOrAudit(value: unknown, seen = new WeakSet<object>()): un
   return value;
 }
 
-const GENERIC_SECRET_PATTERNS: ReadonlyArray<{ regex: RegExp; replacement: string }> = [
+interface SecretPatternEntry {
+  readonly regex: RegExp;
+  readonly requireLeftBoundary: boolean;
+  readonly keepPrefixGroupCount?: 2;
+}
+
+const GENERIC_SECRET_PATTERNS: ReadonlyArray<SecretPatternEntry> = [
   // --- AI & LLM Providers ---
   // Google AI Studio / Gemini Authentication Keys (`AQ.<base64url>`)
   {
-    regex: /(?<![A-Za-z0-9_-])AQ\.[A-Za-z0-9_-]{35,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /AQ\.[A-Za-z0-9_-]{35,}/g,
+    requireLeftBoundary: true,
   },
   // Google / Gemini legacy API keys (`AIza...`)
   {
-    regex: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /AIza[0-9A-Za-z_-]{35}/g,
+    requireLeftBoundary: true,
   },
   // Google OAuth2 access tokens (`ya29....`)
   {
-    regex: /(?<![A-Za-z0-9_-])ya29\.[A-Za-z0-9._-]{20,}(?![A-Za-z0-9._-])/g,
-    replacement: "[REDACTED]",
+    regex: /ya29\.[A-Za-z0-9._-]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Anthropic API keys (`sk-ant-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sk-ant-[A-Za-z0-9_-]{20,}/g,
+    requireLeftBoundary: true,
   },
   // OpenRouter API keys (`sk-or-v1-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])sk-or-v1-[0-9a-fA-F]{32,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sk-or-v1-[0-9a-fA-F]{32,}/g,
+    requireLeftBoundary: true,
   },
   // OpenAI scoped API keys (`sk-proj-...`, `sk-svcacct-...`, `sk-admin-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/g,
+    requireLeftBoundary: true,
   },
   // OpenAI legacy API keys (`sk-<32+ alphanumeric>`)
   {
-    regex: /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{32,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sk-[A-Za-z0-9]{32,}/g,
+    requireLeftBoundary: true,
   },
   // Groq API keys (`gsk_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /gsk_[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Hugging Face access tokens (`hf_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /hf_[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Perplexity API keys (`pplx-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])pplx-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /pplx-[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // xAI API keys (`xai-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])xai-[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /xai-[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Replicate API tokens (`r8_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])r8_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /r8_[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Fireworks AI API keys (`fw_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])fw_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /fw_[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // ElevenLabs API keys (`sk_<40+ hex>`)
   {
-    regex: /(?<![A-Za-z0-9_-])sk_[0-9a-f]{40,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sk_[0-9a-f]{40,}/g,
+    requireLeftBoundary: true,
   },
 
   // --- Cloud & Infrastructure ---
   // AWS access key IDs (`AKIA...`, `ASIA...`, `ABIA...`, `ACCA...`)
   {
-    regex: /(?<![A-Za-z0-9_-])(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}/g,
+    requireLeftBoundary: true,
   },
   // Supabase access / secret keys (`sbp_...`, `sb_secret_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])(?:sbp_[0-9a-f]{40}|sb_secret_[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /(?:sbp_[0-9a-f]{40}|sb_secret_[A-Za-z0-9_-]{20,})/g,
+    requireLeftBoundary: true,
   },
   // DigitalOcean tokens (`dop_v1_...`, `doo_v1_...`, `dor_v1_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])do[por]_v1_[0-9a-f]{64}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /do[por]_v1_[0-9a-f]{64}/g,
+    requireLeftBoundary: true,
   },
   // Databricks personal access tokens (`dapi...`)
   {
-    regex: /(?<![A-Za-z0-9_-])dapi[0-9a-f]{32}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /dapi[0-9a-f]{32}/g,
+    requireLeftBoundary: true,
   },
   // Doppler service/personal tokens (`dp.pt....`)
   {
-    regex: /(?<![A-Za-z0-9_-])dp\.pt\.[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /dp\.pt\.[A-Za-z0-9]{30,}/g,
+    requireLeftBoundary: true,
   },
   // Grafana service account tokens (`glsa_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])glsa_[A-Za-z0-9]{32}_[0-9a-f]{8}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /glsa_[A-Za-z0-9]{32}_[0-9a-f]{8}/g,
+    requireLeftBoundary: true,
   },
   // OpenShift OAuth tokens (`sha256~...`)
   {
-    regex: /(?<![A-Za-z0-9_-])sha256~[A-Za-z0-9_-]{32,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sha256~[A-Za-z0-9_-]{32,}/g,
+    requireLeftBoundary: true,
   },
   // Cloudflare user/account tokens (`cfut_...`, `cfat_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])cf[au]t_[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /cf[au]t_[A-Za-z0-9_-]{20,}/g,
+    requireLeftBoundary: true,
   },
 
   // --- Payments ---
   // Stripe / Paystack secret & restricted keys (`sk_live_...`, `rk_live_...`, `sk_test_...`, `rk_test_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g,
+    requireLeftBoundary: true,
   },
   // Stripe webhook signing secrets (`whsec_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])whsec_[A-Za-z0-9]{16,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /whsec_[A-Za-z0-9]{16,}/g,
+    requireLeftBoundary: true,
   },
   // Square tokens (`sq0atp-...`, `sq0csp-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])sq0(?:atp|csp)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /sq0(?:atp|csp)-[A-Za-z0-9_-]{20,}/g,
+    requireLeftBoundary: true,
   },
   // Shopify tokens (`shpat_...`, `shpca_...`, `shppa_...`, `shpss_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}/g,
+    requireLeftBoundary: true,
   },
 
   // --- VCS & Package Registries ---
   // GitHub classic / OAuth / server / user / refresh tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`)
   {
-    regex: /(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /gh[pousr]_[A-Za-z0-9]{20,}/g,
+    requireLeftBoundary: true,
   },
   // GitHub fine-grained PAT (`github_pat_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{22,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /github_pat_[A-Za-z0-9_]{22,}/g,
+    requireLeftBoundary: true,
   },
   // GitLab tokens (`glpat-...`, `gloas-...`, `glrt-...`, `gldt-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])gl(?:pat|oas|rt|dt)-[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /gl(?:pat|oas|rt|dt)-[A-Za-z0-9_-]{20,}/g,
+    requireLeftBoundary: true,
   },
   // npm access tokens (`npm_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])npm_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /npm_[A-Za-z0-9]{30,}/g,
+    requireLeftBoundary: true,
   },
   // PyPI API tokens (`pypi-AgEIcHlwaS5vcmc...`)
   {
-    regex: /(?<![A-Za-z0-9_-])pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{40,}/g,
+    requireLeftBoundary: true,
   },
   // crates.io API tokens (`cio...`)
   {
-    regex: /(?<![A-Za-z0-9_-])cio[A-Za-z0-9]{32}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /cio[A-Za-z0-9]{32}/g,
+    requireLeftBoundary: true,
   },
 
   // --- Comms & SaaS Tools ---
   // Slack tokens (`xoxb-`, `xoxp-`, `xoxa-`, `xoxr-`, `xoxs-`, `xapp-`)
   {
-    regex: /(?<![A-Za-z0-9_-])(?:xox[bpars]|xapp)-[0-9A-Za-z-]{10,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /(?:xox[bpars]|xapp)-[0-9A-Za-z-]{10,}/g,
+    requireLeftBoundary: true,
   },
   // SendGrid API keys (`SG.<22>.<43>`)
   {
-    regex: /(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g,
+    requireLeftBoundary: true,
   },
   // Resend API keys (`re_<8>_<24>` or `re_<24+ alphanumeric>`)
   {
-    regex: /(?<![A-Za-z0-9_-])re_(?:[A-Za-z0-9]{8}_[A-Za-z0-9]{24}|[A-Za-z0-9]{24,})(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /re_(?:[A-Za-z0-9]{8}_[A-Za-z0-9]{24}|[A-Za-z0-9]{24,})/g,
+    requireLeftBoundary: true,
   },
   // Twilio API keys (`SK<32 hex>`)
   {
-    regex: /(?<![A-Za-z0-9_-])SK[0-9a-f]{32}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /SK[0-9a-f]{32}/g,
+    requireLeftBoundary: true,
   },
   // Linear API keys (`lin_api_...`)
   {
-    regex: /(?<![A-Za-z0-9_-])lin_api_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /lin_api_[A-Za-z0-9]{30,}/g,
+    requireLeftBoundary: true,
   },
   // Notion integration tokens (`ntn_<30+ alphanumeric>` and legacy `secret_<43 alphanumeric>`)
   {
-    regex: /(?<![A-Za-z0-9_-])ntn_[A-Za-z0-9]{30,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /ntn_[A-Za-z0-9]{30,}/g,
+    requireLeftBoundary: true,
   },
   {
-    regex: /(?<![A-Za-z0-9_-])secret_[A-Za-z0-9]{43}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /secret_[A-Za-z0-9]{43}/g,
+    requireLeftBoundary: true,
   },
   // Postman API keys (`PMAK-...`)
   {
-    regex: /(?<![A-Za-z0-9_-])PMAK-[0-9a-f]{24}-[0-9a-f]{34}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /PMAK-[0-9a-f]{24}-[0-9a-f]{34}/g,
+    requireLeftBoundary: true,
   },
   // Telegram bot tokens (`<8-10 digits>:AA<33 base64url>`)
   {
-    regex: /(?<![A-Za-z0-9_-])\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /\d{8,10}:AA[A-Za-z0-9_-]{33}/g,
+    requireLeftBoundary: true,
   },
 
   // --- Generic Auth & Private Keys ---
   // PEM private key blocks (strictly linear `[^-]` body)
   {
     regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[^-]{1,8192}-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
-    replacement: "[REDACTED]",
+    requireLeftBoundary: false,
   },
   // JWTs (`eyJ... . eyJ... . ...`)
   {
-    regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?![A-Za-z0-9_-])/g,
-    replacement: "[REDACTED]",
+    regex: /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+    requireLeftBoundary: true,
   },
   // Bearer tokens (`Bearer <token>`)
   {
-    regex: /(?<![A-Za-z0-9_-])(Bearer)([ \t]+)[A-Za-z0-9._~+/=-]{16,}(?![A-Za-z0-9._~+/=-])/gi,
-    replacement: "$1$2[REDACTED]",
+    regex: /(Bearer)([ \t]+)[A-Za-z0-9._~+/=-]{16,}/gi,
+    requireLeftBoundary: true,
+    keepPrefixGroupCount: 2,
   },
 ];
+
+const POTENTIAL_OBFUSCATION_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\uffff]/;
+
+function isTokenWordChar(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x61 && code <= 0x7a) || // a-z
+    code === 0x5f || // _
+    code === 0x2d // -
+  );
+}
+
+function mergeSpans(spans: Array<[number, number]>): Array<[number, number]> {
+  if (spans.length <= 1) {
+    return spans;
+  }
+  spans.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [spans[0]!];
+  for (let i = 1; i < spans.length; i += 1) {
+    const cur = spans[i]!;
+    const last = merged[merged.length - 1]!;
+    if (cur[0] <= last[1]) {
+      if (cur[1] > last[1]) {
+        last[1] = cur[1];
+      }
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+function isSpanCovered(
+  start: number,
+  end: number,
+  spans: ReadonlyArray<readonly [number, number]>,
+): boolean {
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    if (span[0] <= start && end <= span[1]) {
+      return true;
+    }
+    if (span[0] > start) {
+      break;
+    }
+  }
+  return false;
+}
+
+function isBoundaryOrAdjacentToSecret(
+  text: string,
+  matchStart: number,
+  spans: ReadonlyArray<readonly [number, number]>,
+): boolean {
+  if (matchStart === 0 || !isTokenWordChar(text.charCodeAt(matchStart - 1))) {
+    return true;
+  }
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    if (span[0] < matchStart && matchStart <= span[1]) {
+      return true;
+    }
+    if (span[0] >= matchStart) {
+      break;
+    }
+  }
+  return false;
+}
+
+const MAX_SECRET_PREFIX_LEN = 24;
+
+function redactSecretsCore(text: string, secrets: readonly string[]): string {
+  let spans: Array<[number, number]> = [];
+  for (const secret of secrets) {
+    if (secret.length < 6) {
+      continue;
+    }
+    let idx = text.indexOf(secret);
+    while (idx !== -1) {
+      spans.push([idx, idx + secret.length]);
+      idx = text.indexOf(secret, idx + secret.length);
+    }
+  }
+  spans = mergeSpans(spans);
+
+  // Pass 1: single full-text scan across all patterns.
+  const firstPassAdditions: Array<[number, number]> = [];
+  for (const pattern of GENERIC_SECRET_PATTERNS) {
+    pattern.regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.regex.exec(text)) !== null) {
+      if (
+        pattern.requireLeftBoundary &&
+        !isBoundaryOrAdjacentToSecret(text, match.index, spans)
+      ) {
+        continue;
+      }
+      const prefixLen =
+        pattern.keepPrefixGroupCount === 2
+          ? (match[1]?.length ?? 0) + (match[2]?.length ?? 0)
+          : 0;
+      const redactStart = match.index + prefixLen;
+      const redactEnd = match.index + match[0].length;
+      if (redactEnd > redactStart && !isSpanCovered(redactStart, redactEnd, spans)) {
+        firstPassAdditions.push([redactStart, redactEnd]);
+      }
+    }
+  }
+  if (firstPassAdditions.length > 0) {
+    spans = mergeSpans(spans.concat(firstPassAdditions));
+  }
+
+  // Pass 2+: probe only the trailing MAX_SECRET_PREFIX_LEN chars of newly created/extended spans
+  // so adjacent secrets whose prefixes overlap a greedy body (e.g. `ghp_...ghp_...`) both redact.
+  let frontier: Array<[number, number]> = spans;
+  for (let pass = 0; pass < 256 && frontier.length > 0; pass += 1) {
+    const additions: Array<[number, number]> = [];
+    for (let i = 0; i < frontier.length; i += 1) {
+      const span = frontier[i]!;
+      const probeStart = Math.max(span[0] + 1, span[1] - MAX_SECRET_PREFIX_LEN);
+      const probeLimit = span[1];
+      for (const pattern of GENERIC_SECRET_PATTERNS) {
+        if (!pattern.requireLeftBoundary) {
+          continue;
+        }
+        pattern.regex.lastIndex = probeStart;
+        for (let step = 0; step < MAX_SECRET_PREFIX_LEN + 2; step += 1) {
+          const match = pattern.regex.exec(text);
+          if (!match || match.index > probeLimit) {
+            break;
+          }
+          const prefixLen =
+            pattern.keepPrefixGroupCount === 2
+              ? (match[1]?.length ?? 0) + (match[2]?.length ?? 0)
+              : 0;
+          const redactStart = match.index + prefixLen;
+          const redactEnd = match.index + match[0].length;
+          if (redactEnd > probeLimit && !isSpanCovered(redactStart, redactEnd, spans)) {
+            additions.push([redactStart, redactEnd]);
+            break;
+          }
+          pattern.regex.lastIndex = match.index + 1;
+        }
+      }
+    }
+    if (additions.length === 0) {
+      break;
+    }
+    const prevEnds = new Set(spans.map((sp) => sp[1]));
+    spans = mergeSpans(spans.concat(additions));
+    frontier = spans.filter((sp) => !prevEnds.has(sp[1]));
+  }
+
+  if (spans.length === 0) {
+    return text;
+  }
+
+  let out = "";
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i += 1) {
+    const span = spans[i]!;
+    out += text.slice(cursor, span[0]);
+    out += "[REDACTED]";
+    cursor = span[1];
+  }
+  out += text.slice(cursor);
+  return out;
+}
 
 /**
  * Replaces every occurrence of explicit secret strings in `secrets` AND linear-time,
@@ -492,7 +668,12 @@ const GENERIC_SECRET_PATTERNS: ReadonlyArray<{ regex: RegExp; replacement: strin
  * Grafana, OpenShift `sha256~`, Cloudflare), payments (Stripe/Paystack, Square, Shopify),
  * VCS/packages (GitHub, GitLab, npm, PyPI, crates.io), comms/SaaS (Slack, SendGrid, Resend,
  * Twilio, Linear, Notion, Postman, Telegram), PEM private keys, Bearer tokens, and JWTs
- * with `"[REDACTED]"`, using strict token boundaries to avoid false positives.
+ * with `"[REDACTED]"`, using span-merged boundary checks so adjacent concatenated secrets
+ * are all redacted without false positives on benign text.
+ *
+ * Also evaluates a de-obfuscated view (NFKC + full ECMA-48 ANSI/control-string stripping +
+ * zero-width/BiDi stripping) whenever non-ASCII or control characters are present so
+ * obfuscated secrets cannot slip through while benign non-secret Unicode stays intact.
  *
  * `GENERIC_SECRET_PATTERNS` is defense-in-depth backing Law 5's compile-time `Secret<T>` containment.
  */
@@ -500,16 +681,34 @@ export function scrubSecretStrings(text: string, secrets: readonly string[] = []
   if (!text) {
     return text;
   }
-  let out = text;
-  for (const secret of secrets) {
-    if (secret.length >= 6 && out.includes(secret)) {
-      out = out.split(secret).join("[REDACTED]");
+  if (!POTENTIAL_OBFUSCATION_RE.test(text)) {
+    return redactSecretsCore(text, secrets);
+  }
+  const deobfuscated = stripUnsafeTextChars(text);
+  let effectiveSecrets: readonly string[] = secrets;
+  if (secrets.length > 0) {
+    let expanded: string[] | null = null;
+    for (const secret of secrets) {
+      if (secret.length < 6) {
+        continue;
+      }
+      const normSecret = stripUnsafeTextChars(secret);
+      if (normSecret !== secret && normSecret.length >= 6) {
+        if (!expanded) {
+          expanded = [...secrets];
+        }
+        expanded.push(normSecret);
+      }
+    }
+    if (expanded) {
+      effectiveSecrets = expanded;
     }
   }
-  for (const pattern of GENERIC_SECRET_PATTERNS) {
-    out = out.replace(pattern.regex, pattern.replacement);
+  const redactedDeobf = redactSecretsCore(deobfuscated, effectiveSecrets);
+  if (redactedDeobf !== deobfuscated) {
+    return redactedDeobf;
   }
-  return out;
+  return redactSecretsCore(text, secrets);
 }
 
 /**
@@ -987,8 +1186,8 @@ export function safeJsonParseStrict(text: string): unknown {
   return safeJsonParse(text);
 }
 
-const ANSI_ESCAPE_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x9d[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+export const ANSI_ESCAPE_RE =
+  /(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x1b(?!\\)[^\x07\x1b\x9c]*)*(?:\x07|\x1b\\|\x9c)?|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b(?!\\)[^\x1b\x9c]*)*(?:\x1b\\|\x9c)?|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 /**
  * Strips ANSI escape sequences, C0/C1 control characters, Unicode format/BiDi chars,

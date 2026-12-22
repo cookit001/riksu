@@ -245,6 +245,67 @@ pub fn parse_json(file: &str, src: &str, err_code: &str) -> Result<(JsonVal, Spa
 
 const MAX_RECURSION_DEPTH: usize = 128;
 
+fn is_valid_rfc8259_number(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+
+    match b.get(i) {
+        Some(b'0') => {
+            i += 1;
+        }
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while let Some(d) = b.get(i) {
+                if d.is_ascii_digit() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        _ => return false,
+    }
+
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while let Some(d) = b.get(i) {
+            if d.is_ascii_digit() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while let Some(d) = b.get(i) {
+            if d.is_ascii_digit() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+
+    i == b.len()
+}
+
 struct JsonParser<'a> {
     file: &'a str,
     err_code: &'a str,
@@ -287,7 +348,7 @@ impl<'a> JsonParser<'a> {
 
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
-            if c.is_whitespace() {
+            if matches!(c, ' ' | '\t' | '\n' | '\r') {
                 self.advance();
             } else {
                 break;
@@ -476,6 +537,9 @@ impl<'a> JsonParser<'a> {
             }
         }
         let span = Span::point(start_line, start_col);
+        if !is_valid_rfc8259_number(&raw) {
+            return Err(self.err(format!("invalid JSON number `{}`", raw), span));
+        }
         let num = raw
             .parse::<f64>()
             .map_err(|_| self.err(format!("invalid JSON number `{}`", raw), span))?;
