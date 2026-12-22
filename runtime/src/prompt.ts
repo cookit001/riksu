@@ -2,7 +2,7 @@ import type { ZodError, z } from "zod";
 import type { BudgetGuard, BudgetReservation } from "./budget.js";
 import { BudgetExceededError, RiksuError, SchemaValidationError } from "./errors.js";
 import { isCascadeLlmProvider, type LlmProvider } from "./llm.js";
-import { planUpperBoundBudgetCall } from "./providers.js";
+import { classifyZodRootKind, planUpperBoundBudgetCall } from "./providers.js";
 import { safeJsonParse } from "./security.js";
 
 export interface PromptCallOptions {
@@ -73,17 +73,31 @@ export function validateJsonAgainstSchema<T>(
   };
 }
 
-export function buildRetryPrompt(basePrompt: string, previousErrors: readonly string[]): string {
+export function buildRetryPrompt(
+  basePrompt: string,
+  previousErrors: readonly string[],
+  schema?: z.ZodType,
+): string {
   if (previousErrors.length === 0) {
     return basePrompt;
   }
   const errorLines = previousErrors.map((err, idx) => `${idx + 1}. ${err}`).join("\n");
-  return [
-    basePrompt,
-    "",
-    "Previous response failed JSON/schema validation. Return ONLY valid JSON matching the required schema and fix these errors:",
-    errorLines,
-  ].join("\n");
+  const rootKind = schema ? classifyZodRootKind(schema) : undefined;
+  let instruction =
+    "Previous response failed JSON/schema validation. Return ONLY valid JSON matching the required schema and fix these errors:";
+  if (rootKind === "string") {
+    instruction =
+      'Previous response failed JSON/schema validation. Return ONLY a bare JSON string literal (for example: "hello"), NOT wrapped in a JSON object like {"response": "..."}. Fix these errors:';
+  } else if (rootKind === "number" || rootKind === "integer") {
+    instruction = `Previous response failed JSON/schema validation. Return ONLY a bare JSON ${rootKind} literal (for example: ${rootKind === "integer" ? "42" : "3.14"}), NOT wrapped in a JSON object like {"value": 42}. Fix these errors:`;
+  } else if (rootKind === "boolean") {
+    instruction =
+      'Previous response failed JSON/schema validation. Return ONLY a bare JSON boolean literal (true or false), NOT wrapped in a JSON object like {"result": true}. Fix these errors:';
+  } else if (rootKind === "array") {
+    instruction =
+      "Previous response failed JSON/schema validation. Return ONLY a bare JSON array (for example: [...]), NOT wrapped in a JSON object. Fix these errors:";
+  }
+  return [basePrompt, "", instruction, errorLines].join("\n");
 }
 
 /**
@@ -120,7 +134,7 @@ export async function promptWithSchema<T>(options: PromptExecutionOptions<T>): P
   let lastParseError: string | undefined;
 
   for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
-    const effectivePrompt = buildRetryPrompt(options.prompt, previousErrors);
+    const effectivePrompt = buildRetryPrompt(options.prompt, previousErrors, options.schema);
     const tierHint = options.llm.name === "ollama" || options.llm.name === "mock" ? "local" : "cloud";
     const plan = planUpperBoundBudgetCall({
       model: options.model,

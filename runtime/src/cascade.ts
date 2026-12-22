@@ -202,7 +202,7 @@ export class CascadeLlmProvider implements CascadeCapableProvider {
 
       for (let attempt = 1; attempt <= tierAttempts; attempt += 1) {
         totalAttempts += 1;
-        const effectivePrompt = buildRetryPrompt(options.prompt, previousErrors);
+        const effectivePrompt = buildRetryPrompt(options.prompt, previousErrors, options.schema);
         const plan = planUpperBoundBudgetCall({
           model: tierSpec.model,
           tier: tierSpec.tier,

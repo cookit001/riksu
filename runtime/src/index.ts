@@ -77,17 +77,21 @@ export {
   autoForTier,
   autoProvider,
   calculateActualCostUsd,
+  classifyZodRootKind,
   estimateConservativeInputTokens,
   fetchJsonWithBackoff,
   normalizeOllamaBaseUrl,
   planUpperBoundBudgetCall,
   providers,
   resolveModelPricing,
+  zodToGeminiResponseSchema,
   type BackoffFetchOptions,
+  type GeminiResponseSchema,
   type HttpProviderOptions,
   type ModelPricing,
   type ProviderHttpErrorOptions,
   type UpperBoundBudgetPlan,
+  type ZodRootKind,
 } from "./providers.js";
 
 export {

@@ -31,7 +31,7 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit",
-    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs && node tests/wave2.test.mjs && node tests/wave3.test.mjs && node tests/wave4b.test.mjs && node tests/wave4c.test.mjs && node tests/refusal_trace.test.mjs && node tests/builder.test.mjs"
+    "test": "node tests/phase1.test.mjs && node tests/phase2.test.mjs && node tests/pass_a.test.mjs && node tests/phase3.test.mjs && node tests/wave2.test.mjs && node tests/wave3.test.mjs && node tests/wave4b.test.mjs && node tests/wave4c.test.mjs && node tests/refusal_trace.test.mjs && node tests/builder.test.mjs && node tests/gemini_primitive.test.mjs"
   },
   "dependencies": {
     "zod": "^4.6.7"

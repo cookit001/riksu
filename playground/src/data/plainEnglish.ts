@@ -160,7 +160,7 @@ const CODE_EXPLANATIONS: Record<string, Omit<PlainEnglishExplanation, "howToFix"
     lawLabel: "Law 4 · Taint Boundary",
     headline: "LLM output tainted by untrusted input",
     whatHappened: "A value derived from an LLM `prompt` that read `Untrusted<T>` data was sent to a tool sink.",
-    whyBlocked: "LLMs cannot launder taint — injected instructions can steer generated strings or numbers.",
+    whyBlocked: "LLMs cannot launder taint: injected instructions can steer generated strings or numbers.",
     defaultFix: "Sanitize the specific LLM output field (`sanitize(decision.field, ...)`) before passing it to a tool.",
   },
   E501: {
@@ -194,6 +194,19 @@ const CODE_EXPLANATIONS: Record<string, Omit<PlainEnglishExplanation, "howToFix"
 };
 
 export function explainDiagnostic(diag: WasmDiagnostic): PlainEnglishExplanation {
+  if (diag.code === "E502" && /implicit flow|if`? condition/i.test(diag.message)) {
+    return {
+      lawLabel: "v0.2.1 · Law 5 Secret Oracle",
+      headline: "Secret used in an `if` branch (implicit flow oracle)",
+      whatHappened:
+        "A `Secret<T>` value was tested inside an `if` condition, turning the return value or side effect into a bit-by-bit oracle.",
+      whyBlocked:
+        "Branching on a `Secret<T>` leaks secret contents through control flow even when the secret itself is never logged or returned.",
+      howToFix:
+        diag.hint ??
+        "Avoid branching on `Secret<T>` values; keep credential checks outside agent control flow or pass an already-verified boolean status.",
+    };
+  }
   if (diag.code === "E004" && /regex|pattern|constraint|bound|enum/i.test(diag.message)) {
     return {
       lawLabel: "v0.2 · Safe Bounds & Regex",

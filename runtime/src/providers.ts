@@ -1,3 +1,4 @@
+import type { z } from "zod";
 import type { BudgetGuard } from "./budget.js";
 import { RiksuError, formatFetchError } from "./errors.js";
 import {
@@ -396,6 +397,351 @@ export function normalizeOllamaBaseUrl(raw: string): string {
   return withScheme.replace(/\/+$/, "");
 }
 
+export type ZodRootKind =
+  | "string"
+  | "number"
+  | "integer"
+  | "boolean"
+  | "object"
+  | "array"
+  | "other";
+
+export interface GeminiResponseSchema {
+  type: "STRING" | "NUMBER" | "INTEGER" | "BOOLEAN" | "ARRAY" | "OBJECT";
+  nullable?: boolean;
+  enum?: string[];
+  items?: GeminiResponseSchema;
+  properties?: Record<string, GeminiResponseSchema>;
+  required?: string[];
+}
+
+const MAX_SCHEMA_DEPTH = 16;
+
+function getZodDef(schema: unknown): Record<string, any> | undefined {
+  if (typeof schema !== "object" || schema === null) {
+    return undefined;
+  }
+  const anySchema = schema as Record<string, any>;
+  return (anySchema._zod?.def ?? anySchema.def ?? anySchema._def) as
+    | Record<string, any>
+    | undefined;
+}
+
+function getZodTypeInfo(schema: unknown): {
+  anySchema: Record<string, any>;
+  def: Record<string, any> | undefined;
+  defType: string | undefined;
+  typeName: string | undefined;
+} {
+  const anySchema = (schema ?? {}) as Record<string, any>;
+  const def = getZodDef(schema);
+  const defType =
+    typeof def?.type === "string"
+      ? def.type
+      : typeof anySchema?.type === "string"
+        ? anySchema.type
+        : undefined;
+  const typeName = typeof def?.typeName === "string" ? def.typeName : undefined;
+  return { anySchema, def, defType, typeName };
+}
+
+function unwrapZodInner(
+  anySchema: Record<string, any>,
+  def: Record<string, any> | undefined,
+): z.ZodType | undefined {
+  return (typeof anySchema.unwrap === "function" ? anySchema.unwrap() : def?.innerType) as
+    | z.ZodType
+    | undefined;
+}
+
+function unwrapZodPipeInner(
+  anySchema: Record<string, any>,
+  def: Record<string, any> | undefined,
+): z.ZodType | undefined {
+  const inSchema = def?.in;
+  const inner =
+    inSchema !== undefined && getZodDef(inSchema)?.type === "transform"
+      ? def?.out
+      : (inSchema ??
+        (typeof anySchema.innerType === "function" ? anySchema.innerType() : def?.schema));
+  return inner as z.ZodType | undefined;
+}
+
+function isZodOptionalField(schema: unknown, depth = 0): boolean {
+  if (!schema || depth > MAX_SCHEMA_DEPTH) {
+    return false;
+  }
+  const { anySchema, def, defType, typeName } = getZodTypeInfo(schema);
+  if (
+    defType === "optional" ||
+    defType === "exact_optional" ||
+    defType === "default" ||
+    defType === "prefault" ||
+    typeName === "ZodOptional" ||
+    typeName === "ZodDefault"
+  ) {
+    return true;
+  }
+  if (
+    defType === "readonly" ||
+    defType === "catch" ||
+    typeName === "ZodReadonly" ||
+    typeName === "ZodCatch"
+  ) {
+    return isZodOptionalField(unwrapZodInner(anySchema, def), depth + 1);
+  }
+  return false;
+}
+
+function isZodIntegerSchema(
+  anySchema: Record<string, any>,
+  def: Record<string, any> | undefined,
+): boolean {
+  if (anySchema.isInt === true || def?.format === "safeint") {
+    return true;
+  }
+  const checks = Array.isArray(def?.checks) ? def.checks : [];
+  for (const check of checks) {
+    const cdef = getZodDef(check) ?? check;
+    if (cdef?.format === "safeint" || cdef?.kind === "int" || cdef?.isInt === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractZodEnumValues(
+  anySchema: Record<string, any>,
+  def: Record<string, any> | undefined,
+): Array<string | number> {
+  if (Array.isArray(anySchema.options)) {
+    return anySchema.options as Array<string | number>;
+  }
+  if (def?.entries && typeof def.entries === "object") {
+    return Object.values(def.entries as Record<string, string | number>);
+  }
+  if (Array.isArray(def?.values)) {
+    return def.values as Array<string | number>;
+  }
+  const enumObj =
+    (anySchema.enum as Record<string, string | number> | undefined) ??
+    (def?.values as Record<string, string | number> | undefined);
+  if (enumObj && typeof enumObj === "object") {
+    return Object.values(enumObj);
+  }
+  return [];
+}
+
+function extractZodLiteralValues(
+  anySchema: Record<string, any>,
+  def: Record<string, any> | undefined,
+): unknown[] {
+  if (Array.isArray(def?.values) && def.values.length > 0) {
+    return def.values as unknown[];
+  }
+  if (anySchema.values instanceof Set && anySchema.values.size > 0) {
+    return Array.from(anySchema.values as Set<unknown>);
+  }
+  if (def && "value" in def) {
+    return [def.value];
+  }
+  if ("value" in anySchema) {
+    return [anySchema.value];
+  }
+  return [];
+}
+
+/**
+ * Classifies the root JSON kind expected by a Zod schema (unwrapping wrappers).
+ * Compatible with both Zod v4 (`_zod.def`) and legacy Zod v3 (`_def`) shapes.
+ */
+export function classifyZodRootKind(schema: z.ZodType | undefined, depth = 0): ZodRootKind {
+  if (!schema || depth > MAX_SCHEMA_DEPTH) {
+    return "other";
+  }
+  const { anySchema, def, defType, typeName } = getZodTypeInfo(schema);
+
+  if (
+    defType === "optional" ||
+    defType === "exact_optional" ||
+    defType === "nonoptional" ||
+    defType === "nullable" ||
+    defType === "default" ||
+    defType === "prefault" ||
+    defType === "readonly" ||
+    defType === "catch" ||
+    typeName === "ZodOptional" ||
+    typeName === "ZodNullable" ||
+    typeName === "ZodDefault" ||
+    typeName === "ZodReadonly" ||
+    typeName === "ZodCatch"
+  ) {
+    return classifyZodRootKind(unwrapZodInner(anySchema, def), depth + 1);
+  }
+  if (defType === "pipe" || typeName === "ZodEffects") {
+    return classifyZodRootKind(unwrapZodPipeInner(anySchema, def), depth + 1);
+  }
+
+  if (defType === "string" || typeName === "ZodString") {
+    return "string";
+  }
+  if (defType === "number" || typeName === "ZodNumber") {
+    return isZodIntegerSchema(anySchema, def) ? "integer" : "number";
+  }
+  if (defType === "boolean" || typeName === "ZodBoolean") {
+    return "boolean";
+  }
+  if (defType === "enum" || typeName === "ZodEnum" || typeName === "ZodNativeEnum") {
+    const values = extractZodEnumValues(anySchema, def);
+    if (values.length > 0 && values.every((v) => typeof v === "string")) {
+      return "string";
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "number")) {
+      return values.every((v) => Number.isInteger(v)) ? "integer" : "number";
+    }
+    return "other";
+  }
+  if (defType === "literal" || typeName === "ZodLiteral") {
+    const values = extractZodLiteralValues(anySchema, def);
+    if (values.length > 0 && values.every((v) => typeof v === "string")) {
+      return "string";
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "number")) {
+      return values.every((v) => Number.isInteger(v)) ? "integer" : "number";
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "boolean")) {
+      return "boolean";
+    }
+    return "other";
+  }
+  if (
+    defType === "object" ||
+    defType === "record" ||
+    typeName === "ZodObject" ||
+    typeName === "ZodRecord"
+  ) {
+    return "object";
+  }
+  if (
+    defType === "array" ||
+    defType === "tuple" ||
+    typeName === "ZodArray" ||
+    typeName === "ZodTuple"
+  ) {
+    return "array";
+  }
+  return "other";
+}
+
+/**
+ * Converts a supported Zod schema subset into a Gemini v1beta `responseSchema` object.
+ * Returns `undefined` for unsupported schemas or empty objects (which Gemini rejects with HTTP 400).
+ */
+export function zodToGeminiResponseSchema(
+  schema: z.ZodType | undefined,
+  depth = 0,
+): GeminiResponseSchema | undefined {
+  if (!schema || depth > MAX_SCHEMA_DEPTH) {
+    return undefined;
+  }
+  const { anySchema, def, defType, typeName } = getZodTypeInfo(schema);
+
+  if (
+    defType === "optional" ||
+    defType === "exact_optional" ||
+    defType === "nonoptional" ||
+    defType === "default" ||
+    defType === "prefault" ||
+    defType === "readonly" ||
+    defType === "catch" ||
+    typeName === "ZodOptional" ||
+    typeName === "ZodDefault" ||
+    typeName === "ZodReadonly" ||
+    typeName === "ZodCatch"
+  ) {
+    return zodToGeminiResponseSchema(unwrapZodInner(anySchema, def), depth + 1);
+  }
+  if (defType === "pipe" || typeName === "ZodEffects") {
+    return zodToGeminiResponseSchema(unwrapZodPipeInner(anySchema, def), depth + 1);
+  }
+  if (defType === "nullable" || typeName === "ZodNullable") {
+    const inner = zodToGeminiResponseSchema(unwrapZodInner(anySchema, def), depth + 1);
+    return inner ? { ...inner, nullable: true } : undefined;
+  }
+
+  if (defType === "string" || typeName === "ZodString") {
+    return { type: "STRING" };
+  }
+  if (defType === "number" || typeName === "ZodNumber") {
+    return { type: isZodIntegerSchema(anySchema, def) ? "INTEGER" : "NUMBER" };
+  }
+  if (defType === "boolean" || typeName === "ZodBoolean") {
+    return { type: "BOOLEAN" };
+  }
+  if (defType === "enum" || typeName === "ZodEnum" || typeName === "ZodNativeEnum") {
+    const values = extractZodEnumValues(anySchema, def);
+    if (values.length > 0 && values.every((v) => typeof v === "string")) {
+      return { type: "STRING", enum: values as string[] };
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "number")) {
+      return { type: (values as number[]).every((v) => Number.isInteger(v)) ? "INTEGER" : "NUMBER" };
+    }
+    return undefined;
+  }
+  if (defType === "literal" || typeName === "ZodLiteral") {
+    const values = extractZodLiteralValues(anySchema, def);
+    if (values.length > 0 && values.every((v) => typeof v === "string")) {
+      return { type: "STRING", enum: values as string[] };
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "number")) {
+      return { type: (values as number[]).every((v) => Number.isInteger(v)) ? "INTEGER" : "NUMBER" };
+    }
+    if (values.length > 0 && values.every((v) => typeof v === "boolean")) {
+      return { type: "BOOLEAN" };
+    }
+    return undefined;
+  }
+  if (defType === "array" || typeName === "ZodArray") {
+    const element = (anySchema.element ??
+      def?.element ??
+      (typeof def?.type === "object" && def.type !== null ? def.type : undefined)) as
+      | z.ZodType
+      | undefined;
+    const items = zodToGeminiResponseSchema(element, depth + 1);
+    return items ? { type: "ARRAY", items } : undefined;
+  }
+  if (defType === "object" || typeName === "ZodObject") {
+    const rawShape =
+      typeof anySchema.shape === "object" && anySchema.shape !== null
+        ? (anySchema.shape as Record<string, z.ZodType>)
+        : typeof def?.shape === "function"
+          ? (def.shape() as Record<string, z.ZodType>)
+          : typeof def?.shape === "object" && def.shape !== null
+            ? (def.shape as Record<string, z.ZodType>)
+            : {};
+    const properties: Record<string, GeminiResponseSchema> = {};
+    const required: string[] = [];
+    for (const [key, fieldSchema] of Object.entries(rawShape)) {
+      const converted = zodToGeminiResponseSchema(fieldSchema, depth + 1);
+      if (!converted) {
+        return undefined;
+      }
+      properties[key] = converted;
+      if (!isZodOptionalField(fieldSchema)) {
+        required.push(key);
+      }
+    }
+    if (Object.keys(properties).length === 0) {
+      return undefined;
+    }
+    return required.length > 0
+      ? { type: "OBJECT", properties, required }
+      : { type: "OBJECT", properties };
+  }
+
+  return undefined;
+}
+
 export class OllamaProvider implements LlmProvider {
   readonly name = "ollama";
   readonly model: string;
@@ -432,8 +778,10 @@ export class OllamaProvider implements LlmProvider {
       model,
       messages,
       stream: false,
-      format: "json",
     };
+    if (!request.schema || classifyZodRootKind(request.schema) === "object") {
+      payload.format = "json";
+    }
     if (request.maxOutputTokens !== undefined) {
       payload.options = { num_predict: request.maxOutputTokens };
     }
@@ -509,8 +857,10 @@ export class OpenAiProvider implements LlmProvider {
     const payload: Record<string, unknown> = {
       model,
       messages,
-      response_format: { type: "json_object" },
     };
+    if (!request.schema || classifyZodRootKind(request.schema) === "object") {
+      payload.response_format = { type: "json_object" };
+    }
     if (request.maxOutputTokens !== undefined) {
       payload.max_tokens = request.maxOutputTokens;
     }
@@ -588,6 +938,10 @@ export class GeminiProvider implements LlmProvider {
     const generationConfig: Record<string, unknown> = {
       responseMimeType: "application/json",
     };
+    const responseSchema = zodToGeminiResponseSchema(request.schema);
+    if (responseSchema !== undefined) {
+      generationConfig.responseSchema = responseSchema;
+    }
     if (request.maxOutputTokens !== undefined) {
       generationConfig.maxOutputTokens = request.maxOutputTokens;
     }

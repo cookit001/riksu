@@ -52,8 +52,8 @@ agent TicketWriter(model: "fast") {
         return crm.update_note(ticket_id, clean)
     }
 }`,
-    brokenCaption: "Raw Untrusted<string> flows straight into crm.update_note() — compiler blocks with E401.",
-    fixedCaption: "sanitize(msg, strip_tags) clears taint before crm.update_note() — compiles cleanly.",
+    brokenCaption: "Raw Untrusted<string> flows straight into crm.update_note(): compiler blocks with E401.",
+    fixedCaption: "sanitize(msg, strip_tags) clears taint before crm.update_note(): compiles cleanly.",
   },
   {
     id: "budget-cap",
@@ -85,8 +85,8 @@ agent InvoiceAgent(model: "fast") {
         return stripe.get_invoice(id)
     }
 }`,
-    brokenCaption: "Zero budget (max_cost: 0.0, max_steps: 0) fails Law 2 — compiler blocks with E202.",
-    fixedCaption: "Hard ceiling set (max_cost: 0.05, max_steps: 6) — runaway loops are impossible.",
+    brokenCaption: "Zero budget (max_cost: 0.0, max_steps: 0) fails Law 2: compiler blocks with E202.",
+    fixedCaption: "Hard ceiling set (max_cost: 0.05, max_steps: 6): runaway loops are impossible.",
   },
   {
     id: "mcp-return-smuggling",
@@ -123,8 +123,8 @@ agent MailRelay(model: "fast") {
         return mail.post_note(id, clean_body)
     }
 }`,
-    brokenCaption: "External MCP @read returns default to Untrusted<T> — piping raw_body into mail.post_note() fails with E401.",
-    fixedCaption: "sanitize(raw_body, reject_homoglyphs) blocks mixed-script spoofing and clears taint — compiles cleanly.",
+    brokenCaption: "External MCP @read returns default to Untrusted<T>: piping raw_body into mail.post_note() fails with E401.",
+    fixedCaption: "sanitize(raw_body, reject_homoglyphs) blocks mixed-script spoofing and clears taint: compiles cleanly.",
   },
   {
     id: "payout-bounds",
@@ -182,6 +182,37 @@ agent PayAgent(model: "fast") {
 }`,
     brokenCaption: 'Catastrophic backtracking pattern "^(a|a)+$" fails Riksu\'s safe-regex verifier with E004.',
     fixedCaption: "Bounded int, enum, V8-safe regex, and reject_homoglyphs emit .strict() Zod + new RegExp(...).",
+  },
+  {
+    id: "secret-oracle",
+    shortLabel: "5. Secret Oracle",
+    title: "Secret Oracle (Implicit Flow)",
+    lawBadge: "v0.2.1 · E502",
+    summary: "Branching on a Secret<T> inside an if condition creates a boolean oracle and is blocked at compile time.",
+    brokenCode: `agent SecretOracle(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn probe(sec: Secret<string>) -> bool {
+        if sec == "sk-test" {
+            return true
+        }
+        return false
+    }
+}`,
+    fixedCode: `agent SecretOracle(model: "fast") {
+    uses []
+    budget max_cost: 0.05, max_steps: 4
+
+    fn probe(sec: Secret<string>, token_verified: bool) -> bool {
+        if token_verified {
+            return true
+        }
+        return false
+    }
+}`,
+    brokenCaption: 'Branching on Secret<string> (if sec == "sk-test") leaks secret bits via return value: compiler blocks with E502.',
+    fixedCaption: "Branching on a pre-verified boolean keeps Secret<string> out of control flow: compiles cleanly.",
   },
 ];
 

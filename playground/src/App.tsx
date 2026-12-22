@@ -528,7 +528,7 @@ export function App() {
             </div>
             <span class="scenario-caption">
               {isCustomEdited
-                ? "Custom edit active — Share creates a compressed #s= link."
+                ? "Custom edit active: Share creates a compressed #s= link."
                 : broken
                   ? activeScenario.brokenCaption
                   : activeScenario.fixedCaption}

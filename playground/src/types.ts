@@ -182,7 +182,8 @@ export type ToggleScenarioId =
   | "taint-injection"
   | "budget-cap"
   | "mcp-return-smuggling"
-  | "payout-bounds";
+  | "payout-bounds"
+  | "secret-oracle";
 
 export type PresetId =
   | ToggleScenarioId
