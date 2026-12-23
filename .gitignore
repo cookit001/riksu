@@ -15,3 +15,10 @@ packages/npm-platforms/*/LICENSE
 packages/npm-platforms/*/NOTICE
 tools/demo-video/node_modules/
 tools/demo-video/out/
+tmp-live-proof/
+tools/live-proof-video/
+*.mp4
+*.webm
+*.wav
+traces/
+traces_backup_*/

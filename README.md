@@ -160,6 +160,12 @@ import { providers } from "riksu/runtime";
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) - Engineering governance rules and verification workflow.
 - [`SECURITY.md`](SECURITY.md) - Private vulnerability reporting policy.
 
+## Roadmap
+
+- **Current (`v0.2.1`):** Ships the headless TypeScript runtime (`riksu/runtime`, `riksu/builder`) and Rust compiler/CLI (`riksu check`, `build`, `verify`, `lock`, `run`, `replay`).
+- **Preview UI:** [`examples/biteroute-demo`](examples/biteroute-demo) previews the `/admin` operator runtime console (live budget/policy controls, signed `.rktrace` ledger, and Rust CLI signature inspection).
+- **Upcoming:** A built-in local operator console (`riksu inspect --ui`) is planned for upcoming releases.
+
 ## Acknowledgments
 
 Thanks to the community feedback from X (formerly Twitter) that shaped the `v0.2.1` design: Jensen Ong (`@jo_architecture`) for feedback on Zod-style TypeScript builder ergonomics, and Christopher Lee Sellers (`@SmallFounder`) for highlighting operator-inspectable signed refusal records.
