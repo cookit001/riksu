@@ -135,7 +135,7 @@ import { providers } from "riksu/runtime";
 
 ## Acknowledgments
 
-Thanks to the community feedback that shaped the `v0.2.1` design: Jensen Ong (`@jo_architecture`) for feedback on Zod-style TypeScript builder ergonomics, and Christopher Lee Sellers (`@SmallFounder`) for highlighting operator-inspectable signed refusal records.
+Thanks to the community feedback from X (formerly Twitter) that shaped the `v0.2.1` design: Jensen Ong (`@jo_architecture`) for feedback on Zod-style TypeScript builder ergonomics, and Christopher Lee Sellers (`@SmallFounder`) for highlighting operator-inspectable signed refusal records.
 
 ## License
 
