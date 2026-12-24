@@ -1,6 +1,6 @@
 # Riksu (v0.2.1)
 
-**Riksu** (*Akkadian: binding treaty*) is a statically-checked, security-first programming language and compiler for autonomous AI agents. Write `.rk` agent specs verified at compile time against five security laws, and compile them into clean, ejectable TypeScript powered by `riksu/runtime`.
+**Riksu** *(Akkadian: binding treaty)* is a local-first, security-first programming language, Rust compiler, and deterministic runtime for autonomous AI agents. Write `.rk` agent specs statically verified at compile time against five security laws, and compile them into clean, ejectable TypeScript enforced at runtime by `riksu/runtime`. It provides hard budget halts, taint-flow tracking, and MCP lockfile verification locally, with zero cloud proxies and zero LLM-as-a-judge.
 
 [![Try Playground 2.0: Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
 [![npm v0.2.1](https://img.shields.io/badge/npm-v0.2.1-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
