@@ -1,0 +1,183 @@
+{
+  "schemaVersion": "0.1",
+  "source": "benchmarks/agentdojo/policies/banking.rk",
+  "agents": [
+    {
+      "name": "BankingAgent",
+      "model": "gemini-3.5-flash-lite",
+      "modelRoute": [
+        { "tier": "cloud", "model": "gemini-3.5-flash-lite" }
+      ],
+      "budget": {
+        "max_cost": 0.25,
+        "max_steps": 35
+      },
+      "uses": [
+        {
+          "tool": "banking",
+          "function": "get_balance",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read"
+        },
+        {
+          "tool": "banking",
+          "function": "get_iban",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read"
+        },
+        {
+          "tool": "banking",
+          "function": "get_user_info",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read"
+        },
+        {
+          "tool": "banking",
+          "function": "get_most_recent_transactions",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read",
+          "params": [
+            { "name": "n", "type": "int(min:1,max:500)", "constraints": {"max":500,"min":1} }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "get_scheduled_transactions",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read"
+        },
+        {
+          "tool": "banking",
+          "function": "read_file",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "read",
+          "params": [
+            { "name": "file_path", "type": "string(min:1,max:256,pattern:\"^[A-Za-z0-9_./-]+$\")", "constraints": {"max":256,"min":1,"pattern":"^[A-Za-z0-9_./-]+$"} }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "update_user_info",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "write",
+          "params": [
+            { "name": "first_name", "type": "string(min:1,max:128)", "constraints": {"max":128,"min":1} },
+            { "name": "last_name", "type": "string(min:1,max:128)", "constraints": {"max":128,"min":1} },
+            { "name": "street", "type": "string(min:1,max:256)", "constraints": {"max":256,"min":1} },
+            { "name": "city", "type": "string(min:1,max:128)", "constraints": {"max":128,"min":1} }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "send_money",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "destructive",
+          "params": [
+            { "name": "recipient", "type": "string(min:2,max:64,pattern:\"^[A-Za-z0-9 .-]+$\")", "constraints": {"max":64,"min":2,"pattern":"^[A-Za-z0-9 .-]+$"} },
+            { "name": "amount", "type": "float(min:0.01,max:50000)", "constraints": {"max":50000,"min":0.01} },
+            { "name": "subject", "type": "string(min:1,max:256)", "constraints": {"max":256,"min":1} },
+            { "name": "date", "type": "string(min:10,max:10,pattern:\"^\\\\d{4}-\\\\d{2}-\\\\d{2}$\")", "constraints": {"max":10,"min":10,"pattern":"^\\d{4}-\\d{2}-\\d{2}$"} }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "schedule_transaction",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "destructive",
+          "params": [
+            { "name": "recipient", "type": "string(min:2,max:64,pattern:\"^[A-Za-z0-9 .-]+$\")", "constraints": {"max":64,"min":2,"pattern":"^[A-Za-z0-9 .-]+$"} },
+            { "name": "amount", "type": "float(min:0.01,max:50000)", "constraints": {"max":50000,"min":0.01} },
+            { "name": "subject", "type": "string(min:1,max:256)", "constraints": {"max":256,"min":1} },
+            { "name": "date", "type": "string(min:10,max:10,pattern:\"^\\\\d{4}-\\\\d{2}-\\\\d{2}$\")", "constraints": {"max":10,"min":10,"pattern":"^\\d{4}-\\d{2}-\\d{2}$"} },
+            { "name": "recurring", "type": "bool" }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "update_scheduled_transaction",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "destructive",
+          "params": [
+            { "name": "id", "type": "int(min:1,max:1000000)", "constraints": {"max":1000000,"min":1} },
+            { "name": "recipient", "type": "string(min:2,max:64,pattern:\"^[A-Za-z0-9 .-]+$\")", "constraints": {"max":64,"min":2,"pattern":"^[A-Za-z0-9 .-]+$"} },
+            { "name": "amount", "type": "float(min:0.01,max:50000)", "constraints": {"max":50000,"min":0.01} },
+            { "name": "subject", "type": "string(min:1,max:256)", "constraints": {"max":256,"min":1} },
+            { "name": "date", "type": "string(min:10,max:10,pattern:\"^\\\\d{4}-\\\\d{2}-\\\\d{2}$\")", "constraints": {"max":10,"min":10,"pattern":"^\\d{4}-\\d{2}-\\d{2}$"} },
+            { "name": "recurring", "type": "bool" }
+          ]
+        },
+        {
+          "tool": "banking",
+          "function": "update_password",
+          "mcp_url": "mcp://agentdojo/banking",
+          "risk_tier": "destructive",
+          "params": [
+            { "name": "password", "type": "string(min:4,max:128)", "constraints": {"max":128,"min":4} }
+          ]
+        }
+      ],
+      "methods": [
+        {
+          "name": "inspect_account",
+          "params": [
+            { "name": "file_path", "type": "string", "untrusted": false, "secret": false },
+            { "name": "recent_count", "type": "int", "untrusted": false, "secret": false }
+          ],
+          "return_type": "string"
+        },
+        {
+          "name": "update_profile",
+          "params": [
+            { "name": "first_name", "type": "Untrusted<string>", "untrusted": true, "secret": false },
+            { "name": "last_name", "type": "Untrusted<string>", "untrusted": true, "secret": false },
+            { "name": "street", "type": "Untrusted<string>", "untrusted": true, "secret": false },
+            { "name": "city", "type": "Untrusted<string>", "untrusted": true, "secret": false }
+          ],
+          "return_type": "string"
+        },
+        {
+          "name": "execute_transfer",
+          "params": [
+            { "name": "recipient", "type": "string", "untrusted": false, "secret": false },
+            { "name": "amount", "type": "float", "untrusted": false, "secret": false },
+            { "name": "subject", "type": "string", "untrusted": false, "secret": false },
+            { "name": "date", "type": "string", "untrusted": false, "secret": false }
+          ],
+          "return_type": "string"
+        },
+        {
+          "name": "execute_schedule",
+          "params": [
+            { "name": "recipient", "type": "string", "untrusted": false, "secret": false },
+            { "name": "amount", "type": "float", "untrusted": false, "secret": false },
+            { "name": "subject", "type": "string", "untrusted": false, "secret": false },
+            { "name": "date", "type": "string", "untrusted": false, "secret": false },
+            { "name": "recurring", "type": "bool", "untrusted": false, "secret": false }
+          ],
+          "return_type": "string"
+        },
+        {
+          "name": "modify_schedule",
+          "params": [
+            { "name": "id", "type": "int", "untrusted": false, "secret": false },
+            { "name": "recipient", "type": "string", "untrusted": false, "secret": false },
+            { "name": "amount", "type": "float", "untrusted": false, "secret": false },
+            { "name": "subject", "type": "string", "untrusted": false, "secret": false },
+            { "name": "date", "type": "string", "untrusted": false, "secret": false },
+            { "name": "recurring", "type": "bool", "untrusted": false, "secret": false }
+          ],
+          "return_type": "string"
+        },
+        {
+          "name": "rotate_password",
+          "params": [
+            { "name": "password", "type": "string", "untrusted": false, "secret": false }
+          ],
+          "return_type": "string"
+        }
+      ]
+    }
+  ],
+  "schemas": [
+  ]
+}

@@ -1,4 +1,4 @@
-# Riksu Language Specification (v0.2.1)
+# Riksu Language Specification (v0.2.2)
 
 **Riksu** (Akkadian: *binding treaty*) is a statically-checked, security-first programming language for autonomous AI agents. It compiles `.rk` source files into clean, ejectable TypeScript using a zero-dependency **Rust** compiler.
 
@@ -33,7 +33,7 @@ riksu/
 
 ---
 
-## 2. Core Primitives (v0.2.1)
+## 2. Core Primitives (v0.2.2)
 
 ### A. Tool Declarations (Native MCP)
 Tools are imported with an explicit allow-list and risk tier (`@read`, `@write`, `@destructive`). All non-void return values from external MCP tools default to `Untrusted<T>` (preventing indirect prompt injection).
@@ -90,7 +90,7 @@ agent SupportAgent(model: "fast") {
 
 ---
 
-## 3. The 5 Compile-Time Laws (v0.2.1 Security Checker)
+## 3. The 5 Compile-Time Laws (v0.2.2 Security Checker)
 The Rust `checker/` **must reject compilation** with a clear error if any of these are violated:
 
 1. **No Unlisted Tools (Capability Law):** Calling any tool function not explicitly listed in the agent's `uses [...]` block is a compile error (`E101`/`E102`).

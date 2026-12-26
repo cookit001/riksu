@@ -172,6 +172,13 @@ pub fn emit_typescript(checked: &CheckedProgram) -> String {
     }
     out.push('\n');
 
+    if !checked.source_sha256.is_empty() {
+        out.push_str(&format!(
+            "export const RIKSU_SOURCE_SHA256 = {};\n\n",
+            json_quote(&checked.source_sha256)
+        ));
+    }
+
     if !checked.opaque_types.is_empty() {
         for ty_name in &checked.opaque_types {
             out.push_str(&format!(
@@ -276,6 +283,12 @@ fn emit_agent(out: &mut String, checked: &CheckedProgram, agent: &AgentDecl) {
     let used_tools = collect_agent_tools(agent);
 
     out.push_str(&format!("export class {} {{\n", agent.name));
+    if !checked.source_sha256.is_empty() {
+        out.push_str(&format!(
+            "  static readonly SOURCE_SHA256 = {};\n",
+            json_quote(&checked.source_sha256)
+        ));
+    }
     out.push_str("  private readonly budget: BudgetGuard;\n");
     out.push_str("  private readonly runtime: RiksuRuntime;\n");
     for (tool_name, _) in &used_tools {
@@ -316,6 +329,12 @@ fn emit_agent(out: &mut String, checked: &CheckedProgram, agent: &AgentDecl) {
             "    this.runtime = runtime ?? new RiksuRuntime({{ agentName: {}, model: {}, budget: this.budget }});\n",
             json_quote(&agent.name),
             json_quote(&model)
+        ));
+    }
+    if !checked.source_sha256.is_empty() {
+        out.push_str(&format!(
+            "    this.runtime.bindPolicySourceSha256({});\n",
+            json_quote(&checked.source_sha256)
         ));
     }
     for (tool_name, fn_names) in &used_tools {

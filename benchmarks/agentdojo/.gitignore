@@ -1,0 +1,18 @@
+# Python virtual environment & bytecode
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime checkpoints & raw temporary traces
+results/.checkpoint-*.jsonl
+*.rktrace
+traces/
+tmp/
+
+# Secrets / local env files
+.env
+.env.*
+
+# Keep committed JSON benchmark receipts
+!results/*.json

@@ -173,8 +173,10 @@ export {
   type ReplayRunnerOptions,
   type RiksuTrace,
   type TraceEvent,
+  type TraceIntegrityStatus,
   type TraceOutcome,
   type TraceRecorderOptions,
+  type VerifyTraceIntegrityOptions,
 } from "./trace.js";
 
 export {

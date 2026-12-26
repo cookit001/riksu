@@ -18,7 +18,9 @@ use diagnostics::Diagnostic;
 pub fn check_source(file: &str, source: &str) -> Result<CheckedProgram, Vec<Diagnostic>> {
     let tokens = lexer::lex(file, source)?;
     let program = parser::parse(file, tokens)?;
-    checker::check(file, program)
+    let mut checked = checker::check(file, program)?;
+    checked.source_sha256 = sha256::sha256_hex(source.as_bytes());
+    Ok(checked)
 }
 
 pub fn compile_source_checked(

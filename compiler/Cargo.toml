@@ -1,6 +1,6 @@
 [package]
 name = "riksu"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 authors = ["Munachi Uzochukwu Chukwu"]
 description = "Statically-checked, security-first compiler and CLI for autonomous AI agents"

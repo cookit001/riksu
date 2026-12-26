@@ -146,6 +146,7 @@ pub struct AgentProof {
 #[derive(Debug, Clone)]
 pub struct CheckedProgram {
     pub file: String,
+    pub source_sha256: String,
     pub program: Program,
     pub tools: HashMap<String, ToolInfo>,
     pub schemas: HashMap<String, SchemaInfo>,
@@ -953,6 +954,37 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn format_base_type(base: &BaseType) -> String {
+        match base {
+            BaseType::String => "string".to_string(),
+            BaseType::Bool => "bool".to_string(),
+            BaseType::Int => "int".to_string(),
+            BaseType::Float => "float".to_string(),
+            BaseType::Void => "void".to_string(),
+            BaseType::Schema(s) | BaseType::Opaque(s) => s.clone(),
+            BaseType::List(inner) => format!("List<{}>", Self::format_base_type(inner)),
+            BaseType::Any => "any".to_string(),
+        }
+    }
+
+    fn base_types_compatible(expected: &BaseType, actual: &BaseType) -> bool {
+        if matches!(expected, BaseType::Any) || matches!(actual, BaseType::Any) {
+            return true;
+        }
+        match (expected, actual) {
+            (BaseType::String, BaseType::String)
+            | (BaseType::Bool, BaseType::Bool)
+            | (BaseType::Int, BaseType::Int)
+            | (BaseType::Float, BaseType::Float)
+            | (BaseType::Float, BaseType::Int)
+            | (BaseType::Void, BaseType::Void) => true,
+            (BaseType::Schema(a), BaseType::Schema(b)) => a == b,
+            (BaseType::Opaque(a), BaseType::Opaque(b)) => a == b,
+            (BaseType::List(a), BaseType::List(b)) => Self::base_types_compatible(a, b),
+            _ => false,
+        }
+    }
+
     fn base_contains_secret(&self, base: &BaseType) -> bool {
         match base {
             BaseType::Schema(name) => self
@@ -1167,6 +1199,7 @@ impl<'a> Checker<'a> {
         if self.diagnostics.is_empty() {
             Ok(CheckedProgram {
                 file: self.file.to_string(),
+                source_sha256: String::new(),
                 program,
                 tools: std::mem::take(&mut self.tools),
                 schemas: std::mem::take(&mut self.schemas),
@@ -1811,15 +1844,13 @@ impl<'a> Checker<'a> {
             }
         }
 
-        let expected_return_schema = match &method.return_type {
-            Some(ret) => {
-                let resolved = self.resolve_type(ret, true);
-                match resolved.base {
-                    BaseType::Schema(name) => Some(name),
-                    _ => None,
-                }
-            }
-            None => None,
+        let expected_return_base: Option<BaseType> = method
+            .return_type
+            .as_ref()
+            .map(|ret| self.resolve_type(ret, true).base);
+        let expected_return_schema = match &expected_return_base {
+            Some(BaseType::Schema(name)) => Some(name.clone()),
+            _ => None,
         };
 
         let mut flow = FlowState {
@@ -1836,6 +1867,7 @@ impl<'a> Checker<'a> {
             allowed_tools,
             agent_methods,
             expected_return_schema.as_deref(),
+            expected_return_base.as_ref(),
             proof_builder,
         );
         if let Some(t) = self.trace.as_mut() {
@@ -1853,6 +1885,7 @@ impl<'a> Checker<'a> {
         allowed_tools: &HashSet<(String, String)>,
         agent_methods: &HashMap<String, FnDecl>,
         expected_return_schema: Option<&str>,
+        expected_return_base: Option<&BaseType>,
         proof_builder: &mut AgentProofBuilder,
     ) {
         scopes.push(HashMap::new());
@@ -1868,6 +1901,7 @@ impl<'a> Checker<'a> {
                 allowed_tools,
                 agent_methods,
                 expected_return_schema,
+                expected_return_base,
                 proof_builder,
             );
         }
@@ -1887,6 +1921,7 @@ impl<'a> Checker<'a> {
         allowed_tools: &HashSet<(String, String)>,
         agent_methods: &HashMap<String, FnDecl>,
         expected_return_schema: Option<&str>,
+        expected_return_base: Option<&BaseType>,
         proof_builder: &mut AgentProofBuilder,
     ) {
         match stmt {
@@ -2064,6 +2099,7 @@ impl<'a> Checker<'a> {
                     allowed_tools,
                     agent_methods,
                     expected_return_schema,
+                    expected_return_base,
                     proof_builder,
                 );
 
@@ -2081,6 +2117,7 @@ impl<'a> Checker<'a> {
                         allowed_tools,
                         agent_methods,
                         expected_return_schema,
+                        expected_return_base,
                         proof_builder,
                     );
                 }
@@ -2116,6 +2153,31 @@ impl<'a> Checker<'a> {
                         expected_return_schema,
                         proof_builder,
                     );
+                    if let Some(exp_base) = expected_return_base {
+                        if matches!(exp_base, BaseType::Void) {
+                            self.diagnostics.push(Diagnostic::error(
+                                ERR_TYPE,
+                                format!(
+                                    "method `{}` has `void` return type and cannot return a value",
+                                    method_name
+                                ),
+                                self.file,
+                                expr.span(),
+                            ));
+                        } else if !Self::base_types_compatible(exp_base, &ret_ty.base) {
+                            self.diagnostics.push(Diagnostic::error(
+                                ERR_TYPE,
+                                format!(
+                                    "return type mismatch in method `{}`: expected `{}`, got `{}`",
+                                    method_name,
+                                    Self::format_base_type(exp_base),
+                                    Self::format_base_type(&ret_ty.base)
+                                ),
+                                self.file,
+                                expr.span(),
+                            ));
+                        }
+                    }
                     if ret_ty.is_untrusted {
                         let expr_span = expr.span();
                         self.untrusted_return_exprs
@@ -2155,6 +2217,19 @@ impl<'a> Checker<'a> {
                             )
                             .with_hint("strip or omit secret fields before returning a response"),
                         );
+                    }
+                } else if let Some(exp_base) = expected_return_base {
+                    if !matches!(exp_base, BaseType::Void | BaseType::Any) {
+                        self.diagnostics.push(Diagnostic::error(
+                            ERR_TYPE,
+                            format!(
+                                "return type mismatch in method `{}`: expected `{}`, got `void`",
+                                method_name,
+                                Self::format_base_type(exp_base)
+                            ),
+                            self.file,
+                            *span,
+                        ));
                     }
                 }
                 let _ = span;

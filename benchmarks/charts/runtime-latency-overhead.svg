@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-label="Runtime Latency Overhead vs Typical LLM Call">
+  <rect width="920" height="400" rx="12" fill="#FAFAFA" stroke="#E4E7EC" stroke-width="1"/>
+  <text x="32" y="38" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="19" font-weight="700">Runtime Guard Overhead vs. Typical LLM Call (Log Scale)</text>
+  <text x="32" y="60" fill="#475467" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12">In-process guard check (outbound scan + Zod + lockfile SHA-256 + BudgetGuard) · 10k-event peak RSS: 160.68 MiB</text>
+  
+        <line x1="265" y1="88" x2="265" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="265" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">0</text>
+      
+        <line x1="378" y1="88" x2="378" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="378" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">100µs</text>
+      
+        <line x1="482" y1="88" x2="482" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="482" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">1ms</text>
+      
+        <line x1="590" y1="88" x2="590" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="590" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">10ms</text>
+      
+        <line x1="698" y1="88" x2="698" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="698" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">100ms</text>
+      
+        <line x1="825" y1="88" x2="825" y2="356" stroke="#E4E7EC" stroke-width="1"/>
+        <text x="825" y="374" text-anchor="middle" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">1500ms</text>
+      
+  
+        <text x="251" y="114" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Riksu In-Proc Guard (p50)</text>
+        <rect x="265" y="101" width="98" height="18" rx="3" fill="#0F172A"/>
+        <text x="371" y="114" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">70.7 µs</text>
+      
+        <text x="251" y="152" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Riksu In-Proc Guard (p95)</text>
+        <rect x="265" y="139" width="118" height="18" rx="3" fill="#334155"/>
+        <text x="391" y="152" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">114.1 µs</text>
+      
+        <text x="251" y="190" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Riksu In-Proc Guard (p99)</text>
+        <rect x="265" y="177" width="141" height="18" rx="3" fill="#059669"/>
+        <text x="414" y="190" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">189 µs</text>
+      
+        <text x="251" y="228" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">.rktrace Record / Event (p99)</text>
+        <rect x="265" y="215" width="105" height="18" rx="3" fill="#0284C7"/>
+        <text x="378" y="228" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">83.6 µs</text>
+      
+        <text x="251" y="266" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Local HTTP Delta (p50)*</text>
+        <rect x="265" y="253" width="316" height="18" rx="3" fill="#64748B"/>
+        <text x="589" y="266" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">8.27 ms</text>
+      
+        <text x="251" y="304" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Local HTTP Delta (p99)*</text>
+        <rect x="265" y="291" width="330" height="18" rx="3" fill="#64748B"/>
+        <text x="603" y="304" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">11.30 ms</text>
+      
+        <text x="251" y="342" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="400">Typical LLM Call (Ref.)</text>
+        <rect x="265" y="329" width="560" height="18" rx="3" fill="#94A3B8"/>
+        <text x="833" y="342" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">~1,500 ms</text>
+      
+  <text x="32" y="382" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">*Local HTTP delta includes live tools/list pre-flight RPC over 127.0.0.1 · Seed 20261222 · sha256:0a3c3e36b34dd0d4…</text>
+</svg>

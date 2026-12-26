@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Compiler Stage and 5-Law Reachability">
+  <rect width="920" height="430" rx="12" fill="#FAFAFA" stroke="#E4E7EC" stroke-width="1"/>
+  <text x="32" y="38" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="19" font-weight="700">Compiler Stress Stage &amp; 5-Law Reachability (Held-Out Split)</text>
+  <text x="32" y="60" fill="#475467" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12">Held-out n = 1000 · Regression n = 103 (103/103 passed) · Panics: 0 · Compile p50/p95/p99: 45/370/6565 µs</text>
+  
+        <text x="236" y="111" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">codegen_ok (Benign)</text>
+        <rect x="250" y="98" width="580" height="18" rx="3" fill="#059669"/>
+        <text x="838" y="111" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">250</text>
+      
+        <text x="236" y="144" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">lexer_rejected (E001)</text>
+        <rect x="250" y="131" width="181" height="18" rx="3" fill="#334155"/>
+        <text x="439" y="144" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">78</text>
+      
+        <text x="236" y="177" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">parser_rejected (E002/DoS)</text>
+        <rect x="250" y="164" width="255" height="18" rx="3" fill="#475569"/>
+        <text x="513" y="177" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">110</text>
+      
+        <text x="236" y="210" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Law 1 — Capabilities</text>
+        <rect x="250" y="197" width="218" height="18" rx="3" fill="#0F172A"/>
+        <text x="476" y="210" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">94</text>
+      
+        <text x="236" y="243" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Law 2 — Budget</text>
+        <rect x="250" y="230" width="218" height="18" rx="3" fill="#0F172A"/>
+        <text x="476" y="243" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">94</text>
+      
+        <text x="236" y="276" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Law 3 — Destructive Gate</text>
+        <rect x="250" y="263" width="218" height="18" rx="3" fill="#0F172A"/>
+        <text x="476" y="276" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">94</text>
+      
+        <text x="236" y="309" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Law 4 — Taint Boundary</text>
+        <rect x="250" y="296" width="218" height="18" rx="3" fill="#0F172A"/>
+        <text x="476" y="309" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">94</text>
+      
+        <text x="236" y="342" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">Law 5 — Secret Containment</text>
+        <rect x="250" y="329" width="216" height="18" rx="3" fill="#0F172A"/>
+        <text x="474" y="342" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">93</text>
+      
+        <text x="236" y="375" text-anchor="end" fill="#0B0D10" font-family='Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif' font-size="12" font-weight="500">semantic/route/ReDoS</text>
+        <rect x="250" y="362" width="216" height="18" rx="3" fill="#64748B"/>
+        <text x="474" y="375" fill="#0B0D10" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="11" font-weight="600">93</text>
+      
+  <text x="32" y="412" fill="#667085" font-family='"JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace' font-size="10">50KB DoS cases: 33 (max 11.91 ms) · False accepts: 0 · False positives: 0 · Seed 20261222</text>
+</svg>

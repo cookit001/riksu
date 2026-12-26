@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
@@ -55,6 +56,7 @@ export interface CompilerInvokeOptions {
 export interface CheckProgramResult {
   readonly ok: boolean;
   readonly rk: string;
+  readonly sourceSha256: string;
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -85,6 +87,7 @@ export interface BuildArtifacts {
 export interface BuildProgramResult {
   readonly ok: boolean;
   readonly rk: string;
+  readonly sourceSha256: string;
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -346,6 +349,7 @@ export function checkProgram(
     assertValidCliStringOption(options.cwd, "cwd", false);
   }
   const rk = emitRk(program);
+  const sourceSha256 = createHash("sha256").update(rk, "utf8").digest("hex");
   const bin = resolveRiksuBin(options?.riksuBin);
   const cwd = options?.cwd ?? process.cwd();
 
@@ -357,6 +361,7 @@ export function checkProgram(
     return {
       ok: res.exitCode === 0,
       rk,
+      sourceSha256,
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,
@@ -385,6 +390,7 @@ export function buildProgram(
     assertValidCliStringOption(options.signingKeyEnv, "signingKeyEnv", true);
   }
   const rk = emitRk(program);
+  const sourceSha256 = createHash("sha256").update(rk, "utf8").digest("hex");
   const bin = resolveRiksuBin(options?.riksuBin);
   const cwd = options?.cwd ?? process.cwd();
   const attest = options?.attest === true;
@@ -421,6 +427,7 @@ export function buildProgram(
       return {
         ok,
         rk,
+        sourceSha256,
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr: res.stderr,
@@ -503,6 +510,7 @@ export function buildProgram(
       return {
         ok: false,
         rk,
+        sourceSha256,
         exitCode: res.exitCode,
         stdout: res.stdout,
         stderr: res.stderr,
@@ -517,6 +525,7 @@ export function buildProgram(
     return {
       ok: true,
       rk,
+      sourceSha256,
       exitCode: res.exitCode,
       stdout: res.stdout,
       stderr: res.stderr,

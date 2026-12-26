@@ -489,9 +489,17 @@ const GENERIC_SECRET_PATTERNS: ReadonlyArray<SecretPatternEntry> = [
     requireLeftBoundary: true,
     keepPrefixGroupCount: 2,
   },
+  // Basic auth credentials (`Basic <base64>`)
+  {
+    regex: /(Basic)([ \t]+)[A-Za-z0-9+/=_-]{12,}/gi,
+    requireLeftBoundary: true,
+    keepPrefixGroupCount: 2,
+  },
 ];
 
 const POTENTIAL_OBFUSCATION_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\uffff]/;
+const POTENTIAL_ENCODED_ESCAPE_RE = /%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|\\\//;
+const BASE64_TOKEN_RE = /[A-Za-z0-9+/]{20,}={0,2}|[A-Za-z0-9_-]{20,}/g;
 
 function isTokenWordChar(code: number): boolean {
   return (
@@ -562,7 +570,10 @@ function isBoundaryOrAdjacentToSecret(
 
 const MAX_SECRET_PREFIX_LEN = 24;
 
-function redactSecretsCore(text: string, secrets: readonly string[]): string {
+function findRedactionSpans(
+  text: string,
+  secrets: readonly string[],
+): Array<[number, number]> {
   let spans: Array<[number, number]> = [];
   for (const secret of secrets) {
     if (secret.length < 6) {
@@ -644,10 +655,16 @@ function redactSecretsCore(text: string, secrets: readonly string[]): string {
     frontier = spans.filter((sp) => !prevEnds.has(sp[1]));
   }
 
+  return spans;
+}
+
+function applyRedactionSpans(
+  text: string,
+  spans: ReadonlyArray<readonly [number, number]>,
+): string {
   if (spans.length === 0) {
     return text;
   }
-
   let out = "";
   let cursor = 0;
   for (let i = 0; i < spans.length; i += 1) {
@@ -660,6 +677,218 @@ function redactSecretsCore(text: string, secrets: readonly string[]): string {
   return out;
 }
 
+function isHexCharCode(code: number): boolean {
+  return (
+    (code >= 0x30 && code <= 0x39) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
+}
+
+function parseHexByte(text: string, idx: number): number {
+  return parseInt(text.slice(idx, idx + 2), 16);
+}
+
+function decodeEscapesWithSpans(text: string): {
+  decoded: string;
+  startMap: number[];
+  endMap: number[];
+} {
+  const parts: string[] = [];
+  const startMap: number[] = [];
+  const endMap: number[] = [];
+  let i = 0;
+
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (
+      code === 0x25 && // '%'
+      i + 2 < text.length &&
+      isHexCharCode(text.charCodeAt(i + 1)) &&
+      isHexCharCode(text.charCodeAt(i + 2))
+    ) {
+      const runStart = i;
+      const bytes: number[] = [];
+      while (
+        i + 2 < text.length &&
+        text.charCodeAt(i) === 0x25 &&
+        isHexCharCode(text.charCodeAt(i + 1)) &&
+        isHexCharCode(text.charCodeAt(i + 2))
+      ) {
+        bytes.push(parseHexByte(text, i + 1));
+        i += 3;
+      }
+      const chunk = Buffer.from(bytes).toString("utf8");
+      parts.push(chunk);
+      for (let k = 0; k < chunk.length; k += 1) {
+        startMap.push(runStart);
+        endMap.push(i);
+      }
+      continue;
+    }
+
+    if (
+      code === 0x5c && // '\'
+      i + 5 < text.length &&
+      text.charCodeAt(i + 1) === 0x75 && // 'u'
+      isHexCharCode(text.charCodeAt(i + 2)) &&
+      isHexCharCode(text.charCodeAt(i + 3)) &&
+      isHexCharCode(text.charCodeAt(i + 4)) &&
+      isHexCharCode(text.charCodeAt(i + 5))
+    ) {
+      const unit = parseInt(text.slice(i + 2, i + 6), 16);
+      let decodedChar = String.fromCharCode(unit);
+      let consumed = 6;
+      if (
+        unit >= 0xd800 &&
+        unit <= 0xdbff &&
+        i + 11 < text.length &&
+        text.charCodeAt(i + 6) === 0x5c &&
+        text.charCodeAt(i + 7) === 0x75 &&
+        isHexCharCode(text.charCodeAt(i + 8)) &&
+        isHexCharCode(text.charCodeAt(i + 9)) &&
+        isHexCharCode(text.charCodeAt(i + 10)) &&
+        isHexCharCode(text.charCodeAt(i + 11))
+      ) {
+        const low = parseInt(text.slice(i + 8, i + 12), 16);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          decodedChar += String.fromCharCode(low);
+          consumed = 12;
+        }
+      }
+      parts.push(decodedChar);
+      for (let k = 0; k < decodedChar.length; k += 1) {
+        startMap.push(i);
+        endMap.push(i + consumed);
+      }
+      i += consumed;
+      continue;
+    }
+
+    if (code === 0x5c && i + 1 < text.length && text.charCodeAt(i + 1) === 0x2f) {
+      parts.push("/");
+      startMap.push(i);
+      endMap.push(i + 2);
+      i += 2;
+      continue;
+    }
+
+    parts.push(text[i]!);
+    startMap.push(i);
+    endMap.push(i + 1);
+    i += 1;
+  }
+
+  return { decoded: parts.join(""), startMap, endMap };
+}
+
+function expandEncodedSecrets(secrets: readonly string[]): string[] {
+  if (secrets.length === 0) {
+    return [];
+  }
+  const expanded = new Set<string>();
+  const addIfValid = (val: string): void => {
+    if (val.length >= 6) {
+      expanded.add(val);
+    }
+  };
+  for (const secret of secrets) {
+    if (secret.length < 6) {
+      continue;
+    }
+    addIfValid(secret);
+    const normSecret = POTENTIAL_OBFUSCATION_RE.test(secret)
+      ? stripUnsafeTextChars(secret)
+      : secret;
+    addIfValid(normSecret);
+    try {
+      addIfValid(encodeURIComponent(secret));
+      if (normSecret !== secret) {
+        addIfValid(encodeURIComponent(normSecret));
+      }
+    } catch {
+      // Ignore malformed lone surrogates in caller-provided secret strings
+    }
+    const jsonEscaped = JSON.stringify(secret).slice(1, -1);
+    addIfValid(jsonEscaped);
+    const b64 = Buffer.from(secret, "utf8").toString("base64").replace(/=+$/, "");
+    addIfValid(b64);
+    addIfValid(b64.replace(/\+/g, "-").replace(/\//g, "_"));
+    if (secret.length >= 12) {
+      for (const pad of [1, 2]) {
+        const shifted = Buffer.from(`${"x".repeat(pad)}${secret}`, "utf8")
+          .toString("base64")
+          .replace(/=+$/, "");
+        const trimmedHead = shifted.slice(4);
+        const alignedLen = Math.floor(trimmedHead.length / 4) * 4;
+        const inner = trimmedHead.slice(0, alignedLen);
+        addIfValid(inner);
+        addIfValid(inner.replace(/\+/g, "-").replace(/\//g, "_"));
+      }
+    }
+  }
+  return Array.from(expanded);
+}
+
+function findEncodedRedactionSpans(
+  text: string,
+  expandedSecrets: readonly string[],
+): Array<[number, number]> {
+  const additions: Array<[number, number]> = [];
+
+  if (POTENTIAL_ENCODED_ESCAPE_RE.test(text)) {
+    const { decoded, startMap, endMap } = decodeEscapesWithSpans(text);
+    if (decoded !== text) {
+      const innerSpans = findRedactionSpans(decoded, expandedSecrets);
+      for (const [dStart, dEnd] of innerSpans) {
+        if (dEnd > dStart && dStart < startMap.length && dEnd - 1 < endMap.length) {
+          additions.push([startMap[dStart]!, endMap[dEnd - 1]!]);
+        }
+      }
+    }
+  }
+
+  BASE64_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BASE64_TOKEN_RE.exec(text)) !== null) {
+    const rawToken = match[0];
+    if (rawToken.length < 20) {
+      continue;
+    }
+    const normalized = rawToken.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+    let matchedSecret = false;
+    for (let offset = 0; offset < 3 && !matchedSecret; offset += 1) {
+      const sliced = offset === 0 ? normalized : normalized.slice(offset);
+      if (sliced.length < 16) {
+        continue;
+      }
+      const padLen = (4 - (sliced.length % 4)) % 4;
+      const padded = `${sliced}${"=".repeat(padLen)}`;
+      let decoded: string;
+      try {
+        decoded = Buffer.from(padded, "base64").toString("utf8");
+      } catch {
+        continue;
+      }
+      if (decoded.length >= 6 && findRedactionSpans(decoded, expandedSecrets).length > 0) {
+        matchedSecret = true;
+      }
+    }
+    if (matchedSecret) {
+      additions.push([match.index, match.index + rawToken.length]);
+    }
+  }
+
+  return additions;
+}
+
+function redactSecretsCore(text: string, secrets: readonly string[]): string {
+  const spans = findRedactionSpans(text, secrets);
+  const encodedAdditions = findEncodedRedactionSpans(text, secrets);
+  const merged = encodedAdditions.length > 0 ? mergeSpans(spans.concat(encodedAdditions)) : spans;
+  return applyRedactionSpans(text, merged);
+}
+
 /**
  * Replaces every occurrence of explicit secret strings in `secrets` AND linear-time,
  * prefix-anchored credential token patterns across AI/LLM (Google AI Studio `AQ.` / `AIza` /
@@ -667,13 +896,13 @@ function redactSecretsCore(text: string, secrets: readonly string[]): string {
  * Fireworks, ElevenLabs), cloud/infra (AWS, Supabase, DigitalOcean, Databricks, Doppler,
  * Grafana, OpenShift `sha256~`, Cloudflare), payments (Stripe/Paystack, Square, Shopify),
  * VCS/packages (GitHub, GitLab, npm, PyPI, crates.io), comms/SaaS (Slack, SendGrid, Resend,
- * Twilio, Linear, Notion, Postman, Telegram), PEM private keys, Bearer tokens, and JWTs
+ * Twilio, Linear, Notion, Postman, Telegram), PEM private keys, Bearer/Basic auth, and JWTs
  * with `"[REDACTED]"`, using span-merged boundary checks so adjacent concatenated secrets
  * are all redacted without false positives on benign text.
  *
  * Also evaluates a de-obfuscated view (NFKC + full ECMA-48 ANSI/control-string stripping +
- * zero-width/BiDi stripping) whenever non-ASCII or control characters are present so
- * obfuscated secrets cannot slip through while benign non-secret Unicode stays intact.
+ * zero-width/BiDi stripping) and span-mapped URL/JSON/Base64-decoded views so obfuscated or
+ * encoded secrets cannot slip through while benign non-secret Unicode stays intact.
  *
  * `GENERIC_SECRET_PATTERNS` is defense-in-depth backing Law 5's compile-time `Secret<T>` containment.
  */
@@ -681,34 +910,16 @@ export function scrubSecretStrings(text: string, secrets: readonly string[] = []
   if (!text) {
     return text;
   }
+  const effectiveSecrets = secrets.length > 0 ? expandEncodedSecrets(secrets) : secrets;
   if (!POTENTIAL_OBFUSCATION_RE.test(text)) {
-    return redactSecretsCore(text, secrets);
+    return redactSecretsCore(text, effectiveSecrets);
   }
   const deobfuscated = stripUnsafeTextChars(text);
-  let effectiveSecrets: readonly string[] = secrets;
-  if (secrets.length > 0) {
-    let expanded: string[] | null = null;
-    for (const secret of secrets) {
-      if (secret.length < 6) {
-        continue;
-      }
-      const normSecret = stripUnsafeTextChars(secret);
-      if (normSecret !== secret && normSecret.length >= 6) {
-        if (!expanded) {
-          expanded = [...secrets];
-        }
-        expanded.push(normSecret);
-      }
-    }
-    if (expanded) {
-      effectiveSecrets = expanded;
-    }
-  }
   const redactedDeobf = redactSecretsCore(deobfuscated, effectiveSecrets);
   if (redactedDeobf !== deobfuscated) {
     return redactedDeobf;
   }
-  return redactSecretsCore(text, secrets);
+  return redactSecretsCore(text, effectiveSecrets);
 }
 
 /**
@@ -891,6 +1102,36 @@ export function scrubSecretsDeep(
     }
     seen.add(value);
     const out = value.map((item) => scrubSecretsDeep(item, secrets, seen));
+    seen.delete(value);
+    return out;
+  }
+  if (value instanceof Error) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out: Record<string, unknown> = {
+      name: scrubSecretStrings(value.name, secrets),
+      message: scrubSecretStrings(value.message, secrets),
+    };
+    if (typeof value.stack === "string") {
+      out.stack = scrubSecretStrings(value.stack, secrets);
+    }
+    if ("cause" in value && (value as { cause?: unknown }).cause !== undefined) {
+      out.cause = scrubSecretsDeep((value as { cause?: unknown }).cause, secrets, seen);
+    }
+    const src = value as unknown as Record<string, unknown>;
+    for (const key of Object.keys(src)) {
+      if (FORBIDDEN_PROTO_IDS.has(key)) {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: scrubSecretsDeep(src[key], secrets, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
     seen.delete(value);
     return out;
   }

@@ -1,3 +1,4 @@
 [workspace]
-members = ["compiler"]
+members = ["compiler", "tools/riksu-stress"]
+default-members = ["compiler"]
 resolver = "2"

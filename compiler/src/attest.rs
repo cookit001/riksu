@@ -47,6 +47,7 @@ pub struct AttestResult {
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
     pub payload_sha256: String,
+    pub source_sha256: String,
     pub signed: bool,
     pub signature_mode: String,
     pub verified_artifacts: usize,
@@ -818,6 +819,7 @@ pub fn verify_attestation(
     ];
 
     let mut verified_artifacts = 0usize;
+    let mut verified_source_sha256 = String::new();
     for (path_key, hash_key, label, allow_parent_escape) in required_artifacts {
         let (p_val, p_span) = get_obj_field(artifacts_obj, path_key, &file_label, *artifacts_span)
             .map_err(|d| vec![d])?;
@@ -838,6 +840,9 @@ pub fn verify_attestation(
             *p_span,
         )
         .map_err(|d| vec![d])?;
+        if hash_key == "sourceSha256" {
+            verified_source_sha256 = h_str.to_string();
+        }
         verified_artifacts += 1;
     }
 
@@ -874,11 +879,183 @@ pub fn verify_attestation(
 
     Ok(VerifyReport {
         payload_sha256: actual_payload_sha,
+        source_sha256: verified_source_sha256,
         signed: is_signed,
         signature_mode,
         verified_artifacts,
         agent_count,
     })
+}
+
+/// Verifies an attestation bundle's structural integrity, canonical `payloadSha256`,
+/// and on-disk artifact hashes strictly to extract a trusted `sourceSha256` for
+/// cross-checking a `.rktrace` policy pin (without requiring the attestation itself
+/// to share the `.rktrace` HMAC key). Any error is normalized to `ERR_REPLAY` (`E007`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_attestation_for_trace(
+    attest_path: &Path,
+    allow_absolute_paths: bool,
+) -> Result<String, Vec<Diagnostic>> {
+    let file_label = attest_path.to_string_lossy().to_string();
+    let map_err_e007 = |errs: Vec<Diagnostic>| -> Vec<Diagnostic> {
+        errs.into_iter()
+            .map(|mut d| {
+                d.code = crate::diagnostics::ERR_REPLAY.to_string();
+                d
+            })
+            .collect()
+    };
+    let raw = read_file_bounded_utf8(
+        attest_path,
+        MAX_JSON_FILE_BYTES,
+        "attestation",
+        crate::diagnostics::ERR_REPLAY,
+    )
+    .map_err(|d| vec![d])?;
+
+    let (root_val, root_span) =
+        parse_json(&file_label, &raw, crate::diagnostics::ERR_REPLAY).map_err(|d| vec![d])?;
+    let root_obj = match root_val {
+        JsonVal::Object(m) => m,
+        _ => {
+            return Err(vec![Diagnostic::error(
+                crate::diagnostics::ERR_REPLAY,
+                "attestation root must be a JSON object",
+                &file_label,
+                root_span,
+            )]);
+        }
+    };
+
+    let (ver_val, ver_span) =
+        get_obj_field(&root_obj, "attestationVersion", &file_label, root_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+    match ver_val {
+        JsonVal::Number(n) if *n == ATTESTATION_VERSION as f64 => {}
+        _ => {
+            return Err(vec![Diagnostic::error(
+                crate::diagnostics::ERR_REPLAY,
+                "unsupported or invalid `attestationVersion` (expected 1)",
+                &file_label,
+                *ver_span,
+            )]);
+        }
+    }
+
+    let (comp_val, comp_span) =
+        get_obj_field(&root_obj, "compilerVersion", &file_label, root_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+    let _ = expect_str(comp_val, *comp_span, "compilerVersion", &file_label)
+        .map_err(|d| map_err_e007(vec![d]))?;
+
+    let (artifacts_val, artifacts_span) =
+        get_obj_field(&root_obj, "artifacts", &file_label, root_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+    let artifacts_obj = match artifacts_val {
+        JsonVal::Object(m) => m,
+        _ => {
+            return Err(vec![Diagnostic::error(
+                crate::diagnostics::ERR_REPLAY,
+                "`artifacts` must be a JSON object",
+                &file_label,
+                *artifacts_span,
+            )]);
+        }
+    };
+
+    let (proofs_val, _) = get_obj_field(&root_obj, "proofs", &file_label, root_span)
+        .map_err(|d| map_err_e007(vec![d]))?;
+    let (integrity_val, integrity_span) =
+        get_obj_field(&root_obj, "integrity", &file_label, root_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+    let integrity_obj = match integrity_val {
+        JsonVal::Object(m) => m,
+        _ => {
+            return Err(vec![Diagnostic::error(
+                crate::diagnostics::ERR_REPLAY,
+                "`integrity` must be a JSON object",
+                &file_label,
+                *integrity_span,
+            )]);
+        }
+    };
+
+    let payload_val = JsonVal::obj(vec![
+        ("attestationVersion", ver_val.clone()),
+        ("compilerVersion", comp_val.clone()),
+        ("artifacts", artifacts_val.clone()),
+        ("proofs", proofs_val.clone()),
+    ]);
+    let canonical_payload = canonical_json(&payload_val);
+    let actual_payload_sha = sha256_hex(canonical_payload.as_bytes());
+    let (rec_payload_val, rec_payload_span) =
+        get_obj_field(integrity_obj, "payloadSha256", &file_label, *integrity_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+    let rec_payload_sha = expect_str(
+        rec_payload_val,
+        *rec_payload_span,
+        "integrity.payloadSha256",
+        &file_label,
+    )
+    .map_err(|d| map_err_e007(vec![d]))?;
+    if !constant_time_eq_bytes(actual_payload_sha.as_bytes(), rec_payload_sha.as_bytes()) {
+        return Err(vec![Diagnostic::error(
+            crate::diagnostics::ERR_REPLAY,
+            format!(
+                "attestation payload tampered: `payloadSha256` mismatch (expected {}, got {})",
+                rec_payload_sha, actual_payload_sha
+            ),
+            &file_label,
+            *rec_payload_span,
+        )]);
+    }
+
+    let base_dir = attest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let required_artifacts = [
+        ("sourcePath", "sourceSha256", "source file", true),
+        ("typescriptPath", "compiledTsSha256", "compiled TypeScript", false),
+        ("manifestPath", "manifestSha256", "A2A manifest", false),
+    ];
+    let mut source_sha = String::new();
+    for (path_key, hash_key, label, allow_parent_escape) in required_artifacts {
+        let (p_val, p_span) = get_obj_field(artifacts_obj, path_key, &file_label, *artifacts_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+        let p_str = expect_str(p_val, *p_span, path_key, &file_label)
+            .map_err(|d| map_err_e007(vec![d]))?;
+        let (h_val, h_span) = get_obj_field(artifacts_obj, hash_key, &file_label, *artifacts_span)
+            .map_err(|d| map_err_e007(vec![d]))?;
+        let h_str = expect_str(h_val, *h_span, hash_key, &file_label)
+            .map_err(|d| map_err_e007(vec![d]))?;
+
+        verify_artifact_hash(
+            base_dir,
+            p_str,
+            h_str,
+            label,
+            allow_absolute_paths,
+            allow_parent_escape,
+            &file_label,
+            *p_span,
+        )
+        .map_err(|d| map_err_e007(vec![d]))?;
+        if hash_key == "sourceSha256" {
+            if h_str.len() != 64 || !h_str.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return Err(vec![Diagnostic::error(
+                    crate::diagnostics::ERR_REPLAY,
+                    "attestation `artifacts.sourceSha256` must be a 64-character lowercase hex string",
+                    &file_label,
+                    *h_span,
+                )]);
+            }
+            source_sha = h_str.to_string();
+        }
+    }
+
+    Ok(source_sha)
 }
 
 #[cfg(test)]

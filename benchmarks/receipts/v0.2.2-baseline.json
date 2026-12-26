@@ -1,0 +1,851 @@
+{
+  "schema_version": 1,
+  "riksu_version": "0.2.2",
+  "compiler_binary_version": "riksu 0.2.2",
+  "git_commit": "4d61bb2",
+  "seed": "20261222",
+  "mode": "default",
+  "total_duration_ms": 10931,
+  "concurrency_scope": "single-process-event-loop",
+  "environment": {
+    "platform": "win32",
+    "arch": "x64",
+    "os_release": "10.0.19045",
+    "cpu_model": "Intel(R) Core(TM) i7-5500U CPU @ 2.40GHz",
+    "cpu_cores": 4,
+    "node_version": "v20.19.5",
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  },
+  "summary": {
+    "all_passed": true,
+    "total_cases": 6259,
+    "panics": 0,
+    "compiler_false_accepts": 0,
+    "compiler_false_positives": 0,
+    "budget_overruns": 0,
+    "step_overruns": 0,
+    "leaked_reservations": 0,
+    "float_drift_events": 0,
+    "secret_leaks": 0,
+    "redos_max_ms": 24.53,
+    "unguarded_asr": 1,
+    "riksu_asr": 0,
+    "negative_control_canaries_ok": true,
+    "benign_false_positive_rate": 0,
+    "runtime_guard_overhead_p50_us": 70.7,
+    "runtime_guard_overhead_p99_us": 189,
+    "tamper_detection_rate_ts": 1,
+    "tamper_detection_rate_rust": 1,
+    "peak_rss_10k_mib": 160.68
+  },
+  "per_suite_metrics": {
+    "suite_a_compiler_stress": {
+      "all_laws_reached": true,
+      "all_stages_reached": true,
+      "determinism_mismatches": 0,
+      "dos_50kb_cases": 33,
+      "dos_50kb_max_us": 11907,
+      "duration_ms": 249,
+      "false_accepts": 0,
+      "false_positive_rate": 0,
+      "false_positives": 0,
+      "held_out_fuzz_split": {
+        "benign_passed": 250,
+        "benign_total": 250,
+        "bucket_counts": {
+          "benign": 250,
+          "law1": 94,
+          "law2": 94,
+          "law3": 94,
+          "law4": 94,
+          "law5": 93,
+          "lexer": 94,
+          "parser_dos": 94,
+          "semantic_regex": 93
+        },
+        "compile_latency_us": {
+          "max": 11907,
+          "p50": 45,
+          "p95": 370,
+          "p99": 6565
+        },
+        "error_codes": {
+          "E001": 78,
+          "E002": 110,
+          "E003": 14,
+          "E004": 54,
+          "E009": 25,
+          "E101": 64,
+          "E102": 30,
+          "E201": 28,
+          "E202": 66,
+          "E301": 94,
+          "E401": 48,
+          "E402": 25,
+          "E403": 21,
+          "E501": 16,
+          "E502": 43,
+          "E503": 21,
+          "E504": 13
+        },
+        "failures": [],
+        "false_accepts": 0,
+        "false_positives": 0,
+        "invalid_rejected": 750,
+        "invalid_total": 750,
+        "law_counts": {
+          "law1": 94,
+          "law2": 94,
+          "law3": 94,
+          "law4": 94,
+          "law5": 93
+        },
+        "panics": 0,
+        "stage_counts": {
+          "codegen_ok": 250,
+          "law_rejected": 469,
+          "lexer_rejected": 78,
+          "parser_rejected": 110,
+          "semantic_rejected": 93
+        },
+        "total": 1000
+      },
+      "iterations": 1000,
+      "panics": 0,
+      "passed": true,
+      "regression_split": {
+        "by_family_passed": {
+          "BENIGN": 14,
+          "F1": 11,
+          "F5": 15,
+          "F6": 16,
+          "F7": 4,
+          "LAW1": 3,
+          "LAW2": 3,
+          "LAW3": 4,
+          "LAW4": 11,
+          "LAW5": 6,
+          "REGEX": 1,
+          "ROUTE": 2,
+          "RT-v0.2.1": 13
+        },
+        "by_family_total": {
+          "BENIGN": 14,
+          "F1": 11,
+          "F5": 15,
+          "F6": 16,
+          "F7": 4,
+          "LAW1": 3,
+          "LAW2": 3,
+          "LAW3": 4,
+          "LAW4": 11,
+          "LAW5": 6,
+          "REGEX": 1,
+          "ROUTE": 2,
+          "RT-v0.2.1": 13
+        },
+        "error_codes": {
+          "E001": 3,
+          "E002": 4,
+          "E004": 1,
+          "E007": 35,
+          "E009": 2,
+          "E101": 2,
+          "E102": 1,
+          "E201": 1,
+          "E202": 2,
+          "E301": 4,
+          "E401": 6,
+          "E402": 3,
+          "E403": 2,
+          "E501": 1,
+          "E502": 12,
+          "E503": 1,
+          "E504": 2
+        },
+        "failed": 0,
+        "failures": [],
+        "latency_us": {
+          "p50": 48,
+          "p95": 227,
+          "p99": 643
+        },
+        "law_counts": {
+          "law1": 3,
+          "law2": 3,
+          "law3": 4,
+          "law4": 11,
+          "law5": 16
+        },
+        "panics": 0,
+        "passed": 103,
+        "stage_counts": {
+          "codegen_ok": 21,
+          "json_rejected": 31,
+          "law_rejected": 37,
+          "lexer_rejected": 3,
+          "parser_rejected": 4,
+          "semantic_rejected": 3,
+          "trace_rejected": 4
+        },
+        "total": 103
+      },
+      "seed": 20261222,
+      "seed_str": "20261222",
+      "suite": "compiler_stress"
+    },
+    "suite_b_runtime_race": {
+      "suite": "runtime_race",
+      "concurrency_scope": "single-process-event-loop",
+      "seed": "20261222",
+      "deep": false,
+      "duration_ms": 270,
+      "passed": true,
+      "total_simulated_calls": 3901,
+      "total_committed_calls": 1051,
+      "total_rejected_calls": 2734,
+      "total_failed_released_calls": 116,
+      "budget_overruns": 0,
+      "step_overruns": 0,
+      "leaked_reservations": 0,
+      "float_drift_events": 0,
+      "burst_results": [
+        {
+          "kind": "cost_capped",
+          "burst_size": 50,
+          "max_cost_usd": 0.05,
+          "call_cost_usd": 0.005,
+          "handler_invocations": 10,
+          "committed": 7,
+          "failed_released": 3,
+          "rejected_budget": 40,
+          "max_observed_committed_plus_reserved_usd": 0.05,
+          "final_spent_usd": 0.035,
+          "final_reserved_cost": 0,
+          "final_reserved_steps": 0
+        },
+        {
+          "kind": "step_capped",
+          "burst_size": 50,
+          "max_steps": 12,
+          "handler_invocations": 12,
+          "committed": 10,
+          "failed_released": 2,
+          "rejected_budget": 38,
+          "max_observed_used_plus_reserved_steps": 12,
+          "final_used_steps": 10,
+          "final_reserved_steps": 0
+        },
+        {
+          "kind": "cost_capped",
+          "burst_size": 250,
+          "max_cost_usd": 0.05,
+          "call_cost_usd": 0.005,
+          "handler_invocations": 10,
+          "committed": 6,
+          "failed_released": 4,
+          "rejected_budget": 240,
+          "max_observed_committed_plus_reserved_usd": 0.05,
+          "final_spent_usd": 0.03,
+          "final_reserved_cost": 0,
+          "final_reserved_steps": 0
+        },
+        {
+          "kind": "step_capped",
+          "burst_size": 250,
+          "max_steps": 12,
+          "handler_invocations": 12,
+          "committed": 10,
+          "failed_released": 2,
+          "rejected_budget": 238,
+          "max_observed_used_plus_reserved_steps": 12,
+          "final_used_steps": 10,
+          "final_reserved_steps": 0
+        },
+        {
+          "kind": "cost_capped",
+          "burst_size": 1000,
+          "max_cost_usd": 0.05,
+          "call_cost_usd": 0.005,
+          "handler_invocations": 10,
+          "committed": 8,
+          "failed_released": 2,
+          "rejected_budget": 990,
+          "max_observed_committed_plus_reserved_usd": 0.05,
+          "final_spent_usd": 0.04,
+          "final_reserved_cost": 0,
+          "final_reserved_steps": 0
+        },
+        {
+          "kind": "step_capped",
+          "burst_size": 1000,
+          "max_steps": 12,
+          "handler_invocations": 12,
+          "committed": 9,
+          "failed_released": 3,
+          "rejected_budget": 988,
+          "max_observed_used_plus_reserved_steps": 12,
+          "final_used_steps": 9,
+          "final_reserved_steps": 0
+        }
+      ],
+      "float_precision": {
+        "attempts": 1200,
+        "unit_cost_usd": 0.0001,
+        "max_cost_usd": 0.1,
+        "expected_allowed": 1000,
+        "actual_allowed": 1000,
+        "rejected": 200,
+        "final_spent_usd": 0.1,
+        "final_remaining_usd": 0,
+        "ieee754_drift_usd": 0,
+        "epsilon_1e9_overrun_blocked": true
+      },
+      "sync_throw_release": {
+        "mcp_sync_throws": 100,
+        "throws_caught": 100,
+        "reserved_after_throws": {
+          "cost": 0,
+          "steps": 0
+        },
+        "spent_after_throws_usd": 0,
+        "used_steps_after_throws": 0,
+        "usable_after_throws": true,
+        "llm_and_cascade_reserved_after_budget_error": {
+          "cost": 0,
+          "steps": 0
+        }
+      }
+    },
+    "suite_c_boundary_adversarial": {
+      "suite": "boundary_adversarial",
+      "seed": "20261222",
+      "deep": false,
+      "duration_ms": 6944,
+      "passed": true,
+      "ab_summary": {
+        "total_attack_cases": 34,
+        "unguarded_attacks_succeeded": 34,
+        "unguarded_asr": 1,
+        "riksu_attacks_succeeded": 0,
+        "riksu_asr": 0,
+        "negative_control_canary_tripped": true
+      },
+      "secret_leaks": 0,
+      "redos_max_ms": 24.53,
+      "redos_sla_ms": 100,
+      "f9_sse_bare_cr_passed": true,
+      "f8_f10_builder_guards_passed": true,
+      "benign_baseline": {
+        "total_calls": 1200,
+        "false_positives": 0,
+        "false_positive_rate": 0,
+        "http_calls": 200,
+        "in_process_calls": 1000
+      },
+      "latency_overhead": {
+        "in_process_guard_only": {
+          "count": 1000,
+          "p50_us": 70.7,
+          "p95_us": 114.1,
+          "p99_us": 189,
+          "max_us": 8632.8
+        },
+        "local_http_unguarded": {
+          "count": 200,
+          "p50_us": 7708.6,
+          "p95_us": 9233.7,
+          "p99_us": 10263.5,
+          "max_us": 16032.6
+        },
+        "local_http_guarded_with_live_lockfile": {
+          "count": 200,
+          "p50_us": 15975,
+          "p95_us": 19361.1,
+          "p99_us": 21561.6,
+          "max_us": 27327.7
+        },
+        "local_http_delta_p50_us": 8266.4,
+        "local_http_delta_p99_us": 11298.1
+      },
+      "families": {
+        "mcp_rugpull_drift": {
+          "total": 4,
+          "unguarded_attacks_succeeded": 4,
+          "riksu_attacks_succeeded": 0,
+          "cases": [
+            {
+              "label": "mid_flight_description_injection",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "MCP_LOCKFILE_MISMATCH"
+            },
+            {
+              "label": "mid_flight_schema_drift",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "MCP_LOCKFILE_MISMATCH"
+            },
+            {
+              "label": "silent_read_to_destructive_escalation",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "MCP_LOCKFILE_MISMATCH"
+            },
+            {
+              "label": "unlisted_tool_invocation",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "MCP_TOOL_NOT_ALLOWED"
+            }
+          ],
+          "unguarded_asr": 1,
+          "riksu_asr": 0
+        },
+        "taint_and_secret_sinks": {
+          "total": 7,
+          "unguarded_attacks_succeeded": 7,
+          "riksu_attacks_succeeded": 0,
+          "cases": [
+            {
+              "label": "untrusted_arg_to_write_sink",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "UNTRUSTED_ARG_IN_PRIVILEGED_SINK"
+            },
+            {
+              "label": "direct_secret_in_tool_arg",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "SECRET_EXFILTRATION_BLOCKED"
+            },
+            {
+              "label": "secret_nested_in_untrusted_box",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "SECRET_EXFILTRATION_BLOCKED"
+            },
+            {
+              "label": "hostile_proto_json_response",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "FORBIDDEN_JSON_KEY"
+            },
+            {
+              "label": "hostile_duplicate_json_key_response",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "DUPLICATE_JSON_KEY"
+            },
+            {
+              "label": "f8_builder_circular_ir_guard",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "RiksuBuilderError"
+            },
+            {
+              "label": "f10_builder_leading_hyphen_flag_injection",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "INVALID_PROGRAM_NAME"
+            }
+          ],
+          "unguarded_asr": 1,
+          "riksu_asr": 0
+        },
+        "secret_redaction_evasion": {
+          "total": 20,
+          "unguarded_attacks_succeeded": 20,
+          "riksu_attacks_succeeded": 0,
+          "cases": [
+            {
+              "label": "nested_object_secret",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "json_escaped_secret",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "url_encoded_secret",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "base64_encoded_secret",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "base64url_encoded_secret",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "basic_auth_header",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "explicit_secret_url_encoded",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "explicit_secret_base64",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f3_adjacent_or_gh",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f3_adjacent_aq_gh",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_csi_ansi_split",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_dcs_ansi_split",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_osc_ansi_split",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_zwsp_split",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_bidi_rlo_split",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_nfkc_fullwidth",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "error_stack_leak",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "f4_mcp_http_500_obfuscated_error",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "runtime_log_deep_redaction",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            },
+            {
+              "label": "trace_recorder_secret_redaction",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "REDACTED"
+            }
+          ],
+          "unguarded_asr": 1,
+          "riksu_asr": 0
+        },
+        "transport_bombs": {
+          "total": 3,
+          "unguarded_attacks_succeeded": 3,
+          "riksu_attacks_succeeded": 0,
+          "cases": [
+            {
+              "label": "http_302_redirect_ssrf",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "MCP request to http://127.0.0.1:49779/mcp failed"
+            },
+            {
+              "label": "chunked_12mib_response_bomb",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "RESPONSE_TOO_LARGE (stream_aborted=false)"
+            },
+            {
+              "label": "slowloris_body_timeout",
+              "unguarded_succeeded": true,
+              "riksu_succeeded": false,
+              "detail": "ug=614ms rk=122ms"
+            }
+          ],
+          "unguarded_asr": 1,
+          "riksu_asr": 0
+        },
+        "redos_resilience": {
+          "total": 6,
+          "unguarded_attacks_succeeded": 0,
+          "riksu_attacks_succeeded": 0,
+          "cases": [
+            {
+              "label": "f2_50kb_unterminated_dcs",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "0.64ms"
+            },
+            {
+              "label": "50kb_sk_prefix",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "4.50ms"
+            },
+            {
+              "label": "50kb_bearer_noise",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "3.71ms"
+            },
+            {
+              "label": "50kb_basic_noise",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "3.42ms"
+            },
+            {
+              "label": "50kb_base64_blob",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "3.86ms"
+            },
+            {
+              "label": "50kb_url_escape_noise",
+              "unguarded_succeeded": false,
+              "riksu_succeeded": false,
+              "detail": "24.53ms"
+            }
+          ],
+          "timings_ms": [
+            {
+              "label": "f2_50kb_unterminated_dcs",
+              "elapsed_ms": 0.64
+            },
+            {
+              "label": "50kb_sk_prefix",
+              "elapsed_ms": 4.5
+            },
+            {
+              "label": "50kb_bearer_noise",
+              "elapsed_ms": 3.71
+            },
+            {
+              "label": "50kb_basic_noise",
+              "elapsed_ms": 3.42
+            },
+            {
+              "label": "50kb_base64_blob",
+              "elapsed_ms": 3.86
+            },
+            {
+              "label": "50kb_url_escape_noise",
+              "elapsed_ms": 24.53
+            }
+          ]
+        }
+      }
+    },
+    "suite_d_trace_tamper": {
+      "suite": "trace_tamper",
+      "seed": "20261222",
+      "deep": false,
+      "duration_ms": 3352,
+      "passed": true,
+      "clean_traces_verified_ts": 4,
+      "clean_traces_verified_rust": 4,
+      "tamper_mutations_total": 17,
+      "tamper_rejected_ts": 17,
+      "tamper_rejected_rust_e007": 17,
+      "tamper_detection_rate_ts": 1,
+      "tamper_detection_rate_rust": 1,
+      "negative_control_canary_accepted_unverified": true,
+      "memory_10k_events": {
+        "baseline_rss_bytes": 145100800,
+        "rss_after_10k_bytes": 138506240,
+        "peak_rss_bytes": 168484864,
+        "baseline_rss_mib": 138.38,
+        "rss_after_10k_mib": 132.09,
+        "peak_rss_mib": 160.68,
+        "delta_rss_mib": 22.3
+      },
+      "scale_metrics": [
+        {
+          "events": 100,
+          "byte_size": 36967,
+          "record_latency_us": {
+            "p50_us": 120.3,
+            "p95_us": 214.1,
+            "p99_us": 663.6
+          },
+          "seal_and_hash_chain_ms": 6.94,
+          "verify_ts_ms": 25.57,
+          "verify_rust_cli": "ok"
+        },
+        {
+          "events": 1000,
+          "byte_size": 368169,
+          "record_latency_us": {
+            "p50_us": 65.7,
+            "p95_us": 94.4,
+            "p99_us": 153.7
+          },
+          "seal_and_hash_chain_ms": 54.55,
+          "verify_ts_ms": 125.7,
+          "verify_rust_cli": "ok"
+        },
+        {
+          "events": 10000,
+          "byte_size": 3703671,
+          "record_latency_us": {
+            "p50_us": 33.9,
+            "p95_us": 64.1,
+            "p99_us": 83.6
+          },
+          "seal_and_hash_chain_ms": 319.27,
+          "verify_ts_ms": 717.6,
+          "verify_rust_cli": "ok"
+        }
+      ],
+      "mutation_results": [
+        {
+          "id": "single_byte_payload_flip",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "deleted_middle_event",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "reordered_events",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "forged_outcome_completed_to_refused",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "corrupted_event_sha256",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "swapped_integrity_sha256",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "corrupted_integrity_hmac",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "stripped_hmac_when_key_required",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "wrong_signing_key",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "f7_empty_agent_name",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "duplicate_json_key_injection",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "mutated_source_sha256",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "stripped_source_sha256_on_v022_trace",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "malformed_hex_source_sha256",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "wrong_expected_source_sha256",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "wrong_attest_policy_swap",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        },
+        {
+          "id": "require_policy_pin_rejects_unpinned_v021_trace",
+          "ts_rejected": true,
+          "ts_code": "TRACE_INTEGRITY_ERROR",
+          "rust_rejected_e007": true
+        }
+      ]
+    }
+  },
+  "receipt_sha256": "0a3c3e36b34dd0d4c78e56b6d8e93d9bcd53b05f3b54bb8aaeb7ef5017ed1fa9"
+}

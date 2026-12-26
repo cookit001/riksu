@@ -45,6 +45,7 @@ export interface ManifestAgent {
 export interface AgentManifest {
   schemaVersion: string;
   source?: string;
+  sourceSha256?: string;
   agents: ManifestAgent[];
 }
 
@@ -1075,6 +1076,11 @@ async function main(): Promise<void> {
     ? new BudgetGuard(agentMeta.budget.max_cost, agentMeta.budget.max_steps)
     : new BudgetGuard(1.0, 20);
 
+  const traceSourceSha256 =
+    typeof manifest?.sourceSha256 === "string" && /^[0-9a-f]{64}$/.test(manifest.sourceSha256)
+      ? manifest.sourceSha256
+      : undefined;
+
   const traceRecorder = cli.tracePath
     ? new TraceRecorder({
         agentName,
@@ -1083,6 +1089,7 @@ async function main(): Promise<void> {
           : agentMeta?.modelRoute && agentMeta.modelRoute.length > 0
             ? "cascade"
             : (agentMeta?.model ?? "default"),
+        sourceSha256: traceSourceSha256,
         signingKey: traceSigningKey,
         signingKeyId: cli.signingKeyEnv ? `env:${cli.signingKeyEnv}` : undefined,
       })

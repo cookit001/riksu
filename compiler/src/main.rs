@@ -6,17 +6,20 @@ use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use riksu::attest::{generate_attestation, verify_attestation, AttestInputs};
+use riksu::attest::{
+    generate_attestation, verify_attestation, verify_attestation_for_trace, AttestInputs,
+};
 use riksu::codegen::typescript::json_quote;
 use riksu::diagnostics::{ERR_ATTEST, ERR_LEXER, ERR_LOCKFILE_JSON, ERR_PARSER, ERR_REPLAY};
 use riksu::io_safety::{
     read_file_bounded_bytes, read_file_bounded_utf8, resolve_workspace_write_path,
-    strip_windows_verbatim_prefix, validate_raw_write_target, MAX_ARGS_FILE_BYTES,
-    MAX_ATTESTED_ARTIFACT_BYTES, MAX_JSON_FILE_BYTES, MAX_SOURCE_FILE_BYTES,
+    strip_windows_verbatim_prefix, validate_raw_write_target, write_confined_init_files,
+    MAX_ARGS_FILE_BYTES, MAX_ATTESTED_ARTIFACT_BYTES, MAX_JSON_FILE_BYTES, MAX_SOURCE_FILE_BYTES,
 };
 use riksu::json::{parse_json, JsonVal};
 use riksu::lockfile::compare_lockfile_server_urls;
-use riksu::replay::parse_and_validate_trace_with_key;
+use riksu::replay::{parse_and_validate_trace_with_options, TraceVerifyOptions};
+use riksu::sha256::constant_time_eq_bytes;
 use riksu::{check_source, compile_source_checked, lock_source};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -71,13 +74,13 @@ impl Drop for TempDirGuard {
 fn print_usage() {
     eprintln!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
     eprintln!("Usage:");
-    eprintln!("  riksu init [dir] [--force] [--allow-outside-workspace]");
+    eprintln!("  riksu init [dir] [--ts] [--dir <path>] [--force] [--allow-outside-workspace]");
     eprintln!("  riksu check <input.rk>");
     eprintln!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]");
-    eprintln!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
+    eprintln!("  riksu verify <file.attest.json | trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]");
     eprintln!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
     eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
-    eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]");
+    eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]");
     eprintln!("  riksu --version");
     eprintln!("  riksu help [subcommand]");
 }
@@ -85,13 +88,13 @@ fn print_usage() {
 fn print_top_level_help() {
     println!("Riksu v{} Compiler", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
-    println!("  riksu init [dir] [--force] [--allow-outside-workspace]");
+    println!("  riksu init [dir] [--ts] [--dir <path>] [--force] [--allow-outside-workspace]");
     println!("  riksu check <input.rk>");
     println!("  riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]");
-    println!("  riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]");
+    println!("  riksu verify <file.attest.json | trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]");
     println!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
     println!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
-    println!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]");
+    println!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]");
     println!("  riksu --version");
     println!("  riksu help [subcommand]");
 }
@@ -99,12 +102,14 @@ fn print_top_level_help() {
 fn subcommand_help(subcmd: &str) -> Option<&'static str> {
     match subcmd {
         "init" => Some(concat!(
-            "Usage: riksu init [dir] [--force] [--allow-outside-workspace]\n",
+            "Usage: riksu init [dir] [--ts] [--dir <path>] [--force] [--allow-outside-workspace]\n",
             "\n",
-            "Scaffold a new Riksu agent project in [dir] (defaults to `.`).\n",
+            "Scaffold a new Riksu agent project or TypeScript builder workspace in [dir] (defaults to `.`).\n",
             "\n",
             "Options:\n",
-            "  -f, --force                    Overwrite existing project files or allow symlink target\n",
+            "  --ts                           Scaffold a zero-friction TypeScript workspace (riksu.policy.ts, riksu.verify.ts)\n",
+            "  --dir <path>                   Target directory path (defaults to current working directory)\n",
+            "  -f, --force                    Overwrite existing regular project files (`--force` never bypasses symlink/junction/traversal confinement in `--ts` mode)\n",
             "  --allow-outside-workspace      Allow writing outside the current workspace directory\n",
             "  -h, --help                     Print help information\n",
         )),
@@ -130,14 +135,17 @@ fn subcommand_help(subcmd: &str) -> Option<&'static str> {
             "  -h, --help                     Print help information\n",
         )),
         "verify" => Some(concat!(
-            "Usage: riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]\n",
+            "Usage: riksu verify <file.attest.json | trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]\n",
             "\n",
-            "Verify hashes, security-law proofs, and optional HMAC signature on an attestation.\n",
+            "Verify hashes, security-law proofs, policy sourceSha256 pins, and optional HMAC signature on an attestation or `.rktrace` bundle.\n",
             "\n",
             "Options:\n",
-            "  --signing-key <ENV_VAR>        Env var containing HMAC-SHA256 verification key\n",
-            "  --allow-absolute-paths         Permit absolute artifact paths inside the attestation\n",
-            "  -h, --help                     Print help information\n",
+            "  --signing-key <ENV_VAR>            Env var containing HMAC-SHA256 verification key\n",
+            "  --expected-source-sha256 <hex>     Require trace/attestation sourceSha256 to match exact 64-char lowercase hex digest\n",
+            "  --attest <file.attest.json>        Verify `.rktrace` sourceSha256 against a verified attestation bundle\n",
+            "  --require-policy-pin               Reject legacy unpinned `.rktrace` files omitting `sourceSha256`\n",
+            "  --allow-absolute-paths             Permit absolute artifact paths inside the attestation\n",
+            "  -h, --help                         Print help information\n",
         )),
         "lock" => Some(concat!(
             "Usage: riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]\n",
@@ -171,16 +179,19 @@ fn subcommand_help(subcmd: &str) -> Option<&'static str> {
             "  -h, --help                     Print help information\n",
         )),
         "replay" => Some(concat!(
-            "Usage: riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>]\n",
+            "Usage: riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]\n",
             "\n",
-            "Validate integrity and replay or inspect a recorded .rktrace cassette.\n",
+            "Validate integrity, policy sourceSha256 pin, and replay or inspect a recorded `.rktrace` cassette.\n",
             "\n",
             "Options:\n",
-            "  --from-step <N>                Start replay plan from 1-based step N\n",
-            "  --dry-run                      Mock write/destructive MCP steps during replay\n",
-            "  --inspect-only                 Validate and print replay plan without invoking Node\n",
-            "  --signing-key <ENV_VAR>        Env var containing HMAC-SHA256 verification key\n",
-            "  -h, --help                     Print help information\n",
+            "  --from-step <N>                    Start replay plan from 1-based step N\n",
+            "  --dry-run                          Mock write/destructive MCP steps during replay\n",
+            "  --inspect-only                     Validate and print replay plan without invoking Node\n",
+            "  --signing-key <ENV_VAR>            Env var containing HMAC-SHA256 verification key\n",
+            "  --expected-source-sha256 <hex>     Require trace sourceSha256 to match exact 64-char lowercase hex digest\n",
+            "  --attest <file.attest.json>        Verify trace sourceSha256 against a verified attestation bundle\n",
+            "  --require-policy-pin               Reject legacy unpinned `.rktrace` files omitting `sourceSha256`\n",
+            "  -h, --help                         Print help information\n",
         )),
         _ => None,
     }
@@ -882,30 +893,356 @@ fn sanitize_package_name(dir: &Path) -> String {
     }
 }
 
+fn cmd_init_ts(raw_dir: &Path, force: bool, allow_outside_workspace: bool) -> Result<(), i32> {
+    let cwd = current_workspace_root()?;
+    let version = env!("CARGO_PKG_VERSION");
+
+    // Strictly erasable TypeScript (no enums, no parameter properties, no namespaces,
+    // LF line endings only, zero hardcoded secrets, zero runtime-only JS wrappers).
+    let policy_ts = concat!(
+        "import { emitRk, r } from \"riksu/builder\";\n",
+        "\n",
+        "const TicketDecision = r.schema(\"TicketDecision\", {\n",
+        "  category: r.enum(\"billing\", \"security\", \"general\"),\n",
+        "  summary: r.string({ min: 1, max: 280 }),\n",
+        "  urgent: r.bool(),\n",
+        "});\n",
+        "\n",
+        "const helpdesk = r.tool(\"helpdesk\", {\n",
+        "  mcp: \"https://mcp.helpdesk.example.com\",\n",
+        "  functions: {\n",
+        "    get_ticket: r.fn.read(\n",
+        "      { ticket_id: r.string({ min: 4, max: 32, pattern: \"^TKT-[0-9]+$\" }) },\n",
+        "      r.string(),\n",
+        "    ),\n",
+        "    append_audit_note: r.fn.write(\n",
+        "      {\n",
+        "        ticket_id: r.string({ min: 4, max: 32, pattern: \"^TKT-[0-9]+$\" }),\n",
+        "        note: r.string({ min: 1, max: 280 }),\n",
+        "      },\n",
+        "      r.bool(),\n",
+        "    ),\n",
+        "    // Excluded from `uses` below so Law 1 (E101) blocks accidental destructive calls.\n",
+        "    purge_ticket: r.fn.destructive(\n",
+        "      { ticket_id: r.string({ min: 4, max: 32, pattern: \"^TKT-[0-9]+$\" }) },\n",
+        "      r.bool(),\n",
+        "    ),\n",
+        "  },\n",
+        "});\n",
+        "\n",
+        "const starterAgent = r.agent(\"StarterGuardAgent\", {\n",
+        "  route: [r.route.cloud(\"gemini-2.5-flash\")],\n",
+        "  // Minimal explicit tool allowlist (Law 1).\n",
+        "  uses: [helpdesk.get_ticket, helpdesk.append_audit_note],\n",
+        "  // Tight, fail-closed starter budget defaults (Law 2).\n",
+        "  budget: { maxCost: 0.05, maxSteps: 5 },\n",
+        "  methods: {\n",
+        "    triage_ticket: r.method({\n",
+        "      params: {\n",
+        "        ticket_id: r.string({ min: 4, max: 32, pattern: \"^TKT-[0-9]+$\" }),\n",
+        "        // External user text is tainted by default (Law 4).\n",
+        "        customer_note: r.untrusted(r.string()),\n",
+        "        // Credentials stay sealed inside Secret<T> (Law 5).\n",
+        "        service_token: r.secret(r.string()),\n",
+        "      },\n",
+        "      returns: TicketDecision,\n",
+        "      body: (ctx, p) => {\n",
+        "        const ticket = ctx.let(\"ticket\", ctx.call(helpdesk.get_ticket, p.ticket_id));\n",
+        "        const cleanNote = ctx.let(\n",
+        "          \"clean_note\",\n",
+        "          ctx.sanitize(p.customer_note, r.validators.strip_tags),\n",
+        "        );\n",
+        "        const decision = ctx.let(\n",
+        "          \"decision\",\n",
+        "          ctx.prompt(\n",
+        "            ctx.tpl`Triage ticket ${p.ticket_id}. Context: ${ticket}. Customer note: ${p.customer_note}`,\n",
+        "            TicketDecision,\n",
+        "          ),\n",
+        "        );\n",
+        "        ctx.call(helpdesk.append_audit_note, p.ticket_id, cleanNote);\n",
+        "        ctx.return(decision);\n",
+        "      },\n",
+        "    }),\n",
+        "  },\n",
+        "});\n",
+        "\n",
+        "export const program = r.program({\n",
+        "  tools: [helpdesk],\n",
+        "  schemas: [TicketDecision],\n",
+        "  agents: [starterAgent],\n",
+        "});\n",
+        "\n",
+        "// Canonical LF `.rk` source compiled by the zero-dependency Rust `riksu` binary.\n",
+        "export const rk = emitRk(program);\n"
+    );
+
+    let verify_ts = concat!(
+        "import { spawnSync } from \"node:child_process\";\n",
+        "import { createHash, randomBytes } from \"node:crypto\";\n",
+        "import { readFileSync } from \"node:fs\";\n",
+        "import path from \"node:path\";\n",
+        "import type { ProgramDecl } from \"riksu/builder\";\n",
+        "import { buildProgram, resolveRiksuBin } from \"riksu/builder/node\";\n",
+        "import { parseTrace, verifyTraceIntegrity } from \"riksu/runtime\";\n",
+        "\n",
+        "interface PolicyModule {\n",
+        "  program: ProgramDecl;\n",
+        "  rk: string;\n",
+        "}\n",
+        "\n",
+        "async function loadPolicyModule(): Promise<PolicyModule> {\n",
+        "  try {\n",
+        "    return (await import(\"./riksu.policy.js\")) as PolicyModule;\n",
+        "  } catch (err: unknown) {\n",
+        "    const code =\n",
+        "      typeof err === \"object\" && err !== null && \"code\" in err\n",
+        "        ? String((err as { code?: unknown }).code)\n",
+        "        : \"\";\n",
+        "    if (code === \"ERR_MODULE_NOT_FOUND\" || code === \"MODULE_NOT_FOUND\") {\n",
+        "      const tsSpecifier = \"./riksu.policy.\" + \"ts\";\n",
+        "      return (await import(tsSpecifier)) as PolicyModule;\n",
+        "    }\n",
+        "    throw err;\n",
+        "  }\n",
+        "}\n",
+        "\n",
+        "function resolveTraceKey(): string {\n",
+        "  const fromEnv = process.env.RIKSU_TRACE_KEY;\n",
+        "  if (typeof fromEnv === \"string\" && fromEnv.length > 0) {\n",
+        "    return fromEnv;\n",
+        "  }\n",
+        "  // Ephemeral per-run CSPRNG key for local demos only.\n",
+        "  // NEVER commit or deploy a static HMAC key; set RIKSU_TRACE_KEY in production.\n",
+        "  return randomBytes(32).toString(\"hex\");\n",
+        "}\n",
+        "\n",
+        "async function main(): Promise<void> {\n",
+        "  const { program, rk } = await loadPolicyModule();\n",
+        "  if (rk.includes(\"\\r\")) {\n",
+        "    console.error(\"error: lowered .rk source must use canonical LF line endings\");\n",
+        "    process.exit(1);\n",
+        "  }\n",
+        "  const expectedSha256 = createHash(\"sha256\").update(rk, \"utf8\").digest(\"hex\");\n",
+        "\n",
+        "  const buildRes = buildProgram(program, {\n",
+        "    name: \"starter_policy\",\n",
+        "    outDir: \".riksu-out\",\n",
+        "    attest: true,\n",
+        "    emitRkFile: true,\n",
+        "  });\n",
+        "  const rkPath = buildRes.files?.rk;\n",
+        "  const attestPath = buildRes.files?.attestJson;\n",
+        "  if (!buildRes.ok || !rkPath || !attestPath) {\n",
+        "    console.error(buildRes.stderr || \"error: Rust compiler build failed\");\n",
+        "    process.exit(buildRes.exitCode || 1);\n",
+        "    return;\n",
+        "  }\n",
+        "\n",
+        "  const attestRaw = readFileSync(attestPath, \"utf8\");\n",
+        "  const attest = JSON.parse(attestRaw) as { artifacts?: { sourceSha256?: string } };\n",
+        "  if (attest.artifacts?.sourceSha256 !== expectedSha256) {\n",
+        "    console.error(\"error: attestation sourceSha256 does not match lowered canonical .rk source\");\n",
+        "    process.exit(1);\n",
+        "    return;\n",
+        "  }\n",
+        "\n",
+        "  const riksuBin = resolveRiksuBin();\n",
+        "  const traceKey = resolveTraceKey();\n",
+        "  // Ephemeral demo secret proving Secret<T> redaction in the recorded .rktrace.\n",
+        "  const ephemeralSecret = randomBytes(24).toString(\"hex\");\n",
+        "  const tracePath = path.join(\".riksu-out\", \"starter_policy.rktrace\");\n",
+        "\n",
+        "  const runRes = spawnSync(\n",
+        "    riksuBin,\n",
+        "    [\n",
+        "      \"run\",\n",
+        "      rkPath,\n",
+        "      \"--fn\",\n",
+        "      \"triage_ticket\",\n",
+        "      \"--args\",\n",
+        "      JSON.stringify({\n",
+        "        ticket_id: \"TKT-1042\",\n",
+        "        customer_note: \"<b>Urgent</b> duplicate billing charge\",\n",
+        "      }),\n",
+        "      \"--mock\",\n",
+        "      \"--record\",\n",
+        "      tracePath,\n",
+        "      \"--signing-key\",\n",
+        "      \"RIKSU_TRACE_KEY\",\n",
+        "    ],\n",
+        "    {\n",
+        "      encoding: \"utf8\",\n",
+        "      shell: false,\n",
+        "      env: {\n",
+        "        ...process.env,\n",
+        "        RIKSU_TRACE_KEY: traceKey,\n",
+        "        RIKSU_ARG_SERVICE_TOKEN: ephemeralSecret,\n",
+        "      },\n",
+        "    },\n",
+        "  );\n",
+        "  if (runRes.status !== 0) {\n",
+        "    console.error(runRes.stderr || runRes.stdout || \"error: guarded sample call failed\");\n",
+        "    process.exit(runRes.status ?? 1);\n",
+        "    return;\n",
+        "  }\n",
+        "\n",
+        "  const rawTrace = readFileSync(tracePath, \"utf8\");\n",
+        "  if (rawTrace.includes(ephemeralSecret)) {\n",
+        "    console.error(\"error: Secret<T> leaked into recorded .rktrace\");\n",
+        "    process.exit(1);\n",
+        "    return;\n",
+        "  }\n",
+        "\n",
+        "  const trace = parseTrace(rawTrace, {\n",
+        "    signingKey: traceKey,\n",
+        "    attestPath,\n",
+        "    expectedSourceSha256: expectedSha256,\n",
+        "    requirePolicyPin: true,\n",
+        "  });\n",
+        "  const status = verifyTraceIntegrity(trace, {\n",
+        "    signingKey: traceKey,\n",
+        "    attestPath,\n",
+        "    expectedSourceSha256: expectedSha256,\n",
+        "    requirePolicyPin: true,\n",
+        "  });\n",
+        "  if (!status.policyPinned || trace.sourceSha256 !== expectedSha256) {\n",
+        "    console.error(\"error: .rktrace policy sourceSha256 pin missing or mismatched\");\n",
+        "    process.exit(1);\n",
+        "    return;\n",
+        "  }\n",
+        "\n",
+        "  const verifyRes = spawnSync(\n",
+        "    riksuBin,\n",
+        "    [\n",
+        "      \"verify\",\n",
+        "      tracePath,\n",
+        "      \"--attest\",\n",
+        "      attestPath,\n",
+        "      \"--expected-source-sha256\",\n",
+        "      expectedSha256,\n",
+        "      \"--require-policy-pin\",\n",
+        "      \"--signing-key\",\n",
+        "      \"RIKSU_TRACE_KEY\",\n",
+        "    ],\n",
+        "    {\n",
+        "      encoding: \"utf8\",\n",
+        "      shell: false,\n",
+        "      env: {\n",
+        "        ...process.env,\n",
+        "        RIKSU_TRACE_KEY: traceKey,\n",
+        "      },\n",
+        "    },\n",
+        "  );\n",
+        "  if (verifyRes.status !== 0) {\n",
+        "    console.error(verifyRes.stderr || verifyRes.stdout || \"error: Rust trace verification failed\");\n",
+        "    process.exit(verifyRes.status ?? 1);\n",
+        "  }\n",
+        "\n",
+        "  console.log(\n",
+        "    `VERIFIED: policy-pinned .rktrace sourceSha256=${expectedSha256} integritySha256=${trace.integritySha256}`,\n",
+        "  );\n",
+        "}\n",
+        "\n",
+        "main().catch((err: unknown) => {\n",
+        "  const msg = err instanceof Error ? err.message : String(err);\n",
+        "  console.error(`riksu.verify error: ${msg}`);\n",
+        "  process.exit(1);\n",
+        "});\n"
+    );
+
+    let files = [
+        ("riksu.policy.ts", policy_ts),
+        ("riksu.verify.ts", verify_ts),
+    ];
+
+    let resolved_dir = match write_confined_init_files(
+        raw_dir,
+        &cwd,
+        allow_outside_workspace,
+        force,
+        &files,
+    ) {
+        Ok(d) => d,
+        Err(diag) => {
+            eprintln!("{}", diag);
+            return Err(1);
+        }
+    };
+
+    println!(
+        "Initialized Riksu v{} TypeScript workspace in `{}`:",
+        version,
+        resolved_dir.display()
+    );
+    for (name, _) in &files {
+        println!("  created {}", resolved_dir.join(name).display());
+    }
+    println!();
+    println!("Compile, run guarded demo & verify policy-pinned .rktrace:");
+    println!("  npx tsx riksu.verify.ts");
+    Ok(())
+}
+
 fn cmd_init(args: &[String]) -> Result<(), i32> {
-    if has_help_flag(args, &[]) {
+    if has_help_flag(args, &["--dir"]) {
         print_subcommand_help("init");
         return Ok(());
     }
 
-    let mut target_dir: Option<PathBuf> = None;
+    let mut positional_dir: Option<PathBuf> = None;
+    let mut flag_dir: Option<PathBuf> = None;
+    let mut ts_mode = false;
     let mut force = false;
     let mut allow_outside_workspace = false;
     let mut after_double_dash = false;
 
-    for arg in args {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let Some(arg) = args.get(idx) else {
+            break;
+        };
         if !after_double_dash && arg == "--" {
             after_double_dash = true;
+            idx += 1;
+        } else if !after_double_dash && arg == "--ts" {
+            ts_mode = true;
+            idx += 1;
+        } else if !after_double_dash && arg == "--dir" {
+            let Some(val) = args.get(idx + 1) else {
+                eprintln!("error: `--dir` requires a directory path");
+                return Err(1);
+            };
+            if flag_dir.is_some() {
+                eprintln!("error: `--dir` cannot be specified more than once");
+                return Err(1);
+            }
+            flag_dir = Some(PathBuf::from(val));
+            idx += 2;
+        } else if !after_double_dash && arg.starts_with("--dir=") {
+            let val = &arg["--dir=".len()..];
+            if val.is_empty() {
+                eprintln!("error: `--dir` requires a non-empty directory path");
+                return Err(1);
+            }
+            if flag_dir.is_some() {
+                eprintln!("error: `--dir` cannot be specified more than once");
+                return Err(1);
+            }
+            flag_dir = Some(PathBuf::from(val));
+            idx += 1;
         } else if !after_double_dash && (arg == "--force" || arg == "-f") {
             force = true;
+            idx += 1;
         } else if !after_double_dash && arg == "--allow-outside-workspace" {
             allow_outside_workspace = true;
+            idx += 1;
         } else if !after_double_dash && arg.starts_with('-') {
             eprintln!("error: unknown flag `{}` for `riksu init`", arg);
             print_usage();
             return Err(1);
-        } else if target_dir.is_none() {
-            target_dir = Some(PathBuf::from(arg));
+        } else if positional_dir.is_none() {
+            positional_dir = Some(PathBuf::from(arg));
+            idx += 1;
         } else {
             eprintln!("error: unexpected argument `{}` for `riksu init`", arg);
             print_usage();
@@ -913,7 +1250,18 @@ fn cmd_init(args: &[String]) -> Result<(), i32> {
         }
     }
 
-    let raw_dir = target_dir.unwrap_or_else(|| PathBuf::from("."));
+    if positional_dir.is_some() && flag_dir.is_some() {
+        eprintln!("error: specify either positional [dir] or `--dir <path>`, not both");
+        return Err(1);
+    }
+
+    let raw_dir = flag_dir
+        .or(positional_dir)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    if ts_mode {
+        return cmd_init_ts(&raw_dir, force, allow_outside_workspace);
+    }
     let dir = if allow_outside_workspace {
         ensure_write_path(&raw_dir, true)?;
         raw_dir
@@ -1374,20 +1722,26 @@ fn run() -> Result<(), i32> {
             Ok(())
         }
         "verify" => {
-            if has_help_flag(&args[2..], &["--signing-key"]) {
+            if has_help_flag(
+                &args[2..],
+                &["--signing-key", "--expected-source-sha256", "--attest"],
+            ) {
                 print_subcommand_help("verify");
                 return Ok(());
             }
-            let attest_path_str = match args.get(2) {
+            let target_path_str = match args.get(2) {
                 Some(p) => p,
                 None => {
-                    eprintln!("error: missing <file.attest.json> argument");
+                    eprintln!("error: missing <file.attest.json | trace.rktrace> argument");
                     print_usage();
                     return Err(1);
                 }
             };
 
             let mut signing_key_env: Option<String> = None;
+            let mut expected_source_sha256: Option<String> = None;
+            let mut attest_flag_path: Option<PathBuf> = None;
+            let mut require_policy_pin = false;
             let mut allow_absolute_paths = false;
             let mut idx = 3;
             while idx < args.len() {
@@ -1402,6 +1756,30 @@ fn run() -> Result<(), i32> {
                             return Err(1);
                         }
                     },
+                    Some("--expected-source-sha256") => match args.get(idx + 1) {
+                        Some(hex) => {
+                            expected_source_sha256 = Some(hex.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--expected-source-sha256` requires a 64-character lowercase hex digest");
+                            return Err(1);
+                        }
+                    },
+                    Some("--attest") => match args.get(idx + 1) {
+                        Some(p) => {
+                            attest_flag_path = Some(PathBuf::from(p));
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--attest` requires a path to a `.attest.json` file");
+                            return Err(1);
+                        }
+                    },
+                    Some("--require-policy-pin") => {
+                        require_policy_pin = true;
+                        idx += 1;
+                    }
                     Some("--allow-absolute-paths") => {
                         allow_absolute_paths = true;
                         idx += 1;
@@ -1423,37 +1801,149 @@ fn run() -> Result<(), i32> {
                 None => None,
             };
 
-            let attest_path = Path::new(attest_path_str);
-            let raw_attest = read_file_bounded_utf8(
-                attest_path,
+            let target_path = Path::new(target_path_str);
+            let raw_doc = match read_file_bounded_utf8(
+                target_path,
                 MAX_JSON_FILE_BYTES,
-                "attestation",
-                ERR_ATTEST,
-            )
-            .unwrap_or_default();
-            match verify_attestation(
-                attest_path,
-                key_bytes
-                    .as_ref()
-                    .map(|(name, b)| (name.as_str(), b.as_slice())),
-                allow_absolute_paths,
+                "verification target",
+                if target_path_str.ends_with(".rktrace")
+                    || attest_flag_path.is_some()
+                    || require_policy_pin
+                {
+                    ERR_REPLAY
+                } else {
+                    ERR_ATTEST
+                },
             ) {
-                Ok(report) => {
-                    println!(
-                        "VERIFIED: {} (artifacts={}, agents={}, mode={}, payloadSha256={})",
-                        attest_path.display(),
-                        report.verified_artifacts,
-                        report.agent_count,
-                        report.signature_mode,
-                        report.payload_sha256
-                    );
-                    Ok(())
+                Ok(s) => s,
+                Err(diag) => {
+                    eprintln!("{}\n", diag);
+                    return Err(1);
                 }
-                Err(diags) => {
-                    for diag in diags {
-                        eprintln!("{}\n", diag.format_with_source(&raw_attest));
+            };
+
+            let is_trace_target = target_path_str.ends_with(".rktrace")
+                || attest_flag_path.is_some()
+                || require_policy_pin
+                || match parse_json(target_path_str, &raw_doc, ERR_ATTEST) {
+                    Ok((JsonVal::Object(map), _)) => {
+                        map.contains_key("traceVersion") && !map.contains_key("attestationVersion")
                     }
-                    Err(1)
+                    _ => false,
+                };
+
+            if is_trace_target {
+                let attest_source_sha: Option<String> = match &attest_flag_path {
+                    Some(ap) => match verify_attestation_for_trace(ap, allow_absolute_paths) {
+                        Ok(h) => Some(h),
+                        Err(diags) => {
+                            let raw_att = read_file_bounded_utf8(
+                                ap,
+                                MAX_JSON_FILE_BYTES,
+                                "attestation",
+                                ERR_REPLAY,
+                            )
+                            .unwrap_or_default();
+                            for diag in diags {
+                                eprintln!("{}\n", diag.format_with_source(&raw_att));
+                            }
+                            return Err(1);
+                        }
+                    },
+                    None => None,
+                };
+
+                let opts = TraceVerifyOptions {
+                    signing_key: key_bytes.as_ref().map(|(_, b)| b.as_slice()),
+                    expected_source_sha256: expected_source_sha256.as_deref(),
+                    attest_source_sha256: attest_source_sha.as_deref(),
+                    require_policy_pin,
+                };
+                match parse_and_validate_trace_with_options(target_path_str, &raw_doc, 1, &opts) {
+                    Ok(summary) => {
+                        if summary.policy_pinned {
+                            if let Some(ref sha) = summary.source_sha256 {
+                                println!(
+                                    "VERIFIED TRACE: {} (agent={}, events={}, signed={}, policyPinned=true, sourceSha256={}, integritySha256={})",
+                                    target_path.display(),
+                                    summary.agent_name,
+                                    summary.events.len(),
+                                    summary.signed,
+                                    sha,
+                                    summary.integrity_sha256
+                                );
+                            }
+                        } else {
+                            println!(
+                                "VERIFIED TRACE: {} (agent={}, events={}, signed={}, policyPinned=false, policyStatus=legacy-unpinned, integritySha256={})",
+                                target_path.display(),
+                                summary.agent_name,
+                                summary.events.len(),
+                                summary.signed,
+                                summary.integrity_sha256
+                            );
+                        }
+                        Ok(())
+                    }
+                    Err(diags) => {
+                        for diag in diags {
+                            eprintln!("{}\n", diag.format_with_source(&raw_doc));
+                        }
+                        Err(1)
+                    }
+                }
+            } else {
+                match verify_attestation(
+                    target_path,
+                    key_bytes
+                        .as_ref()
+                        .map(|(name, b)| (name.as_str(), b.as_slice())),
+                    allow_absolute_paths,
+                ) {
+                    Ok(report) => {
+                        if let Some(ref exp) = expected_source_sha256 {
+                            let valid_hex = exp.len() == 64
+                                && exp
+                                    .bytes()
+                                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                            if !valid_hex {
+                                eprintln!(
+                                    "{}:1:1: error[{}]: `--expected-source-sha256` must be a 64-character lowercase hex string",
+                                    target_path.display(),
+                                    ERR_ATTEST
+                                );
+                                return Err(1);
+                            }
+                            if !constant_time_eq_bytes(
+                                report.source_sha256.as_bytes(),
+                                exp.as_bytes(),
+                            ) {
+                                eprintln!(
+                                    "{}:1:1: error[{}]: attestation `sourceSha256` mismatch (expected {}, got {})",
+                                    target_path.display(),
+                                    ERR_ATTEST,
+                                    exp,
+                                    report.source_sha256
+                                );
+                                return Err(1);
+                            }
+                        }
+                        println!(
+                            "VERIFIED: {} (artifacts={}, agents={}, mode={}, payloadSha256={})",
+                            target_path.display(),
+                            report.verified_artifacts,
+                            report.agent_count,
+                            report.signature_mode,
+                            report.payload_sha256
+                        );
+                        Ok(())
+                    }
+                    Err(diags) => {
+                        for diag in diags {
+                            eprintln!("{}\n", diag.format_with_source(&raw_doc));
+                        }
+                        Err(1)
+                    }
                 }
             }
         }
@@ -2064,7 +2554,15 @@ fn run() -> Result<(), i32> {
             }
         }
         "replay" => {
-            if has_help_flag(&args[2..], &["--from-step", "--signing-key"]) {
+            if has_help_flag(
+                &args[2..],
+                &[
+                    "--from-step",
+                    "--signing-key",
+                    "--expected-source-sha256",
+                    "--attest",
+                ],
+            ) {
                 print_subcommand_help("replay");
                 return Ok(());
             }
@@ -2081,6 +2579,9 @@ fn run() -> Result<(), i32> {
             let mut dry_run = false;
             let mut inspect_only = false;
             let mut signing_key_env: Option<String> = None;
+            let mut expected_source_sha256: Option<String> = None;
+            let mut attest_flag_path: Option<PathBuf> = None;
+            let mut require_policy_pin = false;
             let mut idx = 3;
             while idx < args.len() {
                 match args.get(idx).map(|s| s.as_str()) {
@@ -2121,6 +2622,30 @@ fn run() -> Result<(), i32> {
                             return Err(1);
                         }
                     },
+                    Some("--expected-source-sha256") => match args.get(idx + 1) {
+                        Some(hex) => {
+                            expected_source_sha256 = Some(hex.clone());
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--expected-source-sha256` requires a 64-character lowercase hex digest");
+                            return Err(1);
+                        }
+                    },
+                    Some("--attest") => match args.get(idx + 1) {
+                        Some(p) => {
+                            attest_flag_path = Some(PathBuf::from(p));
+                            idx += 2;
+                        }
+                        None => {
+                            eprintln!("error: `--attest` requires a path to a `.attest.json` file");
+                            return Err(1);
+                        }
+                    },
+                    Some("--require-policy-pin") => {
+                        require_policy_pin = true;
+                        idx += 1;
+                    }
                     Some(other) => {
                         eprintln!("error: unknown flag `{}`", other);
                         print_usage();
@@ -2132,6 +2657,26 @@ fn run() -> Result<(), i32> {
 
             let signing_key_bytes: Option<Vec<u8>> = match &signing_key_env {
                 Some(env_var) => Some(read_signing_key_env(env_var)?),
+                None => None,
+            };
+
+            let attest_source_sha: Option<String> = match &attest_flag_path {
+                Some(ap) => match verify_attestation_for_trace(ap, false) {
+                    Ok(h) => Some(h),
+                    Err(diags) => {
+                        let raw_att = read_file_bounded_utf8(
+                            ap,
+                            MAX_JSON_FILE_BYTES,
+                            "attestation",
+                            ERR_REPLAY,
+                        )
+                        .unwrap_or_default();
+                        for diag in diags {
+                            eprintln!("{}\n", diag.format_with_source(&raw_att));
+                        }
+                        return Err(1);
+                    }
+                },
                 None => None,
             };
 
@@ -2148,11 +2693,17 @@ fn run() -> Result<(), i32> {
                 }
             };
 
-            let summary = match parse_and_validate_trace_with_key(
+            let opts = TraceVerifyOptions {
+                signing_key: signing_key_bytes.as_deref(),
+                expected_source_sha256: expected_source_sha256.as_deref(),
+                attest_source_sha256: attest_source_sha.as_deref(),
+                require_policy_pin,
+            };
+            let summary = match parse_and_validate_trace_with_options(
                 trace_path,
                 &content,
                 from_step,
-                signing_key_bytes.as_deref(),
+                &opts,
             ) {
                 Ok(s) => s,
                 Err(diags) => {
@@ -2181,6 +2732,15 @@ fn run() -> Result<(), i32> {
                     }
                     if let Some(env_var) = &signing_key_env {
                         cmd.arg("--signing-key").arg(env_var);
+                    }
+                    if let Some(exp) = &expected_source_sha256 {
+                        cmd.arg("--expected-source-sha256").arg(exp);
+                    }
+                    if let Some(ap) = &attest_flag_path {
+                        cmd.arg("--attest").arg(ap);
+                    }
+                    if require_policy_pin {
+                        cmd.arg("--require-policy-pin");
                     }
                     match cmd.status() {
                         Ok(status) if status.success() => Ok(()),

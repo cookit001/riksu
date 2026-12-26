@@ -1,6 +1,6 @@
 # BiteRoute Demo
 
-A runnable preview of a Riksu `v0.2.1` storefront (`/`) and live operator runtime console (`/admin`).
+A runnable preview of a Riksu `v0.2.2` storefront (`/`) and live operator runtime console (`/admin`).
 
 - **`/` (Storefront):** BiteRoute food-delivery demo backed by the generated `SupportGuard` agent.
 - **`/admin` (Operator Console):** Preview UI for live budget/policy controls (`BudgetHalt` & `SupportGuard`), an HMAC-signed `.rktrace` ledger, and on-demand verification via `riksu replay --inspect-only`.

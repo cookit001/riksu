@@ -3,6 +3,22 @@
 All notable changes to **Riksu** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-26
+
+### Added
+- **Security-hardened `riksu init --ts`:** Implemented directly in the zero-dependency Rust CLI (with optional `--dir <path>` and `--force`), scaffolding strictly erasable, ESM/CJS/`tsx`/Node-22+-compatible `riksu.policy.ts` and `riksu.verify.ts` with tight fail-closed defaults (`maxCost: 0.05`, `maxSteps: 5`, minimal tool allowlist, `Untrusted<T>` / `Secret<T>` handling), ephemeral per-run `crypto.randomBytes(32)` demo keys (never hardcoded secrets), atomic pre-flight + create-exclusive writes, and unconditional symlink/NTFS-junction/reparse-point/traversal/device-name confinement (`--force` never bypasses confinement).
+- **`.rktrace` `sourceSha256` header pinning & policy verification:** Bound canonical `.rk` `sourceSha256` into `.rktrace` headers, per-event SHA-256 hash chains, and root `integritySha256`/`integrityHmacSha256` using unambiguous domain-separated framing (`riksu.trace.{event,root}.v2|sourceSha256=<64-lower-hex>|...`) with 100% Rust <-> TypeScript parity. Added `--expected-source-sha256 <hex>`, `--attest <file.attest.json>`, and `--require-policy-pin` to `riksu verify` / `riksu replay` and matching options to `verifyTraceIntegrity` / `parseTrace`.
+- **Deterministic zero-LLM benchmark suite (`benchmarks/`):** Added reproducible offline suites (`riksu-stress`, event-loop concurrency/precision, A/B adversarial boundary, and `.rktrace` tamper/scale) with JSON receipts, SVG charts, and `benchmarks/REPORT.md`.
+
+### Changed
+- **Lockstep `0.2.2` release:** Bumped `compiler/Cargo.toml`, `playground/wasm/Cargo.toml`, `runtime`, `packages/riksu` (including `optionalDependencies`), all `@riksu-lang/*` platform packages, `playground`, and `examples/biteroute-demo` to `0.2.2`, and added `"default"` fallback conditions to package `exports` for CJS/ESM compatibility.
+
+### Fixed
+- **Compiler `Stmt::Return` base-type verification (`compiler/src/checker/mod.rs`):** Rejected mismatched return base types with `E004` (`ERR_TYPE`) while preserving `int` -> `float` widening and `Untrusted<T>` semantics.
+- **`BudgetGuard` exact micro-cost enforcement (`runtime/src/budget.ts`):** Removed `1e-9` epsilon slop exceeding `roundUsd`'s `1e-10` quantum and added `BudgetGuard.reserved()`.
+- **`McpClient.call()` synchronous pre-flight reservation & LLM release (`runtime/src/mcp.ts`, `prompt.ts`, `cascade.ts`):** Acquired budget reservations synchronously before any `await` (`beforeCall` / live lockfile check) and ensured release on synchronous throws and `BudgetExceededError` rethrows.
+- **Encoded secret & `Error` stack scrubbing (`runtime/src/security.ts`, `approval.ts`):** Added linear-time span-mapped decoding for URL-escaped (`%XX`), JSON-escaped (`\uXXXX` / `\/`), Base64/Base64URL, and `Basic` auth tokens, plus explicit non-enumerable `Error` `name`/`message`/`stack`/`cause` redaction.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added

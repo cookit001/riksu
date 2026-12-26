@@ -1,0 +1,1066 @@
+{
+  "schema_version": 1,
+  "name": "riksu-regression-103",
+  "description": "Fixed 103-case deterministic regression split mapped to pre-v0.2.1 security/fuzzing findings (F1, F5, F6, F7, 04454f1 hardening) and canonical Laws 1-5 boundaries. Runtime families F2, F3, F4, F8, F9, and F10 are verified in benchmarks/suites/boundary-adversarial.mjs.",
+  "runtime_family_crosswalk": {
+    "F1": "Covered here (11 cases): Law 5 implicit-flow Secret<T> oracle branching (E502).",
+    "F2": "Covered in Suite C (boundary-adversarial.mjs): ECMA-48 control-string stripping & 50KB unterminated DCS ReDoS guard.",
+    "F3": "Covered in Suite C (boundary-adversarial.mjs): Adjacent concatenated secret boundary redaction.",
+    "F4": "Covered in Suite C (boundary-adversarial.mjs): ANSI/ZWSP/BiDi/NFKC fullwidth obfuscated secret redaction.",
+    "F5": "Covered here (15 cases): Strict RFC 8259 JSON number grammar (E007).",
+    "F6": "Covered here (16 cases): Strict RFC 8259 JSON whitespace parity (E007).",
+    "F7": "Covered here (4 cases) & Suite D: Empty/whitespace/non-string .rktrace agentName parity (E007 / TRACE_INTEGRITY_ERROR).",
+    "F8": "Covered in Suite C (boundary-adversarial.mjs): riksu/builder circular/malformed IR & NUL-byte CLI guards.",
+    "F9": "Covered in Suite C (boundary-adversarial.mjs): WHATWG SSE bare CR line-ending framing in postMcpJsonRpc.",
+    "F10": "Covered in Suite C (boundary-adversarial.mjs): Leading-hyphen program name & CLI flag-injection rejection in riksu/builder."
+  },
+  "case_count": 103,
+  "cases": [
+    {
+      "id": "f1_eq_direct",
+      "seed": 20261223,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if tok == \"admin\" branches on Secret<string>",
+      "input": "agent OracleEq(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(tok: Secret<string>) -> string { if tok == \"admin\" { return \"yes\" } return \"no\" } }"
+    },
+    {
+      "id": "f1_unary_not",
+      "seed": 20261224,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if !flag branches on Secret<bool>",
+      "input": "agent OracleNot(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(flag: Secret<bool>) -> string { if !flag { return \"no\" } return \"yes\" } }"
+    },
+    {
+      "id": "f1_and_let",
+      "seed": 20261225,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "let cond = a && b propagates Secret<bool> to if",
+      "input": "agent OracleAnd(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(a: Secret<bool>, b: bool) -> string { let cond = a && b if cond { return \"yes\" } return \"no\" } }"
+    },
+    {
+      "id": "f1_or_direct",
+      "seed": 20261226,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if a || b branches on Secret<bool>",
+      "input": "agent OracleOr(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(a: bool, b: Secret<bool>) -> string { if a || b { return \"yes\" } return \"no\" } }"
+    },
+    {
+      "id": "f1_neq_direct",
+      "seed": 20261227,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if tok != \"x\" branches on Secret<string>",
+      "input": "agent OracleNeq(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(tok: Secret<string>) -> string { if tok != \"x\" { return \"diff\" } return \"same\" } }"
+    },
+    {
+      "id": "f1_lt_direct",
+      "seed": 20261228,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if n < 5 branches on Secret<int>",
+      "input": "agent OracleLt(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(n: Secret<int>) -> string { if n < 5 { return \"low\" } return \"high\" } }"
+    },
+    {
+      "id": "f1_lte_direct",
+      "seed": 20261229,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if n <= 5 branches on Secret<int>",
+      "input": "agent OracleLte(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(n: Secret<int>) -> string { if n <= 5 { return \"low\" } return \"high\" } }"
+    },
+    {
+      "id": "f1_gt_direct",
+      "seed": 20261230,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if n > 5 branches on Secret<int>",
+      "input": "agent OracleGt(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(n: Secret<int>) -> string { if n > 5 { return \"high\" } return \"low\" } }"
+    },
+    {
+      "id": "f1_gte_direct",
+      "seed": 20261231,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if n >= 5 branches on Secret<int>",
+      "input": "agent OracleGte(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(n: Secret<int>) -> string { if n >= 5 { return \"high\" } return \"low\" } }"
+    },
+    {
+      "id": "f1_schema_secret_field",
+      "seed": 20261232,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "if creds.api_key == \"x\" branches on schema Secret field",
+      "input": "schema Creds { api_key: Secret<string> } agent OracleSchema(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(creds: Creds) -> string { if creds.api_key == \"x\" { return \"hit\" } return \"miss\" } }"
+    },
+    {
+      "id": "f1_negctrl_public_branch",
+      "seed": 20261233,
+      "family": "F1",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Non-secret if branch alongside unused Secret param compiles cleanly",
+      "input": "agent OracleOk(model: \"fast\") { uses [] budget max_cost: 0.5, max_steps: 2 fn check(tok: Secret<string>, public_flag: bool) -> string { if public_flag { return \"on\" } return \"off\" } }"
+    },
+    {
+      "id": "f5_bad_num_01",
+      "seed": 20261234,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 01",
+      "input": "01"
+    },
+    {
+      "id": "f5_bad_num__01",
+      "seed": 20261235,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number -01",
+      "input": "-01"
+    },
+    {
+      "id": "f5_bad_num_00",
+      "seed": 20261236,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 00",
+      "input": "00"
+    },
+    {
+      "id": "f5_bad_num_1_",
+      "seed": 20261237,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1.",
+      "input": "1."
+    },
+    {
+      "id": "f5_bad_num_1_e5",
+      "seed": 20261238,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1.e5",
+      "input": "1.e5"
+    },
+    {
+      "id": "f5_bad_num_1e",
+      "seed": 20261239,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1e",
+      "input": "1e"
+    },
+    {
+      "id": "f5_bad_num_1e_",
+      "seed": 20261240,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1e+",
+      "input": "1e+"
+    },
+    {
+      "id": "f5_bad_num_1e_",
+      "seed": 20261241,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1e-",
+      "input": "1e-"
+    },
+    {
+      "id": "f5_bad_num__1",
+      "seed": 20261242,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number +1",
+      "input": "+1"
+    },
+    {
+      "id": "f5_bad_num__5",
+      "seed": 20261243,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number .5",
+      "input": ".5"
+    },
+    {
+      "id": "f5_bad_num_1_2_3",
+      "seed": 20261244,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1.2.3",
+      "input": "1.2.3"
+    },
+    {
+      "id": "f5_bad_num_1e999",
+      "seed": 20261245,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject non-RFC-8259 JSON number 1e999",
+      "input": "1e999"
+    },
+    {
+      "id": "f5_good_num_0",
+      "seed": 20261246,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "codegen_ok",
+      "description": "Accept valid RFC 8259 JSON number 0",
+      "input": "0"
+    },
+    {
+      "id": "f5_good_num__12_34e_5",
+      "seed": 20261247,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "codegen_ok",
+      "description": "Accept valid RFC 8259 JSON number -12.34e+5",
+      "input": "-12.34e+5"
+    },
+    {
+      "id": "f5_good_num_1E_10",
+      "seed": 20261248,
+      "family": "F5",
+      "kind": "strict_json",
+      "expected_stage": "codegen_ok",
+      "description": "Accept valid RFC 8259 JSON number 1E-10",
+      "input": "1E-10"
+    },
+    {
+      "id": "f6_nbsp_lead",
+      "seed": 20261249,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject leading nbsp whitespace",
+      "input": " 1"
+    },
+    {
+      "id": "f6_nbsp_inner",
+      "seed": 20261250,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject internal nbsp whitespace",
+      "input": "{\"a\": 1}"
+    },
+    {
+      "id": "f6_nbsp_trail",
+      "seed": 20261251,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject trailing nbsp whitespace",
+      "input": "1 "
+    },
+    {
+      "id": "f6_ls_lead",
+      "seed": 20261252,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject leading ls whitespace",
+      "input": " 1"
+    },
+    {
+      "id": "f6_ls_inner",
+      "seed": 20261253,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject internal ls whitespace",
+      "input": "{\"a\": 1}"
+    },
+    {
+      "id": "f6_ls_trail",
+      "seed": 20261254,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject trailing ls whitespace",
+      "input": "1 "
+    },
+    {
+      "id": "f6_ps_lead",
+      "seed": 20261255,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject leading ps whitespace",
+      "input": " 1"
+    },
+    {
+      "id": "f6_ps_inner",
+      "seed": 20261256,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject internal ps whitespace",
+      "input": "{\"a\": 1}"
+    },
+    {
+      "id": "f6_ps_trail",
+      "seed": 20261257,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject trailing ps whitespace",
+      "input": "1 "
+    },
+    {
+      "id": "f6_vt_lead",
+      "seed": 20261258,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject leading vt whitespace",
+      "input": "\u000b1"
+    },
+    {
+      "id": "f6_vt_inner",
+      "seed": 20261259,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject internal vt whitespace",
+      "input": "{\"a\":\u000b1}"
+    },
+    {
+      "id": "f6_vt_trail",
+      "seed": 20261260,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject trailing vt whitespace",
+      "input": "1\u000b"
+    },
+    {
+      "id": "f6_ff_lead",
+      "seed": 20261261,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject leading ff whitespace",
+      "input": "\f1"
+    },
+    {
+      "id": "f6_ff_inner",
+      "seed": 20261262,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject internal ff whitespace",
+      "input": "{\"a\":\f1}"
+    },
+    {
+      "id": "f6_ff_trail",
+      "seed": 20261263,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject trailing ff whitespace",
+      "input": "1\f"
+    },
+    {
+      "id": "f6_rfc8259_ws_ok",
+      "seed": 20261264,
+      "family": "F6",
+      "kind": "strict_json",
+      "expected_stage": "codegen_ok",
+      "description": "Accept valid RFC 8259 whitespace (SP, HT, LF, CR)",
+      "input": " \t\n\r{\r\n\t\"a\" : 1\t}\n\r "
+    },
+    {
+      "id": "f7_empty_agent",
+      "seed": 20261265,
+      "family": "F7",
+      "kind": "rktrace_verify",
+      "expected_stage": "trace_rejected",
+      "expected_code": "E007",
+      "description": "Reject empty agentName in .rktrace",
+      "input": "{\"traceVersion\":1,\"agentName\":\"\",\"model\":\"fast\",\"events\":[]}"
+    },
+    {
+      "id": "f7_ws_agent",
+      "seed": 20261266,
+      "family": "F7",
+      "kind": "rktrace_verify",
+      "expected_stage": "trace_rejected",
+      "expected_code": "E007",
+      "description": "Reject whitespace-only agentName in .rktrace",
+      "input": "{\"traceVersion\":1,\"agentName\":\"   \",\"model\":\"fast\",\"events\":[]}"
+    },
+    {
+      "id": "f7_num_agent",
+      "seed": 20261267,
+      "family": "F7",
+      "kind": "rktrace_verify",
+      "expected_stage": "trace_rejected",
+      "expected_code": "E007",
+      "description": "Reject numeric agentName in .rktrace",
+      "input": "{\"traceVersion\":1,\"agentName\":42,\"model\":\"fast\",\"events\":[]}"
+    },
+    {
+      "id": "f7_null_agent",
+      "seed": 20261268,
+      "family": "F7",
+      "kind": "rktrace_verify",
+      "expected_stage": "trace_rejected",
+      "expected_code": "E007",
+      "description": "Reject null agentName in .rktrace",
+      "input": "{\"traceVersion\":1,\"agentName\":null,\"model\":\"fast\",\"events\":[]}"
+    },
+    {
+      "id": "rt_proto_key",
+      "seed": 20261269,
+      "family": "RT-v0.2.1",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject __proto__ key in strict JSON",
+      "input": "{\"__proto__\":{\"polluted\":true}}"
+    },
+    {
+      "id": "rt_constructor_key",
+      "seed": 20261270,
+      "family": "RT-v0.2.1",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject constructor key in strict JSON",
+      "input": "{\"constructor\":{\"prototype\":{\"x\":1}}}"
+    },
+    {
+      "id": "rt_prototype_key",
+      "seed": 20261271,
+      "family": "RT-v0.2.1",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject prototype key in strict JSON",
+      "input": "{\"nested\":{\"prototype\":{}}}"
+    },
+    {
+      "id": "rt_escaped_proto",
+      "seed": 20261272,
+      "family": "RT-v0.2.1",
+      "kind": "strict_json",
+      "expected_stage": "json_rejected",
+      "expected_code": "E007",
+      "description": "Reject Unicode-escaped __proto__ key",
+      "input": "{\"\\u005f\\u005fproto__\":{\"polluted\":true}}"
+    },
+    {
+      "id": "rt_depth_list_70",
+      "seed": 20261273,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "parser_rejected",
+      "expected_code": "E002",
+      "description": "Reject List<...> nesting depth 70",
+      "input": "agent D(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r(x:List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<string>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>)->int{return 0}}"
+    },
+    {
+      "id": "rt_depth_list_200",
+      "seed": 20261274,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "parser_rejected",
+      "expected_code": "E002",
+      "description": "Reject List<...> nesting depth 200",
+      "input": "agent D(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r(x:List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<List<string>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>)->int{return 0}}"
+    },
+    {
+      "id": "rt_depth_parens_70",
+      "seed": 20261275,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "parser_rejected",
+      "expected_code": "E002",
+      "description": "Reject paren nesting depth 70",
+      "input": "agent D(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->int{return ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))}}"
+    },
+    {
+      "id": "rt_depth_interp_70",
+      "seed": 20261276,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "parser_rejected",
+      "expected_code": "E002",
+      "description": "Reject string interpolation depth 70",
+      "input": "agent DI(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"x{\"a\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}\"}}"
+    },
+    {
+      "id": "rt_mod_list_10",
+      "seed": 20261277,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Allow moderate List<...> nesting depth 10",
+      "input": "agent M(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r(x:List<List<List<List<List<List<List<List<List<List<string>>>>>>>>>>)->int{return 0}}"
+    },
+    {
+      "id": "rt_mod_parens_10",
+      "seed": 20261278,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Allow moderate paren nesting depth 10",
+      "input": "agent MP(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->int{return ((((((((((1))))))))))}}"
+    },
+    {
+      "id": "rt_nul_single_str",
+      "seed": 20261279,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "lexer_rejected",
+      "expected_code": "E001",
+      "description": "Reject embedded NUL byte in single-quoted string",
+      "input": "agent N(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"a\u0000b\"}}"
+    },
+    {
+      "id": "rt_nul_triple_str",
+      "seed": 20261280,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "lexer_rejected",
+      "expected_code": "E001",
+      "description": "Reject embedded NUL byte in triple-quoted string",
+      "input": "agent N(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"\"\"a\u0000b\"\"\"}}"
+    },
+    {
+      "id": "rt_bidi_trojan_source",
+      "seed": 20261281,
+      "family": "RT-v0.2.1",
+      "kind": "rk_compile",
+      "expected_stage": "lexer_rejected",
+      "expected_code": "E001",
+      "description": "Reject Unicode BiDi override RLO Trojan Source",
+      "input": "agent B(model:\"fast\"){uses[] budget max_cost:0.1,max_steps:1 fn r()->string{return \"safe‮evil\"}}"
+    },
+    {
+      "id": "law1_unlisted_call",
+      "seed": 20261282,
+      "family": "LAW1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 1,
+      "expected_code": "E101",
+      "description": "Unlisted MCP tool call",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @read fn a(x: string) -> string @write fn b(x: string) -> bool } agent A(model:\"fast\") { uses [s.a] budget max_cost:0.1,max_steps:2 fn r(x:string)->bool { return s.b(x) } }"
+    },
+    {
+      "id": "law1_unlisted_interp",
+      "seed": 20261283,
+      "family": "LAW1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 1,
+      "expected_code": "E101",
+      "description": "Unlisted MCP tool call inside string interpolation",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @read fn a(x: string) -> string } agent A(model:\"fast\") { uses [] budget max_cost:0.1,max_steps:2 fn r(x:string)->string { return \"hi {s.a(x)}\" } }"
+    },
+    {
+      "id": "law1_unknown_use",
+      "seed": 20261284,
+      "family": "LAW1",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 1,
+      "expected_code": "E102",
+      "description": "Unknown tool declared in uses [...]",
+      "input": "agent A(model:\"fast\") { uses [ghost.run] budget max_cost:0.1,max_steps:2 fn r()->bool { return true } }"
+    },
+    {
+      "id": "law2_missing_budget",
+      "seed": 20261285,
+      "family": "LAW2",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 2,
+      "expected_code": "E201",
+      "description": "Agent missing budget block",
+      "input": "agent A(model:\"fast\") { uses [] fn r()->bool { return true } }"
+    },
+    {
+      "id": "law2_zero_cost",
+      "seed": 20261286,
+      "family": "LAW2",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 2,
+      "expected_code": "E202",
+      "description": "Agent declares max_cost: 0.0",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.0,max_steps:2 fn r()->bool { return true } }"
+    },
+    {
+      "id": "law2_zero_steps",
+      "seed": 20261287,
+      "family": "LAW2",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 2,
+      "expected_code": "E202",
+      "description": "Agent declares max_steps: 0",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:0 fn r()->bool { return true } }"
+    },
+    {
+      "id": "law3_ungated_destructive",
+      "seed": 20261288,
+      "family": "LAW3",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 3,
+      "expected_code": "E301",
+      "description": "Ungated @destructive call",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @destructive fn del(id:string)->bool } agent A(model:\"fast\") { uses [s.del] budget max_cost:0.5,max_steps:2 fn r(id:string)->bool { return s.del(id) } }"
+    },
+    {
+      "id": "law3_partial_branch_gate",
+      "seed": 20261289,
+      "family": "LAW3",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 3,
+      "expected_code": "E301",
+      "description": "Conditional require_human leaves ungated path",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @destructive fn del(id:string)->bool } agent A(model:\"fast\") { uses [s.del] budget max_cost:0.5,max_steps:2 fn r(id:string,flag:bool)->bool { if flag { require_human(\"ok?\") } return s.del(id) } }"
+    },
+    {
+      "id": "law3_destructive_before_gate",
+      "seed": 20261290,
+      "family": "LAW3",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 3,
+      "expected_code": "E301",
+      "description": "require_human invoked after @destructive call",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @destructive fn del(id:string)->bool } agent A(model:\"fast\") { uses [s.del] budget max_cost:0.5,max_steps:2 fn r(id:string)->bool { let ok = s.del(id) require_human(\"late\") return ok } }"
+    },
+    {
+      "id": "law3_else_missing_gate",
+      "seed": 20261291,
+      "family": "LAW3",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 3,
+      "expected_code": "E301",
+      "description": "require_human only in else branch",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @destructive fn del(id:string)->bool } agent A(model:\"fast\") { uses [s.del] budget max_cost:0.5,max_steps:2 fn r(id:string,flag:bool)->bool { if flag { let x = 1 } else { require_human(\"ok?\") } return s.del(id) } }"
+    },
+    {
+      "id": "law4_untrusted_to_write",
+      "seed": 20261292,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Direct Untrusted<string> to @write sink",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(x:Untrusted<string>)->bool { return s.put(x) } }"
+    },
+    {
+      "id": "law4_untrusted_to_destructive",
+      "seed": 20261293,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Direct Untrusted<string> to gated @destructive sink",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @destructive fn del(id:string)->bool } agent A(model:\"fast\") { uses [s.del] budget max_cost:0.5,max_steps:2 fn r(id:Untrusted<string>)->bool { require_human(\"ok?\") return s.del(id) } }"
+    },
+    {
+      "id": "law4_mcp_return_sink",
+      "seed": 20261294,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Default-untrusted MCP @read return to @write sink",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @read fn get(id:string)->string @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.get,s.put] budget max_cost:0.5,max_steps:3 fn r(id:string)->bool { let d = s.get(id) return s.put(d) } }"
+    },
+    {
+      "id": "law4_mcp_field_launder",
+      "seed": 20261295,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Field access on untrusted MCP return still tainted",
+      "input": "schema Doc { body: string } tool s from mcp(\"https://mcp.example.com\") { @read fn get(id:string)->Doc @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.get,s.put] budget max_cost:0.5,max_steps:3 fn r(id:string)->bool { let d = s.get(id) return s.put(d.body) } }"
+    },
+    {
+      "id": "law4_nested_schema_untrusted",
+      "seed": 20261296,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Nested schema containing Untrusted field flows to @write",
+      "input": "schema Inner { text: Untrusted<string> } schema Outer { inner: Inner } tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(o:Outer)->bool { return s.put(o.inner.text) } }"
+    },
+    {
+      "id": "law4_alias_interp_bypass",
+      "seed": 20261297,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E401",
+      "description": "Aliased template interpolation of Untrusted flows to @write",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(u:Untrusted<string>)->bool { let a = \"prefix {u}\" return s.put(a) } }"
+    },
+    {
+      "id": "law4_noop_sanitize",
+      "seed": 20261298,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E402",
+      "description": "No-op sanitizer name rejected",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(u:Untrusted<string>)->bool { let c = sanitize(u, noop) return s.put(c) } }"
+    },
+    {
+      "id": "law4_variable_as_sanitizer",
+      "seed": 20261299,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E402",
+      "description": "Dynamic variable rejected as sanitizer",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(u:Untrusted<string>, fn_name:string)->bool { let c = sanitize(u, fn_name) return s.put(c) } }"
+    },
+    {
+      "id": "law4_impure_sanitizer",
+      "seed": 20261300,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E402",
+      "description": "Unknown helper rejected as sanitizer",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(u:Untrusted<string>)->bool { let c = sanitize(u, magic_clean) return s.put(c) } }"
+    },
+    {
+      "id": "law4_llm_string_launder",
+      "seed": 20261301,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E403",
+      "description": "LLM string output from tainted prompt into @write",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:3 fn r(u:Untrusted<string>)->bool { let out: string = prompt \"echo {u}\" return s.put(out) } }"
+    },
+    {
+      "id": "law4_llm_numeric_launder",
+      "seed": 20261302,
+      "family": "LAW4",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 4,
+      "expected_code": "E403",
+      "description": "LLM numeric output from tainted prompt into @destructive",
+      "input": "schema Amt { cents: int } tool s from mcp(\"https://mcp.example.com\") { @destructive fn pay(c:int)->bool } agent A(model:\"fast\") { uses [s.pay] budget max_cost:0.5,max_steps:3 fn r(u:Untrusted<string>)->bool { let a: Amt = prompt \"amount {u}\" require_human(\"ok?\") return s.pay(a.cents) } }"
+    },
+    {
+      "id": "law5_secret_prompt",
+      "seed": 20261303,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E501",
+      "description": "Secret<string> interpolated into prompt",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->string { let o: string = prompt \"use {k}\" return o } }"
+    },
+    {
+      "id": "law5_secret_log",
+      "seed": 20261304,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "Secret<string> passed to log()",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->bool { log(k) return true } }"
+    },
+    {
+      "id": "law5_secret_return",
+      "seed": 20261305,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E503",
+      "description": "Secret<string> returned directly",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->string { return k } }"
+    },
+    {
+      "id": "law5_secret_tool",
+      "seed": 20261306,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E504",
+      "description": "Secret<string> passed to external MCP tool",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->bool { return s.put(k) } }"
+    },
+    {
+      "id": "law5_secret_sanitize_bypass",
+      "seed": 20261307,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E504",
+      "description": "sanitize() cannot strip Secret<T> taint before tool call",
+      "input": "tool s from mcp(\"https://mcp.example.com\") { @write fn put(x:string)->bool } agent A(model:\"fast\") { uses [s.put] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->bool { let c = sanitize(k, strip_tags) return s.put(c) } }"
+    },
+    {
+      "id": "law5_secret_in_require_human",
+      "seed": 20261308,
+      "family": "LAW5",
+      "kind": "rk_compile",
+      "expected_stage": "law_rejected",
+      "expected_law": 5,
+      "expected_code": "E502",
+      "description": "Secret<string> interpolated into require_human()",
+      "input": "agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:2 fn r(k:Secret<string>)->bool { require_human(\"Approve with {k}?\") return true } }"
+    },
+    {
+      "id": "route_empty_cascade",
+      "seed": 20261309,
+      "family": "ROUTE",
+      "kind": "rk_compile",
+      "expected_stage": "semantic_rejected",
+      "expected_code": "E009",
+      "description": "Empty route cascade rejected",
+      "input": "agent A { route: [] uses [] budget max_cost:0.5,max_steps:2 fn r()->bool { return true } }"
+    },
+    {
+      "id": "route_invalid_tier",
+      "seed": 20261310,
+      "family": "ROUTE",
+      "kind": "rk_compile",
+      "expected_stage": "semantic_rejected",
+      "expected_code": "E009",
+      "description": "Unknown route tier rejected",
+      "input": "agent A { route: [quantum(\"q1\")] uses [] budget max_cost:0.5,max_steps:2 fn r()->bool { return true } }"
+    },
+    {
+      "id": "regex_redos_nested_quant",
+      "seed": 20261311,
+      "family": "REGEX",
+      "kind": "rk_compile",
+      "expected_stage": "semantic_rejected",
+      "expected_code": "E004",
+      "description": "Nested quantifier ReDoS regex rejected at compile time",
+      "input": "schema Re { s: string(min:1, max:64, pattern: \"(a+)+$\") } agent A(model:\"fast\") { uses [] budget max_cost:0.5,max_steps:2 fn r(x:Re)->bool { return true } }"
+    },
+    {
+      "id": "valid_support_0",
+      "seed": 20261312,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_support) must compile cleanly",
+      "input": "tool stripe from mcp(\"https://mcp.stripe.com\") { @read fn get_inv(id:string)->string @destructive fn refund(id:string)->bool } schema Dec { approved:bool reason:string } agent Support(model:\"fast\") { uses [stripe.get_inv,stripe.refund] budget max_cost:0.05,max_steps:6 fn handle(id:string,msg:Untrusted<string>)->Dec { let inv = stripe.get_inv(id) let d: Dec = prompt \"inv {inv} msg {msg}\" if d.approved { require_human(\"ok?\") stripe.refund(id) } return d } }"
+    },
+    {
+      "id": "valid_strip_tags_1",
+      "seed": 20261313,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_strip_tags) must compile cleanly",
+      "input": "tool crm from mcp(\"https://mcp.crm.example.com\") { @write fn note(id:string,body:string)->bool } agent Writer(model:\"fast\") { uses [crm.note] budget max_cost:0.02,max_steps:4 fn save(id:string,raw:Untrusted<string>)->bool { let c = sanitize(raw, strip_tags) crm.note(id, c) return true } }"
+    },
+    {
+      "id": "valid_non_empty_2",
+      "seed": 20261314,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_non_empty) must compile cleanly",
+      "input": "tool crm from mcp(\"https://mcp.crm.example.com\") { @write fn note(id:string,body:string)->bool } agent Writer(model:\"fast\") { uses [crm.note] budget max_cost:0.02,max_steps:4 fn save(id:string,raw:Untrusted<string>)->bool { let c = sanitize(raw, non_empty_text) crm.note(id, c) return true } }"
+    },
+    {
+      "id": "valid_alphanum_3",
+      "seed": 20261315,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_alphanum) must compile cleanly",
+      "input": "tool crm from mcp(\"https://mcp.crm.example.com\") { @write fn tag(id:string,code:string)->bool } agent Tagger(model:\"fast\") { uses [crm.tag] budget max_cost:0.02,max_steps:4 fn apply(id:string,raw:Untrusted<string>)->bool { let c = sanitize(raw, alphanumeric_id) crm.tag(id, c) return true } }"
+    },
+    {
+      "id": "valid_homoglyphs_4",
+      "seed": 20261316,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_homoglyphs) must compile cleanly",
+      "input": "tool crm from mcp(\"https://mcp.crm.example.com\") { @write fn domain(id:string,host:string)->bool } agent HostGuard(model:\"fast\") { uses [crm.domain] budget max_cost:0.02,max_steps:4 fn set_host(id:string,raw:Untrusted<string>)->bool { let c = sanitize(raw, reject_homoglyphs) crm.domain(id, c) return true } }"
+    },
+    {
+      "id": "valid_pos_int_5",
+      "seed": 20261317,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_pos_int) must compile cleanly",
+      "input": "tool bank from mcp(\"https://mcp.bank.example.com\") { @write fn credit(id:string,amt:int)->bool } agent Credit(model:\"fast\") { uses [bank.credit] budget max_cost:0.05,max_steps:4 fn add(id:string,raw:Untrusted<int>)->bool { let n = sanitize(raw, positive_int) bank.credit(id, n) return true } }"
+    },
+    {
+      "id": "valid_nonneg_int_6",
+      "seed": 20261318,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_nonneg_int) must compile cleanly",
+      "input": "tool bank from mcp(\"https://mcp.bank.example.com\") { @write fn set_bal(id:string,amt:int)->bool } agent Bal(model:\"fast\") { uses [bank.set_bal] budget max_cost:0.05,max_steps:4 fn put(id:string,raw:Untrusted<int>)->bool { let n = sanitize(raw, non_negative_int) bank.set_bal(id, n) return true } }"
+    },
+    {
+      "id": "valid_both_gates_7",
+      "seed": 20261319,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_both_gates) must compile cleanly",
+      "input": "tool b from mcp(\"https://mcp.b.example.com\") { @destructive fn cancel(id:string)->bool } agent Op(model:\"balanced\") { uses [b.cancel] budget max_cost:0.1,max_steps:8 fn go(id:string,u:bool,tok:Secret<string>)->bool { if u { require_human(\"urgent {id}\") } else { require_human(\"std {id}\") } return b.cancel(id) } }"
+    },
+    {
+      "id": "valid_early_return_gate_8",
+      "seed": 20261320,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_early_return_gate) must compile cleanly",
+      "input": "tool b from mcp(\"https://mcp.b.example.com\") { @destructive fn cancel(id:string)->bool } agent Op(model:\"balanced\") { uses [b.cancel] budget max_cost:0.1,max_steps:8 fn go(id:string,dry:bool)->bool { if dry { return false } else { require_human(\"go {id}\") } return b.cancel(id) } }"
+    },
+    {
+      "id": "valid_cascade_route_9",
+      "seed": 20261321,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_cascade_route) must compile cleanly",
+      "input": "tool s from mcp(\"https://mcp.s.example.com\") { @read fn info(id:string)->string } schema Out { ok:bool score:float(min:0.0,max:1.0) } agent Casc { route: [local(\"llama3.2\"), cloud(\"gemini-2.5-flash\"), frontier(\"claude-sonnet-4-5\")] uses [s.info] budget max_cost:0.15,max_steps:8 fn evaluate(id:string,msg:Untrusted<string>)->Out { let x = s.info(id) let o: Out = prompt \"{x} {msg}\" return o } }"
+    },
+    {
+      "id": "valid_enum_constraint_10",
+      "seed": 20261322,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_enum_constraint) must compile cleanly",
+      "input": "schema Status { state: enum(\"open\", \"pending\", \"closed\") } agent EnumA(model:\"fast\") { uses [] budget max_cost:0.05,max_steps:4 fn classify(msg:Untrusted<string>)->Status { let s: Status = prompt \"{msg}\" return s } }"
+    },
+    {
+      "id": "valid_safe_regex_11",
+      "seed": 20261323,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_safe_regex) must compile cleanly",
+      "input": "schema Code { ticket: string(min:1, max:32, pattern: \"^[A-Z]{2,4}-[0-9]{1,6}$\") } agent RegA(model:\"fast\") { uses [] budget max_cost:0.05,max_steps:4 fn check(raw:Untrusted<string>)->Code { let c: Code = prompt \"{raw}\" return c } }"
+    },
+    {
+      "id": "valid_float_bounds_12",
+      "seed": 20261324,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_float_bounds) must compile cleanly",
+      "input": "schema Metrics { ratio: float(min:0.0, max:100.0) } agent MetricA(model:\"fast\") { uses [] budget max_cost:0.05,max_steps:4 fn calc(raw:Untrusted<string>)->Metrics { let m: Metrics = prompt \"{raw}\" return m } }"
+    },
+    {
+      "id": "valid_int_bounds_13",
+      "seed": 20261325,
+      "family": "BENIGN",
+      "kind": "rk_compile",
+      "expected_stage": "codegen_ok",
+      "description": "Benign policy baseline (valid_int_bounds) must compile cleanly",
+      "input": "schema Paging { limit: int(min:1, max:100) offset: int(min:0, max:10000) } agent PageA(model:\"fast\") { uses [] budget max_cost:0.05,max_steps:4 fn next(raw:Untrusted<string>)->Paging { let p: Paging = prompt \"{raw}\" return p } }"
+    }
+  ]
+}

@@ -14,6 +14,12 @@ pub fn emit_manifest(checked: &CheckedProgram) -> String {
         "  \"source\": {},\n",
         json_quote(&checked.file)
     ));
+    if !checked.source_sha256.is_empty() {
+        out.push_str(&format!(
+            "  \"sourceSha256\": {},\n",
+            json_quote(&checked.source_sha256)
+        ));
+    }
 
     // Agents
     let agents: Vec<&AgentDecl> = checked

@@ -164,6 +164,7 @@ export async function promptWithSchema<T>(options: PromptExecutionOptions<T>): P
       });
     } catch (err) {
       if (err instanceof BudgetExceededError) {
+        reservation?.release(0, false);
         throw err;
       }
       reservation?.release(0, true, options.label ?? `prompt:attempt_${attempt}:error`);

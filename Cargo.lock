@@ -4,4 +4,11 @@ version = 4
 
 [[package]]
 name = "riksu"
-version = "0.2.1"
+version = "0.2.2"
+
+[[package]]
+name = "riksu-stress"
+version = "0.2.2"
+dependencies = [
+ "riksu",
+]

@@ -22,12 +22,23 @@ pub const MAX_ATTESTED_ARTIFACT_BYTES: usize = 4_194_304;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
+#[cfg(all(not(target_arch = "wasm32"), windows))]
+use std::os::windows::fs::MetadataExt;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::diagnostics::{Diagnostic, Span, ERR_IO_SAFETY};
+
+#[cfg(not(target_arch = "wasm32"))]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(not(target_arch = "wasm32"))]
+static INIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(not(target_arch = "wasm32"))]
 const RESERVED_WINDOWS_DEVICES: &[&str] = &[
@@ -618,6 +629,700 @@ pub fn resolve_workspace_write_path(
     }
 
     Ok(resolved)
+}
+
+/// Returns true if `meta` is a symbolic link OR (on Windows) an NTFS reparse point
+/// such as a Junction or mount point (`FILE_ATTRIBUTE_REPARSE_POINT`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_macos_system_alias(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return path == Path::new("/tmp") || path == Path::new("/var");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Validates a single destination path segment unconditionally across all platforms
+/// (rejecting empty segments, NUL bytes, path separators, colons/ADS, dot/parent refs,
+/// trailing dots/spaces, and Windows reserved device names).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn validate_strict_init_segment(seg: &str, raw_context: &str) -> Result<(), Diagnostic> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!("refusing invalid path segment `{}` in `{}`", seg, raw_context),
+            raw_context,
+            Span::point(1, 1),
+        ));
+    }
+    if seg.contains('\0') || seg.contains('/') || seg.contains('\\') {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!("refusing unsafe character in path segment `{}` of `{}`", seg, raw_context),
+            raw_context,
+            Span::point(1, 1),
+        ));
+    }
+    if seg.contains(':') {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!(
+                "refusing path `{}` containing NTFS alternate data stream or colon in segment `{}`",
+                raw_context, seg
+            ),
+            raw_context,
+            Span::point(1, 1),
+        ));
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!(
+                "refusing path `{}` with trailing dot or space in segment `{}`",
+                raw_context, seg
+            ),
+            raw_context,
+            Span::point(1, 1),
+        ));
+    }
+    let stem = seg
+        .split('.')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches([' ', '.']);
+    let upper = stem.to_ascii_uppercase();
+    if RESERVED_WINDOWS_DEVICES.contains(&upper.as_str()) {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!(
+                "refusing reserved Windows device name `{}` in path `{}`",
+                seg, raw_context
+            ),
+            raw_context,
+            Span::point(1, 1),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates and confines the target root directory for `riksu init --ts`.
+/// Runs unconditionally even when `--force` is passed: `--force` NEVER overrides
+/// symlink, NTFS junction/reparse-point, traversal, reserved-device, ADS, or UNC refusals.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn prepare_confined_init_root(
+    raw_dir: &Path,
+    workspace_root: &Path,
+    allow_outside_workspace: bool,
+) -> Result<PathBuf, Diagnostic> {
+    let raw_str = raw_dir.to_string_lossy();
+    if raw_str.is_empty() {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            "target directory must not be empty",
+            "",
+            Span::point(1, 1),
+        ));
+    }
+    if raw_str.contains('\0') {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!("target directory `{}` contains forbidden NUL byte", raw_str),
+            raw_str.as_ref(),
+            Span::point(1, 1),
+        ));
+    }
+    if has_unc_or_device_prefix(raw_str.as_ref()) {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!(
+                "refusing device or UNC directory path `{}` before filesystem resolution",
+                raw_str
+            ),
+            raw_str.as_ref(),
+            Span::point(1, 1),
+        ));
+    }
+
+    let bytes = raw_str.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() == 2 || (bytes[2] != b'/' && bytes[2] != b'\\') {
+            return Err(Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!("refusing drive-relative Windows directory path `{}`", raw_str),
+                raw_str.as_ref(),
+                Span::point(1, 1),
+            ));
+        }
+    }
+
+    // Never permit `..` traversal in `init --ts` `--dir` (even with `--force` or `--allow-outside-workspace`).
+    // Also reject any raw segment with ADS/colon/trailing dot/space/reserved Windows device name.
+    let mut normal_segments: Vec<String> = Vec::new();
+    let mut prefix_and_root: Vec<Component<'_>> = Vec::new();
+    for comp in raw_dir.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                prefix_and_root.push(comp);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!(
+                        "refusing path traversal (`..`) in `--dir` target `{}`",
+                        raw_str
+                    ),
+                    raw_str.as_ref(),
+                    Span::point(1, 1),
+                ));
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg.to_string_lossy();
+                validate_strict_init_segment(seg_str.as_ref(), raw_str.as_ref())?;
+                normal_segments.push(seg_str.into_owned());
+            }
+        }
+    }
+
+    // Enforce workspace containment unless `--allow-outside-workspace` was explicitly passed.
+    if !allow_outside_workspace {
+        let _ = resolve_workspace_write_path(raw_dir, workspace_root, false)?;
+    }
+
+    // Walk left-to-right calling `symlink_metadata` on EVERY existing ancestor and target
+    // component so neither symlinks nor Windows NTFS junctions/reparse points are traversed.
+    let mut cur = if raw_dir.is_absolute() {
+        let mut root_buf = PathBuf::new();
+        for comp in &prefix_and_root {
+            root_buf.push(comp.as_os_str());
+        }
+        root_buf
+    } else {
+        // Also ensure workspace_root itself is not a symlink or junction (except macOS /tmp, /var).
+        let ws_meta = fs::symlink_metadata(workspace_root).map_err(|err| {
+            Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!(
+                    "failed to inspect workspace root `{}`: {}",
+                    workspace_root.display(),
+                    err
+                ),
+                raw_str.as_ref(),
+                Span::point(1, 1),
+            )
+        })?;
+        if is_symlink_or_reparse(&ws_meta) && !is_macos_system_alias(workspace_root) {
+            return Err(Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!(
+                    "refusing to initialize inside symlink or reparse point `{}`",
+                    workspace_root.display()
+                ),
+                raw_str.as_ref(),
+                Span::point(1, 1),
+            ));
+        }
+        if !ws_meta.is_dir() {
+            return Err(Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!(
+                    "workspace root `{}` is not a directory",
+                    workspace_root.display()
+                ),
+                raw_str.as_ref(),
+                Span::point(1, 1),
+            ));
+        }
+        let canon = fs::canonicalize(workspace_root)
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .map_err(|err| {
+                Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!(
+                        "failed to canonicalize workspace root `{}`: {}",
+                        workspace_root.display(),
+                        err
+                    ),
+                    raw_str.as_ref(),
+                    Span::point(1, 1),
+                )
+            })?;
+        canon
+    };
+
+    let mut missing_mode = false;
+    for seg in &normal_segments {
+        let next = cur.join(seg);
+        if missing_mode {
+            cur = next;
+            continue;
+        }
+        match fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) && !is_macos_system_alias(&next) {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to traverse or write through symlink/junction `{}`",
+                            next.display()
+                        ),
+                        raw_str.as_ref(),
+                        Span::point(1, 1),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "target path component `{}` exists and is not a directory",
+                            next.display()
+                        ),
+                        raw_str.as_ref(),
+                        Span::point(1, 1),
+                    ));
+                }
+                cur = if is_macos_system_alias(&next) {
+                    fs::canonicalize(&next)
+                        .map(|p| strip_windows_verbatim_prefix(&p))
+                        .unwrap_or(next)
+                } else {
+                    next
+                };
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                missing_mode = true;
+                cur = next;
+            }
+            Err(err) => {
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!(
+                        "failed to inspect directory component `{}`: {}",
+                        next.display(),
+                        err
+                    ),
+                    raw_str.as_ref(),
+                    Span::point(1, 1),
+                ));
+            }
+        }
+    }
+
+    // For relative paths when `!allow_outside_workspace`, re-verify component-wise prefix.
+    if !allow_outside_workspace {
+        let root_canon = fs::canonicalize(workspace_root)
+            .map(|p| strip_windows_verbatim_prefix(&p))
+            .map_err(|err| {
+                Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!(
+                        "failed to canonicalize workspace root `{}`: {}",
+                        workspace_root.display(),
+                        err
+                    ),
+                    raw_str.as_ref(),
+                    Span::point(1, 1),
+                )
+            })?;
+        if !path_starts_with_normalized(&cur, &root_canon) {
+            return Err(outside_workspace_err(
+                raw_dir,
+                format!(
+                    "refusing to write outside workspace `{}`: `{}` resolves to `{}`",
+                    root_canon.display(),
+                    raw_dir.display(),
+                    cur.display()
+                ),
+            ));
+        }
+    }
+
+    Ok(cur)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_confined_dir_tree(target_root: &Path, file_label: &str) -> Result<(), Diagnostic> {
+    let mut cur = PathBuf::new();
+    for comp in target_root.components() {
+        match comp {
+            Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!("refusing `..` while creating `{}`", target_root.display()),
+                    file_label,
+                    Span::point(1, 1),
+                ));
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(Diagnostic::error(
+                            ERR_IO_SAFETY,
+                            format!("failed to create directory `{}`: {}", cur.display(), err),
+                            file_label,
+                            Span::point(1, 1),
+                        ));
+                    }
+                }
+                let meta = fs::symlink_metadata(&cur).map_err(|err| {
+                    Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!("failed to verify directory `{}`: {}", cur.display(), err),
+                        file_label,
+                        Span::point(1, 1),
+                    )
+                })?;
+                if is_symlink_or_reparse(&meta) && !is_macos_system_alias(&cur) {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to enter symlink or junction `{}`",
+                            cur.display()
+                        ),
+                        file_label,
+                        Span::point(1, 1),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!("path `{}` exists and is not a directory", cur.display()),
+                        file_label,
+                        Span::point(1, 1),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pre-flights and atomically writes `files` under a strictly confined target directory.
+///
+/// Guarantees:
+/// - Rejects path traversal, UNC/device prefixes, ADS, trailing dots/spaces, and Windows
+///   reserved device names unconditionally (even with `--force`).
+/// - Rejects symlinks and Windows NTFS junctions/reparse points on the target root, any
+///   intermediate directory, and any leaf file path unconditionally (even with `--force`).
+/// - Performs a full pre-flight check on every target path before creating any directory or
+///   writing any file; on conflict without `--force`, fails closed listing all conflicts.
+/// - Uses `OpenOptions::create_new(true)` when `--force` is false, and writes to a
+///   create-exclusive sibling temp file + `fs::rename` when `--force` is true (never
+///   opening a pre-existing target path with truncate).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_confined_init_files(
+    raw_dir: &Path,
+    workspace_root: &Path,
+    allow_outside_workspace: bool,
+    force: bool,
+    files: &[(&str, &str)],
+) -> Result<PathBuf, Diagnostic> {
+    let raw_label = raw_dir.to_string_lossy().to_string();
+    let target_root = prepare_confined_init_root(raw_dir, workspace_root, allow_outside_workspace)?;
+
+    let mut conflicts: Vec<&str> = Vec::new();
+    let mut validated_rel_paths: Vec<(PathBuf, &str, &str)> = Vec::with_capacity(files.len());
+
+    // Step A: Pre-flight validation across ALL targets (writes nothing on error).
+    for (rel_str, body) in files {
+        let rel_path = Path::new(rel_str);
+        if rel_path.is_absolute() {
+            return Err(Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!("internal error: init target `{}` must be relative", rel_str),
+                &raw_label,
+                Span::point(1, 1),
+            ));
+        }
+        let mut rel_segs: Vec<String> = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::Normal(s) => {
+                    let s_str = s.to_string_lossy();
+                    validate_strict_init_segment(s_str.as_ref(), rel_str)?;
+                    rel_segs.push(s_str.into_owned());
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!("refusing unsafe relative init target `{}`", rel_str),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+            }
+        }
+        if rel_segs.is_empty() {
+            return Err(Diagnostic::error(
+                ERR_IO_SAFETY,
+                format!("refusing empty relative init target `{}`", rel_str),
+                &raw_label,
+                Span::point(1, 1),
+            ));
+        }
+
+        // Check intermediate directories under target_root
+        let mut walk = target_root.clone();
+        for seg in &rel_segs[..rel_segs.len() - 1] {
+            walk.push(seg);
+            match fs::symlink_metadata(&walk) {
+                Ok(meta) => {
+                    if is_symlink_or_reparse(&meta) {
+                        return Err(Diagnostic::error(
+                            ERR_IO_SAFETY,
+                            format!(
+                                "refusing to traverse intermediate symlink/junction `{}`",
+                                walk.display()
+                            ),
+                            &raw_label,
+                            Span::point(1, 1),
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(Diagnostic::error(
+                            ERR_IO_SAFETY,
+                            format!(
+                                "intermediate path `{}` exists and is not a directory",
+                                walk.display()
+                            ),
+                            &raw_label,
+                            Span::point(1, 1),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => break,
+                Err(err) => {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "failed to inspect intermediate directory `{}`: {}",
+                            walk.display(),
+                            err
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+            }
+        }
+
+        let dest = target_root.join(rel_path);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to write through symlink or junction `{}` (`--force` never overrides symlink/junction refusal)",
+                            dest.display()
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+                if !meta.is_file() {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to overwrite non-regular file `{}`",
+                            dest.display()
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+                if !force {
+                    conflicts.push(*rel_str);
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!("failed to inspect target `{}`: {}", dest.display(), err),
+                    &raw_label,
+                    Span::point(1, 1),
+                ));
+            }
+        }
+
+        validated_rel_paths.push((rel_path.to_path_buf(), *rel_str, *body));
+    }
+
+    if !conflicts.is_empty() {
+        return Err(Diagnostic::error(
+            ERR_IO_SAFETY,
+            format!(
+                "refusing to overwrite existing file(s) in `{}`: {} (pass `--force` to overwrite regular files)",
+                target_root.display(),
+                conflicts.join(", ")
+            ),
+            &raw_label,
+            Span::point(1, 1),
+        ));
+    }
+
+    // Step B: Create target_root and any intermediate parent directories safely.
+    ensure_confined_dir_tree(&target_root, &raw_label)?;
+    for (rel_path, _, _) in &validated_rel_paths {
+        if let Some(parent_rel) = rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent_abs = target_root.join(parent_rel);
+            ensure_confined_dir_tree(&parent_abs, &raw_label)?;
+        }
+    }
+
+    // Step C: Write each file atomically without ever following symlinks/junctions.
+    for (rel_path, rel_str, body) in &validated_rel_paths {
+        let dest = target_root.join(rel_path);
+        if !force {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .map_err(|err| {
+                    Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing atomic create-exclusive write to `{}`: {}",
+                            dest.display(),
+                            err
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    )
+                })?;
+            file.write_all(body.as_bytes()).map_err(|err| {
+                Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!("failed to write `{}`: {}", dest.display(), err),
+                    &raw_label,
+                    Span::point(1, 1),
+                )
+            })?;
+            file.flush().map_err(|err| {
+                Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!("failed to flush `{}`: {}", dest.display(), err),
+                    &raw_label,
+                    Span::point(1, 1),
+                )
+            })?;
+        } else {
+            // Re-check destination immediately before staging temp file.
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to replace symlink, junction, or non-regular file `{}`",
+                            dest.display()
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+            }
+            let parent = dest.parent().unwrap_or(&target_root);
+            let seq = INIT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_name = format!(
+                ".{}.riksu-tmp-{}-{}-{}",
+                dest.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(rel_str),
+                std::process::id(),
+                ts,
+                seq
+            );
+            let tmp_path = parent.join(tmp_name);
+            let mut tmp_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .map_err(|err| {
+                    Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!("failed to stage temp file `{}`: {}", tmp_path.display(), err),
+                        &raw_label,
+                        Span::point(1, 1),
+                    )
+                })?;
+            if let Err(err) = tmp_file.write_all(body.as_bytes()).and_then(|()| tmp_file.flush()) {
+                drop(tmp_file);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!("failed to write staged file `{}`: {}", tmp_path.display(), err),
+                    &raw_label,
+                    Span::point(1, 1),
+                ));
+            }
+            drop(tmp_file);
+
+            // Re-verify destination is still not a symlink/junction before atomic rename.
+            if let Ok(meta) = fs::symlink_metadata(&dest) {
+                if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(Diagnostic::error(
+                        ERR_IO_SAFETY,
+                        format!(
+                            "refusing to replace symlink, junction, or non-regular file `{}`",
+                            dest.display()
+                        ),
+                        &raw_label,
+                        Span::point(1, 1),
+                    ));
+                }
+            }
+
+            if let Err(err) = fs::rename(&tmp_path, &dest) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(Diagnostic::error(
+                    ERR_IO_SAFETY,
+                    format!(
+                        "failed to atomically replace `{}`: {}",
+                        dest.display(),
+                        err
+                    ),
+                    &raw_label,
+                    Span::point(1, 1),
+                ));
+            }
+        }
+    }
+
+    Ok(target_root)
 }
 
 #[cfg(test)]

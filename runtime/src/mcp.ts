@@ -1300,120 +1300,138 @@ export class McpClient {
       }
     }
 
-    let rawResult: unknown;
-    let callCost = options.costUsd ?? this.costPerCall;
-    let handledByHook = false;
-
-    if (this.beforeCall) {
-      const hookOutcome = await this.beforeCall({
-        serverUrl: this.serverUrl,
-        toolName,
-        riskTier,
-        args,
-      });
-      if (hookOutcome.handled) {
-        handledByHook = true;
-        rawResult = hookOutcome.result;
-        if (hookOutcome.costUsd !== undefined) {
-          callCost = hookOutcome.costUsd;
-        }
-      }
-    }
-
     const handler = this.handlers.get(toolName);
-    const isLiveMcp =
-      !handledByHook &&
-      !handler &&
-      !this.mockMode &&
-      /^https?:\/\//i.test(this.serverUrl);
-
-    if (!handledByHook) {
-      if (isLiveMcp) {
-        await this.verifyLiveLockfile(toolName, riskTier);
-      } else {
-        this.verifyStaticLockfile(toolName, riskTier, def);
-      }
+    const couldUseStaticLockfile =
+      !this.beforeCall && (Boolean(handler) || this.mockMode || !/^https?:\/\//i.test(this.serverUrl));
+    if (couldUseStaticLockfile) {
+      this.verifyStaticLockfile(toolName, riskTier, def);
     }
 
-    const budgetAfter = this.budget?.recordStep(callCost, `mcp:${toolName}`);
+    let callCost = options.costUsd ?? this.costPerCall;
+    const reservation = this.budget?.reserveStep(callCost, `mcp:${toolName}`);
+    let rawResult: unknown;
+    let handledByHook = false;
+    let finalResult: unknown;
+    let budgetAfter: BudgetSnapshot | undefined;
 
-    if (!handledByHook) {
-      try {
-        if (handler) {
-          rawResult = await handler(wireArgs, { serverUrl: this.serverUrl, toolName, riskTier });
-        } else if (isLiveMcp) {
-          const rpcResponse = await postMcpJsonRpc<unknown>(
-            this.serverUrl,
-            {
-              jsonrpc: "2.0",
-              id: this.rpcId++,
-              method: "tools/call",
-              params: {
-                name: toolName,
-                arguments: wireArgs,
-              },
-            },
-            {
-              timeoutMs: this.timeoutMs,
-              headers: this.#headers,
-              sessionId: this.sessionId,
-              extraRedactedSecrets: this.#extraRedactedSecrets,
-            },
-          );
-          this.sessionId = rpcResponse.sessionId;
-          if (isPlainObject(rpcResponse.result) && rpcResponse.result.isError === true) {
-            const errText = scrubSecretStrings(
-              extractMcpErrorText(rpcResponse.result),
-              this.#extraRedactedSecrets,
-            );
-            throw new McpToolError(
-              "MCP_TOOL_EXECUTION_FAILED",
-              `MCP tool "${toolName}" returned isError=true: ${errText}`,
-              { serverUrl: this.serverUrl, toolName, riskTier },
-            );
+    try {
+      if (this.beforeCall) {
+        const hookOutcome = await this.beforeCall({
+          serverUrl: this.serverUrl,
+          toolName,
+          riskTier,
+          args,
+        });
+        if (hookOutcome.handled) {
+          handledByHook = true;
+          rawResult = hookOutcome.result;
+          if (hookOutcome.costUsd !== undefined) {
+            const nextCost = hookOutcome.costUsd;
+            if (reservation && nextCost > reservation.estimatedCostUsd) {
+              this.budget?.check(nextCost - reservation.estimatedCostUsd, 0);
+            }
+            callCost = nextCost;
           }
-          rawResult = unwrapMcpCallResult(rpcResponse.result);
-        } else if (options.outputSchema) {
-          rawResult = synthesizeFromSchema(options.outputSchema);
-        } else if (def?.outputSchema) {
-          rawResult = synthesizeFromSchema(def.outputSchema);
-        } else {
-          rawResult = {
-            ok: true,
-            stub: true,
-            serverUrl: this.serverUrl,
-            toolName,
-            args: wireArgs,
-          };
         }
-      } catch (err) {
-        if (err instanceof McpToolError) {
-          throw err;
-        }
-        const message = scrubSecretStrings(
-          err instanceof Error ? err.message : String(err),
-          this.#extraRedactedSecrets,
-        );
-        throw new McpToolError(
-          "MCP_TOOL_EXECUTION_FAILED",
-          `MCP tool "${toolName}" failed: ${message}`,
-          { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
-        );
       }
-    }
 
-    const outputSchema = options.outputSchema ?? def?.outputSchema;
-    let finalResult = rawResult;
-    if (outputSchema) {
-      const outputCheck = outputSchema.safeParse(rawResult);
-      if (!outputCheck.success) {
-        throw new McpToolError(
-          "MCP_OUTPUT_VALIDATION_FAILED",
-          `Output validation failed for MCP tool "${toolName}": ${outputCheck.error.message}`,
-          { serverUrl: this.serverUrl, toolName, riskTier, cause: outputCheck.error },
-        );
+      const isLiveMcp =
+        !handledByHook &&
+        !handler &&
+        !this.mockMode &&
+        /^https?:\/\//i.test(this.serverUrl);
+
+      if (!handledByHook && !couldUseStaticLockfile) {
+        if (isLiveMcp) {
+          await this.verifyLiveLockfile(toolName, riskTier);
+        } else {
+          this.verifyStaticLockfile(toolName, riskTier, def);
+        }
       }
-      finalResult = outputCheck.data;
+
+      if (!handledByHook) {
+        try {
+          if (handler) {
+            rawResult = await handler(wireArgs, { serverUrl: this.serverUrl, toolName, riskTier });
+          } else if (isLiveMcp) {
+            const rpcResponse = await postMcpJsonRpc<unknown>(
+              this.serverUrl,
+              {
+                jsonrpc: "2.0",
+                id: this.rpcId++,
+                method: "tools/call",
+                params: {
+                  name: toolName,
+                  arguments: wireArgs,
+                },
+              },
+              {
+                timeoutMs: this.timeoutMs,
+                headers: this.#headers,
+                sessionId: this.sessionId,
+                extraRedactedSecrets: this.#extraRedactedSecrets,
+              },
+            );
+            this.sessionId = rpcResponse.sessionId;
+            if (isPlainObject(rpcResponse.result) && rpcResponse.result.isError === true) {
+              const errText = scrubSecretStrings(
+                extractMcpErrorText(rpcResponse.result),
+                this.#extraRedactedSecrets,
+              );
+              throw new McpToolError(
+                "MCP_TOOL_EXECUTION_FAILED",
+                `MCP tool "${toolName}" returned isError=true: ${errText}`,
+                { serverUrl: this.serverUrl, toolName, riskTier },
+              );
+            }
+            rawResult = unwrapMcpCallResult(rpcResponse.result);
+          } else if (options.outputSchema) {
+            rawResult = synthesizeFromSchema(options.outputSchema);
+          } else if (def?.outputSchema) {
+            rawResult = synthesizeFromSchema(def.outputSchema);
+          } else {
+            rawResult = {
+              ok: true,
+              stub: true,
+              serverUrl: this.serverUrl,
+              toolName,
+              args: wireArgs,
+            };
+          }
+        } catch (err) {
+          if (err instanceof McpToolError) {
+            throw err;
+          }
+          const message = scrubSecretStrings(
+            err instanceof Error ? err.message : String(err),
+            this.#extraRedactedSecrets,
+          );
+          throw new McpToolError(
+            "MCP_TOOL_EXECUTION_FAILED",
+            `MCP tool "${toolName}" failed: ${message}`,
+            { serverUrl: this.serverUrl, toolName, riskTier, cause: err },
+          );
+        }
+      }
+
+      const outputSchema = options.outputSchema ?? def?.outputSchema;
+      finalResult = rawResult;
+      if (outputSchema) {
+        const outputCheck = outputSchema.safeParse(rawResult);
+        if (!outputCheck.success) {
+          throw new McpToolError(
+            "MCP_OUTPUT_VALIDATION_FAILED",
+            `Output validation failed for MCP tool "${toolName}": ${outputCheck.error.message}`,
+            { serverUrl: this.serverUrl, toolName, riskTier, cause: outputCheck.error },
+          );
+        }
+        finalResult = outputCheck.data;
+      }
+
+      budgetAfter = reservation?.commit(callCost, `mcp:${toolName}`);
+    } catch (err) {
+      reservation?.release(0, false);
+      throw err;
     }
 
     this.callLog.push({

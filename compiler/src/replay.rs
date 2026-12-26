@@ -63,11 +63,21 @@ pub struct TraceEventSummary {
     pub cost_usd: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TraceVerifyOptions<'a> {
+    pub signing_key: Option<&'a [u8]>,
+    pub expected_source_sha256: Option<&'a str>,
+    pub attest_source_sha256: Option<&'a str>,
+    pub require_policy_pin: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceSummary {
     pub trace_version: u64,
     pub agent_name: String,
     pub model: String,
+    pub source_sha256: Option<String>,
+    pub policy_pinned: bool,
     pub outcome: Option<TraceOutcome>,
     pub refusal: Option<RefusalEventSummary>,
     pub events: Vec<TraceEventSummary>,
@@ -87,16 +97,23 @@ impl TraceSummary {
             Some(TraceOutcome::Refused) => " outcome=REFUSED",
             None => "",
         };
+        let policy_part = match &self.source_sha256 {
+            Some(h) if self.policy_pinned => {
+                format!(" policyPinned=true sourceSha256={}", h)
+            }
+            _ => " policyPinned=false".to_string(),
+        };
         let mut out = String::new();
         out.push_str(&format!(
-            "Riksu Replay Plan: agent={} model={}{} total_steps={} from_step={} dry_run={} signed={}\n",
+            "Riksu Replay Plan: agent={} model={}{} total_steps={} from_step={} dry_run={} signed={}{}\n",
             self.agent_name,
             self.model,
             outcome_part,
             total_steps,
             from_step,
             dry_run,
-            self.signed
+            self.signed,
+            policy_part
         ));
         for ev in &self.events {
             if let TraceEventKind::Refusal(r) = &ev.kind {
@@ -231,8 +248,27 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Computes and attaches the per-event SHA-256 hash chain, top-level `integritySha256`,
-/// and optional `integrityKeyId` + `integrityHmacSha256` to a `.rktrace` JSON document.
+fn is_lower_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn event_integrity_preimage(canonical: &str, source_sha256: Option<&str>) -> String {
+    match source_sha256 {
+        Some(h) => format!("riksu.trace.event.v2|sourceSha256={}|{}", h, canonical),
+        None => canonical.to_string(),
+    }
+}
+
+fn root_integrity_preimage(canonical: &str, source_sha256: Option<&str>) -> String {
+    match source_sha256 {
+        Some(h) => format!("riksu.trace.root.v2|sourceSha256={}|{}", h, canonical),
+        None => canonical.to_string(),
+    }
+}
+
+/// Computes and attaches the per-event SHA-256 hash chain, optional domain-separated
+/// `sourceSha256` policy pin, top-level `integritySha256`, and optional
+/// `integrityKeyId` + `integrityHmacSha256` to a `.rktrace` JSON document.
 /// Matches `runtime/src/trace.ts` byte-for-byte.
 pub fn seal_trace_json(
     raw_json: &str,
@@ -249,6 +285,29 @@ pub fn seal_trace_json(
                 root_span,
             ));
         }
+    };
+
+    let source_sha256: Option<String> = match obj.get("sourceSha256") {
+        Some((JsonVal::String(s), sp)) => {
+            if !is_lower_hex64(s) {
+                return Err(Diagnostic::error(
+                    ERR_REPLAY,
+                    "`sourceSha256` must be a 64-character lowercase hex string",
+                    "trace.rktrace",
+                    *sp,
+                ));
+            }
+            Some(s.clone())
+        }
+        Some((_, sp)) => {
+            return Err(Diagnostic::error(
+                ERR_REPLAY,
+                "`sourceSha256` must be a 64-character lowercase hex string",
+                "trace.rktrace",
+                *sp,
+            ));
+        }
+        None => None,
     };
 
     let events_entry = obj.get("events").cloned().ok_or_else(|| {
@@ -289,7 +348,8 @@ pub fn seal_trace_json(
         ev_map.remove("eventSha256");
         ev_map.insert("prevHash".to_string(), (JsonVal::String(prev_hash), ev_span));
         let ev_canonical = canonical_json(&JsonVal::Object(ev_map.clone()));
-        let ev_hash = sha256_hex(ev_canonical.as_bytes());
+        let ev_preimage = event_integrity_preimage(&ev_canonical, source_sha256.as_deref());
+        let ev_hash = sha256_hex(ev_preimage.as_bytes());
         ev_map.insert(
             "eventSha256".to_string(),
             (JsonVal::String(ev_hash.clone()), ev_span),
@@ -312,15 +372,16 @@ pub fn seal_trace_json(
         );
     }
 
-    // `integrityKeyId` (when present) stays inside `canonical_root`.
+    // `sourceSha256` and `integrityKeyId` (when present) stay inside `canonical_root`.
     let canonical_root = canonical_json(&JsonVal::Object(obj.clone()));
-    let root_sha = sha256_hex(canonical_root.as_bytes());
+    let root_preimage = root_integrity_preimage(&canonical_root, source_sha256.as_deref());
+    let root_sha = sha256_hex(root_preimage.as_bytes());
     obj.insert(
         "integritySha256".to_string(),
         (JsonVal::String(root_sha), root_span),
     );
     if let Some((_, key_bytes)) = signing_key {
-        let sig = hmac_sha256_hex(key_bytes, canonical_root.as_bytes());
+        let sig = hmac_sha256_hex(key_bytes, root_preimage.as_bytes());
         obj.insert(
             "integrityHmacSha256".to_string(),
             (JsonVal::String(sig), root_span),
@@ -335,7 +396,7 @@ pub fn parse_and_validate_trace(
     content: &str,
     from_step: usize,
 ) -> Result<TraceSummary, Vec<Diagnostic>> {
-    parse_and_validate_trace_with_key(file, content, from_step, None)
+    parse_and_validate_trace_with_options(file, content, from_step, &TraceVerifyOptions::default())
 }
 
 pub fn parse_and_validate_trace_with_key(
@@ -343,6 +404,25 @@ pub fn parse_and_validate_trace_with_key(
     content: &str,
     from_step: usize,
     signing_key: Option<&[u8]>,
+) -> Result<TraceSummary, Vec<Diagnostic>> {
+    parse_and_validate_trace_with_options(
+        file,
+        content,
+        from_step,
+        &TraceVerifyOptions {
+            signing_key,
+            expected_source_sha256: None,
+            attest_source_sha256: None,
+            require_policy_pin: false,
+        },
+    )
+}
+
+pub fn parse_and_validate_trace_with_options(
+    file: &str,
+    content: &str,
+    from_step: usize,
+    options: &TraceVerifyOptions<'_>,
 ) -> Result<TraceSummary, Vec<Diagnostic>> {
     if from_step == 0 {
         return Err(vec![Diagnostic::error(
@@ -368,6 +448,54 @@ pub fn parse_and_validate_trace_with_key(
     };
 
     let mut errors = Vec::new();
+    let signing_key = options.signing_key;
+
+    let source_sha256: Option<String> = match obj.get("sourceSha256") {
+        Some((JsonVal::String(s), span)) => {
+            if is_lower_hex64(s) {
+                Some(s.clone())
+            } else {
+                errors.push(Diagnostic::error(
+                    ERR_REPLAY,
+                    "`sourceSha256` must be a 64-character lowercase hex string",
+                    file,
+                    *span,
+                ));
+                None
+            }
+        }
+        Some((_, span)) => {
+            errors.push(Diagnostic::error(
+                ERR_REPLAY,
+                "`sourceSha256` must be a 64-character lowercase hex string",
+                file,
+                *span,
+            ));
+            None
+        }
+        None => None,
+    };
+
+    if let Some(exp) = options.expected_source_sha256 {
+        if !is_lower_hex64(exp) {
+            errors.push(Diagnostic::error(
+                ERR_REPLAY,
+                "`--expected-source-sha256` must be a 64-character lowercase hex string",
+                file,
+                root_span,
+            ));
+        }
+    }
+    if let Some(att) = options.attest_source_sha256 {
+        if !is_lower_hex64(att) {
+            errors.push(Diagnostic::error(
+                ERR_REPLAY,
+                "attestation `sourceSha256` must be a 64-character lowercase hex string",
+                file,
+                root_span,
+            ));
+        }
+    }
 
     let trace_version = match obj.get("traceVersion") {
         Some((JsonVal::Number(n), span)) => {
@@ -524,8 +652,9 @@ pub fn parse_and_validate_trace_with_key(
 
                 let mut ev_without_hash = ev_obj.clone();
                 ev_without_hash.remove("eventSha256");
-                let computed_ev_hash =
-                    sha256_hex(canonical_json(&JsonVal::Object(ev_without_hash)).as_bytes());
+                let ev_canonical = canonical_json(&JsonVal::Object(ev_without_hash));
+                let ev_preimage = event_integrity_preimage(&ev_canonical, source_sha256.as_deref());
+                let computed_ev_hash = sha256_hex(ev_preimage.as_bytes());
                 match ev_obj.get("eventSha256") {
                     Some((JsonVal::String(ev_hash), sp)) => {
                         if !is_hex64(ev_hash)
@@ -966,12 +1095,13 @@ pub fn parse_and_validate_trace_with_key(
     }
 
     // Verify top-level `integritySha256` (excluding ONLY `integritySha256` and
-    // `integrityHmacSha256` so `integrityKeyId` is cryptographically bound).
+    // `integrityHmacSha256` so `sourceSha256` and `integrityKeyId` are cryptographically bound).
     let mut root_for_hash = obj.clone();
     root_for_hash.remove("integritySha256");
     root_for_hash.remove("integrityHmacSha256");
     let canonical_root = canonical_json(&JsonVal::Object(root_for_hash));
-    let expected_root_sha = sha256_hex(canonical_root.as_bytes());
+    let root_preimage = root_integrity_preimage(&canonical_root, source_sha256.as_deref());
+    let expected_root_sha = sha256_hex(root_preimage.as_bytes());
 
     let integrity_sha256 = match obj.get("integritySha256") {
         Some((JsonVal::String(sha), sp)) => {
@@ -1023,7 +1153,7 @@ pub fn parse_and_validate_trace_with_key(
             } else {
                 match obj.get("integrityHmacSha256") {
                     Some((JsonVal::String(provided_hmac), sp)) => {
-                        let expected_hmac = hmac_sha256_hex(key_bytes, canonical_root.as_bytes());
+                        let expected_hmac = hmac_sha256_hex(key_bytes, root_preimage.as_bytes());
                         if !is_hex64(provided_hmac)
                             || !constant_time_eq_bytes(
                                 provided_hmac.to_ascii_lowercase().as_bytes(),
@@ -1084,11 +1214,70 @@ pub fn parse_and_validate_trace_with_key(
         },
     }
 
+    match &source_sha256 {
+        None => {
+            if !obj.contains_key("sourceSha256") {
+                if options.require_policy_pin {
+                    errors.push(Diagnostic::error(
+                        ERR_REPLAY,
+                        "unpinned legacy `.rktrace` rejected: `--require-policy-pin` requires a valid `sourceSha256` header",
+                        file,
+                        root_span,
+                    ));
+                } else if options.expected_source_sha256.is_some()
+                    || options.attest_source_sha256.is_some()
+                {
+                    errors.push(Diagnostic::error(
+                        ERR_REPLAY,
+                        "unpinned `.rktrace` is missing `sourceSha256` required for policy verification",
+                        file,
+                        root_span,
+                    ));
+                }
+            }
+        }
+        Some(actual) => {
+            if let Some(exp) = options.expected_source_sha256 {
+                if is_lower_hex64(exp)
+                    && !constant_time_eq_bytes(actual.as_bytes(), exp.as_bytes())
+                {
+                    errors.push(Diagnostic::error(
+                        ERR_REPLAY,
+                        format!(
+                            "trace policy `sourceSha256` mismatch (expected {}, got {})",
+                            exp, actual
+                        ),
+                        file,
+                        root_span,
+                    ));
+                }
+            }
+            if let Some(att) = options.attest_source_sha256 {
+                if is_lower_hex64(att)
+                    && !constant_time_eq_bytes(actual.as_bytes(), att.as_bytes())
+                {
+                    errors.push(Diagnostic::error(
+                        ERR_REPLAY,
+                        format!(
+                            "trace attestation `sourceSha256` mismatch (expected {}, got {})",
+                            att, actual
+                        ),
+                        file,
+                        root_span,
+                    ));
+                }
+            }
+        }
+    }
+
     if errors.is_empty() {
+        let policy_pinned = source_sha256.is_some();
         Ok(TraceSummary {
             trace_version,
             agent_name,
             model,
+            source_sha256,
+            policy_pinned,
             outcome,
             refusal: refusal_summary,
             events,

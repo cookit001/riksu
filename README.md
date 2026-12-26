@@ -1,12 +1,12 @@
-# Riksu (v0.2.1)
+# Riksu (v0.2.2)
 
 **Riksu** (*Akkadian: binding treaty*) is a statically-checked, security-first programming language and compiler for autonomous AI agents. Write `.rk` agent specs verified at compile time against five security laws, and compile them into clean, ejectable TypeScript powered by `riksu/runtime`.
 
 [![Try Playground 2.0: Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
-[![npm v0.2.1](https://img.shields.io/badge/npm-v0.2.1-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
+[![npm v0.2.2](https://img.shields.io/badge/npm-v0.2.2-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
 
-**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.1`) · `403 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
+**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.2`) · `403 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
 
 [![Riksu Playground 2.0: Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
 
@@ -140,10 +140,10 @@ import { providers } from "riksu/runtime";
 
 ## CLI Reference
 
-- `riksu init [dir] [--force]` - Scaffold a runnable starter project (`agent.rk`, `input.json`, `package.json`, `.env.example`, `.gitignore`).
+- `riksu init [dir] [--ts] [--dir <path>] [--force]` - Scaffold a runnable `.rk` starter project (`agent.rk`, `input.json`, `package.json`, `.env.example`, `.gitignore`) or a zero-friction TypeScript workspace (`riksu.policy.ts`, `riksu.verify.ts`).
 - `riksu check <input.rk>` - Run the lexer, parser, typechecker, and 5-law security verifier.
 - `riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]` - Emit `<stem>.ts`, `agent.json`, and optional `<stem>.attest.json`.
-- `riksu verify <file.attest.json> [--signing-key <ENV_VAR>] [--allow-absolute-paths]` - Verify attestation SHA-256 hashes and optional HMAC-SHA256 signatures.
+- `riksu verify <file.attest.json | trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]` - Verify attestation SHA-256 hashes or policy-pinned `.rktrace` bundles with optional HMAC-SHA256 signatures and downgrade protection.
 - `riksu lock <input.rk> [--out <path>] [--live]` - Generate or live-sync a `riksu.lock` MCP tool pinfile.
 - `riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace>] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>]` - Compile and execute an agent method:
   - `--args-file <path.json>`: Load JSON object arguments from disk (strips UTF-8 BOM; mutually exclusive with `--args`).
@@ -156,13 +156,13 @@ import { providers } from "riksu/runtime";
 ## Documentation
 
 - [`docs/SPEC.md`](docs/SPEC.md) - Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.1` hardening status, and security roadmap.
+- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.2` hardening status, and security roadmap.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) - Engineering governance rules and verification workflow.
 - [`SECURITY.md`](SECURITY.md) - Private vulnerability reporting policy.
 
 ## Roadmap
 
-- **Current (`v0.2.1`):** Ships the headless TypeScript runtime (`riksu/runtime`, `riksu/builder`) and Rust compiler/CLI (`riksu check`, `build`, `verify`, `lock`, `run`, `replay`).
+- **Current (`v0.2.2`):** Ships the headless TypeScript runtime (`riksu/runtime`, `riksu/builder`), zero-friction `riksu init --ts` onboarding, policy-pinned `.rktrace` verification, deterministic offline benchmarks (`benchmarks/`), and Rust compiler/CLI (`riksu init`, `check`, `build`, `verify`, `lock`, `run`, `replay`).
 - **Preview UI:** [`examples/biteroute-demo`](examples/biteroute-demo) previews the `/admin` operator runtime console (live budget/policy controls, signed `.rktrace` ledger, and Rust CLI signature inspection).
 - **Upcoming:** A built-in local operator console (`riksu inspect --ui`) is planned for upcoming releases.
 

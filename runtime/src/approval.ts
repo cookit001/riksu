@@ -106,6 +106,36 @@ export function redactSecretsDeep(
     seen.delete(value);
     return out;
   }
+  if (value instanceof Error) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const out: Record<string, unknown> = {
+      name: scrubSecretStrings(value.name, secrets),
+      message: scrubSecretStrings(value.message, secrets),
+    };
+    if (typeof value.stack === "string") {
+      out.stack = scrubSecretStrings(value.stack, secrets);
+    }
+    if ("cause" in value && (value as { cause?: unknown }).cause !== undefined) {
+      out.cause = redactSecretsDeep((value as { cause?: unknown }).cause, secrets, seen);
+    }
+    const src = value as unknown as Record<string, unknown>;
+    for (const key of Object.keys(src)) {
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
+      Object.defineProperty(out, key, {
+        value: redactSecretsDeep(src[key], secrets, seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    seen.delete(value);
+    return out;
+  }
   if (typeof value === "object" && value !== null) {
     if (seen.has(value)) {
       return "[Circular]";

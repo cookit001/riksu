@@ -5,7 +5,8 @@
   "scripts": {
     "record:hormozi": "node record.mjs --captions",
     "record:raw": "node record.mjs --raw",
-    "verify": "node record.mjs --verify-only"
+    "verify": "node record.mjs --verify-only",
+    "render:v0.2.2": "node render-v022-launch.mjs"
   },
   "dependencies": {
     "@ffmpeg-installer/ffmpeg": "^1.1.0",

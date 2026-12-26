@@ -12,6 +12,7 @@ import {
 } from "./approval.js";
 import type { Untrusted } from "./security.js";
 import { BudgetGuard } from "./budget.js";
+import { RiksuError } from "./errors.js";
 import {
   MockLlmProvider,
   isCascadeLlmProvider,
@@ -37,6 +38,7 @@ import type { TraceRecorder } from "./trace.js";
 export interface RiksuRuntimeOptions {
   agentName?: string;
   model?: string;
+  sourceSha256?: string;
   budget?: BudgetGuard | { maxCost: number; maxSteps: number };
   llm?: LlmProvider;
   maxRetries?: number;
@@ -72,6 +74,7 @@ export class RiksuRuntime {
   readonly #redactedSecrets: string[];
   private readonly mockMode?: boolean;
   private readonly traceRecorder?: TraceRecorder;
+  #sourceSha256?: string;
   private readonly mcpBeforeCall?: McpBeforeCallHook;
   private readonly mcpClients = new Map<string, McpClient>();
 
@@ -99,6 +102,9 @@ export class RiksuRuntime {
     this.traceRecorder = options.traceRecorder;
     if (this.traceRecorder && this.#redactedSecrets.length > 0) {
       this.traceRecorder.addRedactedSecrets(this.#redactedSecrets);
+    }
+    if (options.sourceSha256 !== undefined) {
+      this.bindPolicySourceSha256(options.sourceSha256);
     }
     this.mcpBeforeCall = options.mcpBeforeCall;
     if (isCascadeLlmProvider(baseLlm)) {
@@ -145,6 +151,32 @@ export class RiksuRuntime {
       onApprovalRequired: options.onApprovalRequired,
       redactedSecrets: this.#redactedSecrets,
     });
+  }
+
+  /**
+   * Binds the canonical LF `.rk` policy `sourceSha256` (64 lowercase hex chars) to this
+   * runtime and its attached `TraceRecorder`. Fails closed if rebound to a different hash.
+   */
+  bindPolicySourceSha256(sourceSha256: string): void {
+    if (typeof sourceSha256 !== "string" || !/^[0-9a-f]{64}$/.test(sourceSha256)) {
+      throw new RiksuError(
+        "INVALID_SOURCE_SHA256",
+        "Policy sourceSha256 must be a 64-character lowercase hex string",
+      );
+    }
+    if (this.#sourceSha256 !== undefined && this.#sourceSha256 !== sourceSha256) {
+      throw new RiksuError(
+        "POLICY_HASH_MISMATCH",
+        `Cannot rebind runtime sourceSha256 from ${this.#sourceSha256} to ${sourceSha256}`,
+      );
+    }
+    this.#sourceSha256 = sourceSha256;
+    this.traceRecorder?.setSourceSha256(sourceSha256);
+  }
+
+  /** Returns the bound canonical `.rk` policy `sourceSha256`, if any. */
+  getPolicySourceSha256(): string | undefined {
+    return this.#sourceSha256;
   }
 
   /** Executes a structured LLM prompt validated against `schema` with automatic retries. */

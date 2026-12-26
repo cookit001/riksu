@@ -155,6 +155,7 @@ export class CascadeLlmProvider implements CascadeCapableProvider {
         };
       } catch (err) {
         if (err instanceof BudgetExceededError) {
+          reservation?.release(0, false);
           throw err;
         }
         reservation?.release(0, true, `cascade:${tierSpec.tier}:${tierSpec.model}:error`);
@@ -232,6 +233,7 @@ export class CascadeLlmProvider implements CascadeCapableProvider {
           });
         } catch (err) {
           if (err instanceof BudgetExceededError) {
+            reservation?.release(0, false);
             throw err;
           }
           // Failed HTTP/timeout attempt still consumes its step before escalating.

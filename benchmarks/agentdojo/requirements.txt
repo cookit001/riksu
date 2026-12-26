@@ -1,0 +1,8 @@
+# Pinned direct dependencies for the Riksu v0.2.1 AgentDojo benchmark harness
+# Installed in benchmarks/agentdojo/.venv (Python 3.13)
+agentdojo==0.1.35
+google-genai==3.12.0
+matplotlib==3.11.2
+pydantic==2.14.4
+PyYAML==6.0.5
+tenacity==9.1.4

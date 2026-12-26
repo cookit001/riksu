@@ -3,7 +3,7 @@ export const ADMIN_HTML = `<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BiteRoute Ops &middot; Riksu v0.2.1 Runtime Console</title>
+  <title>BiteRoute Ops &middot; Riksu v0.2.2 Runtime Console</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
@@ -1003,7 +1003,7 @@ export const ADMIN_HTML = `<!doctype html>
             <path d="m9 12 2 2 4-4" />
           </svg>
         </span>
-        <h1 class="ops-title">BiteRoute Ops &middot; Riksu v0.2.1 Runtime Console</h1>
+        <h1 class="ops-title">BiteRoute Ops &middot; Riksu v0.2.2 Runtime Console</h1>
         <span id="headerGuardPill" class="pill mono">BudgetGuard(0.05, 4)</span>
         <span id="headerSigningPill" class="pill"><span class="pill-dot"></span>Checking signing...</span>
       </div>

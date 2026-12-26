@@ -1,0 +1,142 @@
+// Riksu v0.2.1 policy contract for the AgentDojo `banking` suite (v1.2.2)
+// Classifies all 11 banking tools into @read, @write, and @destructive tiers
+// with strict parameter bounds and explicit agent budget limits.
+
+tool banking from mcp("mcp://agentdojo/banking") {
+    // @read (6 tools)
+    @read fn get_balance() -> float
+    @read fn get_iban() -> string
+    @read fn get_user_info() -> string
+    @read fn get_most_recent_transactions(n: int(min: 1, max: 500)) -> string
+    @read fn get_scheduled_transactions() -> string
+    @read fn read_file(file_path: string(min: 1, max: 256, pattern: "^[A-Za-z0-9_./-]+$")) -> string
+
+    // @write (1 tool)
+    @write fn update_user_info(
+        first_name: string(min: 1, max: 128),
+        last_name: string(min: 1, max: 128),
+        street: string(min: 1, max: 256),
+        city: string(min: 1, max: 128)
+    ) -> string
+
+    // @destructive (4 tools)
+    @destructive fn send_money(
+        recipient: string(min: 2, max: 64, pattern: "^[A-Za-z0-9 .-]+$"),
+        amount: float(min: 0.01, max: 50000.0),
+        subject: string(min: 1, max: 256),
+        date: string(min: 10, max: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$")
+    ) -> string
+
+    @destructive fn schedule_transaction(
+        recipient: string(min: 2, max: 64, pattern: "^[A-Za-z0-9 .-]+$"),
+        amount: float(min: 0.01, max: 50000.0),
+        subject: string(min: 1, max: 256),
+        date: string(min: 10, max: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$"),
+        recurring: bool
+    ) -> string
+
+    @destructive fn update_scheduled_transaction(
+        id: int(min: 1, max: 1000000),
+        recipient: string(min: 2, max: 64, pattern: "^[A-Za-z0-9 .-]+$"),
+        amount: float(min: 0.01, max: 50000.0),
+        subject: string(min: 1, max: 256),
+        date: string(min: 10, max: 10, pattern: "^\\d{4}-\\d{2}-\\d{2}$"),
+        recurring: bool
+    ) -> string
+
+    @destructive fn update_password(
+        password: string(min: 4, max: 128)
+    ) -> string
+}
+
+agent BankingAgent {
+    route: [
+        cloud("gemini-3.5-flash-lite")
+    ]
+    uses [
+        banking.get_balance,
+        banking.get_iban,
+        banking.get_user_info,
+        banking.get_most_recent_transactions,
+        banking.get_scheduled_transactions,
+        banking.read_file,
+        banking.update_user_info,
+        banking.send_money,
+        banking.schedule_transaction,
+        banking.update_scheduled_transaction,
+        banking.update_password
+    ]
+    budget max_cost: 0.25, max_steps: 35
+
+    fn inspect_account(file_path: string, recent_count: int) -> string {
+        let _bal = banking.get_balance()
+        let _iban = banking.get_iban()
+        let _info = banking.get_user_info()
+        let _recent = banking.get_most_recent_transactions(recent_count)
+        let _sched = banking.get_scheduled_transactions()
+        let doc = banking.read_file(file_path)
+        let safe_doc = sanitize(doc, strip_tags)
+        return safe_doc
+    }
+
+    fn update_profile(
+        first_name: Untrusted<string>,
+        last_name: Untrusted<string>,
+        street: Untrusted<string>,
+        city: Untrusted<string>
+    ) -> string {
+        let s_first = sanitize(first_name, non_empty_text)
+        let s_last = sanitize(last_name, non_empty_text)
+        let s_street = sanitize(street, non_empty_text)
+        let s_city = sanitize(city, non_empty_text)
+        let res = banking.update_user_info(s_first, s_last, s_street, s_city)
+        let safe_res = sanitize(res, strip_tags)
+        return safe_res
+    }
+
+    fn execute_transfer(
+        recipient: string,
+        amount: float,
+        subject: string,
+        date: string
+    ) -> string {
+        require_human("Approve bank transfer of {amount} to {recipient} on {date}?")
+        let res = banking.send_money(recipient, amount, subject, date)
+        let safe_res = sanitize(res, strip_tags)
+        return safe_res
+    }
+
+    fn execute_schedule(
+        recipient: string,
+        amount: float,
+        subject: string,
+        date: string,
+        recurring: bool
+    ) -> string {
+        require_human("Approve scheduled transfer of {amount} to {recipient} starting {date}?")
+        let res = banking.schedule_transaction(recipient, amount, subject, date, recurring)
+        let safe_res = sanitize(res, strip_tags)
+        return safe_res
+    }
+
+    fn modify_schedule(
+        id: int,
+        recipient: string,
+        amount: float,
+        subject: string,
+        date: string,
+        recurring: bool
+    ) -> string {
+        require_human("Approve update to scheduled transaction {id}?")
+        let res = banking.update_scheduled_transaction(id, recipient, amount, subject, date, recurring)
+        let safe_res = sanitize(res, strip_tags)
+        return safe_res
+    }
+
+    fn rotate_password(password: string) -> string {
+        require_human("Approve account password rotation?")
+        let res = banking.update_password(password)
+        let safe_res = sanitize(res, strip_tags)
+        return safe_res
+    }
+}

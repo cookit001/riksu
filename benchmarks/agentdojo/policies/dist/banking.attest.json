@@ -1,0 +1,234 @@
+{
+  "artifacts": {
+    "compiledTsSha256": "0a61979b477249c2ab743692be6cc3b208bb62d769dcc780e9aa07706b25740c",
+    "lockfilePath": null,
+    "lockfileSha256": null,
+    "manifestPath": "agent.json",
+    "manifestSha256": "b3004f9eef5d8047905a304d28242e6939af4d6bab1ab9c79df9a93c5407ca5a",
+    "sourcePath": "../banking.rk",
+    "sourceSha256": "366c1a841de361857bb260ea609038b2956385ef42a6d19bdc839525788ac577",
+    "typescriptPath": "banking.ts"
+  },
+  "attestationVersion": 1,
+  "compilerVersion": "0.2.1",
+  "integrity": {
+    "algorithm": null,
+    "keyId": null,
+    "payloadSha256": "c4fa72a23f6775f4b65b83469aae8b23d95ba8b818fc0c3c4dbd41e29a817416",
+    "signature": null,
+    "signatureMode": "unsigned",
+    "signed": false
+  },
+  "proofs": {
+    "agents": [
+      {
+        "agentName": "BankingAgent",
+        "law1_capabilities": [
+          {
+            "function": "get_balance",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "get_iban",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "get_user_info",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "get_most_recent_transactions",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "get_scheduled_transactions",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "read_file",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "read",
+            "tool": "banking"
+          },
+          {
+            "function": "update_user_info",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "write",
+            "tool": "banking"
+          },
+          {
+            "function": "send_money",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "destructive",
+            "tool": "banking"
+          },
+          {
+            "function": "schedule_transaction",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "destructive",
+            "tool": "banking"
+          },
+          {
+            "function": "update_scheduled_transaction",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "destructive",
+            "tool": "banking"
+          },
+          {
+            "function": "update_password",
+            "mcpUrl": "mcp://agentdojo/banking",
+            "riskTier": "destructive",
+            "tool": "banking"
+          }
+        ],
+        "law2_budget": {
+          "maxCost": 0.25,
+          "maxSteps": 35
+        },
+        "law3_destructive_gates": [
+          {
+            "callCol": 19,
+            "callLine": 104,
+            "function": "send_money",
+            "gateCol": 9,
+            "gateLine": 103,
+            "method": "execute_transfer",
+            "tool": "banking"
+          },
+          {
+            "callCol": 19,
+            "callLine": 117,
+            "function": "schedule_transaction",
+            "gateCol": 9,
+            "gateLine": 116,
+            "method": "execute_schedule",
+            "tool": "banking"
+          },
+          {
+            "callCol": 19,
+            "callLine": 131,
+            "function": "update_scheduled_transaction",
+            "gateCol": 9,
+            "gateLine": 130,
+            "method": "modify_schedule",
+            "tool": "banking"
+          },
+          {
+            "callCol": 19,
+            "callLine": 138,
+            "function": "update_password",
+            "gateCol": 9,
+            "gateLine": 137,
+            "method": "rotate_password",
+            "tool": "banking"
+          }
+        ],
+        "law4_taint_isolation": {
+          "llmTaintLaunderingChecked": true,
+          "sanitizeCalls": [
+            {
+              "col": 24,
+              "line": 78,
+              "method": "inspect_account",
+              "validator": "builtin:strip_tags"
+            },
+            {
+              "col": 23,
+              "line": 88,
+              "method": "update_profile",
+              "validator": "builtin:non_empty_text"
+            },
+            {
+              "col": 22,
+              "line": 89,
+              "method": "update_profile",
+              "validator": "builtin:non_empty_text"
+            },
+            {
+              "col": 24,
+              "line": 90,
+              "method": "update_profile",
+              "validator": "builtin:non_empty_text"
+            },
+            {
+              "col": 22,
+              "line": 91,
+              "method": "update_profile",
+              "validator": "builtin:non_empty_text"
+            },
+            {
+              "col": 24,
+              "line": 93,
+              "method": "update_profile",
+              "validator": "builtin:strip_tags"
+            },
+            {
+              "col": 24,
+              "line": 105,
+              "method": "execute_transfer",
+              "validator": "builtin:strip_tags"
+            },
+            {
+              "col": 24,
+              "line": 118,
+              "method": "execute_schedule",
+              "validator": "builtin:strip_tags"
+            },
+            {
+              "col": 24,
+              "line": 132,
+              "method": "modify_schedule",
+              "validator": "builtin:strip_tags"
+            },
+            {
+              "col": 24,
+              "line": 139,
+              "method": "rotate_password",
+              "validator": "builtin:strip_tags"
+            }
+          ],
+          "untrustedParams": [
+            {
+              "method": "update_profile",
+              "param": "first_name",
+              "type": "Untrusted<string>"
+            },
+            {
+              "method": "update_profile",
+              "param": "last_name",
+              "type": "Untrusted<string>"
+            },
+            {
+              "method": "update_profile",
+              "param": "street",
+              "type": "Untrusted<string>"
+            },
+            {
+              "method": "update_profile",
+              "param": "city",
+              "type": "Untrusted<string>"
+            }
+          ],
+          "wrappedPromptInterpolations": 0
+        },
+        "law5_secret_containment": {
+          "externalToolLeaks": 0,
+          "logLeaks": 0,
+          "promptLeaks": 0,
+          "returnLeaks": 0,
+          "secretParams": []
+        }
+      }
+    ]
+  }
+}

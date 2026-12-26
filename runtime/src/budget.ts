@@ -1,7 +1,5 @@
 import { BudgetExceededError, RiksuError } from "./errors.js";
 
-const COST_EPSILON = 1e-9;
-
 export interface BudgetUsageEntry {
   step: number;
   costUsd: number;
@@ -92,9 +90,11 @@ export class BudgetGuard {
       throw new BudgetExceededError("steps", projectedSteps, this.maxSteps);
     }
 
-    const projectedCost = this.spentCost + this.reservedCost + additionalCost;
-    if (projectedCost > this.maxCost + COST_EPSILON) {
-      throw new BudgetExceededError("cost", roundUsd(projectedCost), this.maxCost);
+    const projectedCost = roundUsd(
+      this.spentCost + this.reservedCost + roundUsd(additionalCost),
+    );
+    if (projectedCost > roundUsd(this.maxCost)) {
+      throw new BudgetExceededError("cost", projectedCost, this.maxCost);
     }
   }
 
@@ -127,7 +127,7 @@ export class BudgetGuard {
           label: finalLabel ?? label,
           timestamp: new Date().toISOString(),
         });
-        if (this.spentCost > this.maxCost + COST_EPSILON) {
+        if (this.spentCost > roundUsd(this.maxCost)) {
           throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
         }
         return this.snapshot();
@@ -151,7 +151,7 @@ export class BudgetGuard {
             label: finalLabel ?? `${label}:failed`,
             timestamp: new Date().toISOString(),
           });
-          if (this.spentCost > this.maxCost + COST_EPSILON) {
+          if (this.spentCost > roundUsd(this.maxCost)) {
             throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
           }
         }
@@ -185,6 +185,14 @@ export class BudgetGuard {
       timestamp: new Date().toISOString(),
     });
     return this.snapshot();
+  }
+
+  /** Returns active in-flight reserved USD cost and steps. */
+  reserved(): { cost: number; steps: number } {
+    return {
+      cost: this.reservedCost,
+      steps: this.reservedSteps,
+    };
   }
 
   /** Returns remaining USD cost and steps (accounting for active reservations). */
