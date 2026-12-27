@@ -1,15 +1,17 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { HighlightStyle, StreamLanguage, syntaxHighlighting } from "@codemirror/language";
 import { lintGutter, setDiagnostics, type Diagnostic as CmDiagnostic } from "@codemirror/lint";
-import { EditorState } from "@codemirror/state";
 import {
+  Decoration,
   EditorView,
   drawSelection,
   highlightActiveLine,
   highlightActiveLineGutter,
   keymap,
   lineNumbers,
+  type DecorationSet,
 } from "@codemirror/view";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "preact/hooks";
 import type { WasmDiagnostic } from "../types";
@@ -166,26 +168,50 @@ const riksuLanguage = StreamLanguage.define<RiksuStreamState>({
 });
 
 const riksuHighlight = HighlightStyle.define([
-  { tag: tags.keyword, color: "#7dd3fc", fontWeight: "600" },
-  { tag: tags.typeName, color: "#c4b5fd" },
-  { tag: tags.meta, color: "#fbbf24", fontWeight: "600" },
-  { tag: tags.string, color: "#86efac" },
-  { tag: tags.number, color: "#fda4af" },
-  { tag: tags.comment, color: "#64748b", fontStyle: "italic" },
-  { tag: tags.operator, color: "#94a3b8" },
-  { tag: tags.special(tags.variableName), color: "#67e8f9" },
-  { tag: tags.variableName, color: "#e2e8f0" },
+  { tag: tags.keyword, color: "#E6EDF3", fontWeight: "600" },
+  { tag: tags.typeName, color: "#B8C4D4" },
+  { tag: tags.meta, color: "#F59E0B", fontWeight: "500" },
+  { tag: tags.string, color: "#8EC9A3" },
+  { tag: tags.number, color: "#D2A87A" },
+  { tag: tags.comment, color: "#6A737D", fontStyle: "italic" },
+  { tag: tags.operator, color: "#8B949E" },
+  { tag: tags.special(tags.variableName), color: "#C9D1D9" },
+  { tag: tags.variableName, color: "#E6EDF3" },
 ]);
+
+const setErrorLinesEffect = StateEffect.define<number[]>();
+
+const errorLineDecoration = Decoration.line({ class: "cm-riksu-error-line" });
+
+const errorLinesField = StateField.define<DecorationSet>({
+  create() {
+    return Decoration.none;
+  },
+  update(decorations, tr) {
+    decorations = decorations.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setErrorLinesEffect)) {
+        const lineNums = [...new Set(effect.value)]
+          .filter((n) => n >= 1 && n <= tr.state.doc.lines)
+          .sort((a, b) => a - b);
+        const ranges = lineNums.map((n) => errorLineDecoration.range(tr.state.doc.line(n).from));
+        return Decoration.set(ranges);
+      }
+    }
+    return decorations;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 const riksuTheme = EditorView.theme(
   {
     "&": {
       height: "100%",
-      backgroundColor: "#0a0e14",
-      color: "#e2e8f0",
-      fontSize: "13.5px",
+      backgroundColor: "#0B0D10",
+      color: "#E6EDF3",
+      fontSize: "14px",
       fontFamily:
-        'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+        '"JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace',
     },
     ".cm-scroller": {
       overflow: "auto",
@@ -195,53 +221,79 @@ const riksuTheme = EditorView.theme(
     },
     ".cm-content": {
       padding: "12px 0",
-      caretColor: "#38bdf8",
+      caretColor: "#E6EDF3",
     },
     ".cm-line": {
-      padding: "0 14px",
+      padding: "0 16px 0 12px",
     },
     ".cm-gutters": {
-      backgroundColor: "#0d121a",
-      color: "#64748b",
-      borderRight: "1px solid #1e293b",
-      minWidth: "46px",
+      backgroundColor: "#0E1115",
+      color: "#5C6570",
+      borderRight: "1px solid #1F242D",
+      minWidth: "48px",
+    },
+    ".cm-lineNumbers .cm-gutterElement": {
+      padding: "0 8px 0 6px",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(56, 189, 248, 0.06)",
+      backgroundColor: "rgba(230, 237, 243, 0.035)",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "rgba(56, 189, 248, 0.1)",
-      color: "#bae6fd",
+      backgroundColor: "rgba(230, 237, 243, 0.05)",
+      color: "#E6EDF3",
+    },
+    ".cm-riksu-error-line": {
+      backgroundColor: "rgba(239, 68, 68, 0.08)",
+      boxShadow: "inset 2px 0 0 #EF4444",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(56, 189, 248, 0.25) !important",
+      backgroundColor: "rgba(139, 148, 158, 0.28) !important",
     },
     ".cm-lintRange-error": {
       backgroundImage: "none",
-      textDecoration: "underline wavy #f87171",
+      textDecoration: "underline wavy #EF4444",
       textUnderlineOffset: "3px",
-      backgroundColor: "rgba(239, 68, 68, 0.12)",
+      backgroundColor: "rgba(239, 68, 68, 0.14)",
     },
     ".cm-lintRange-warning": {
       backgroundImage: "none",
-      textDecoration: "underline wavy #fbbf24",
+      textDecoration: "underline wavy #F59E0B",
       textUnderlineOffset: "3px",
     },
     ".cm-gutter-lint": {
       width: "14px",
     },
     ".cm-lint-marker-error": {
-      content: '""',
+      backgroundColor: "#EF4444",
+      borderRadius: "2px",
+      width: "6px",
+      height: "6px",
+      marginTop: "6px",
+      marginLeft: "4px",
+    },
+    ".cm-lint-marker-warning": {
+      backgroundColor: "#F59E0B",
+      borderRadius: "2px",
+      width: "6px",
+      height: "6px",
+      marginTop: "6px",
+      marginLeft: "4px",
     },
     ".cm-tooltip": {
-      backgroundColor: "#111827",
-      border: "1px solid #334155",
-      borderRadius: "8px",
-      color: "#f1f5f9",
-      boxShadow: "0 12px 28px rgba(0, 0, 0, 0.45)",
+      backgroundColor: "#111418",
+      border: "1px solid #1F242D",
+      borderRadius: "4px",
+      color: "#E6EDF3",
+      fontFamily:
+        '"JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontSize: "12px",
     },
     ".cm-diagnostic-error": {
-      borderLeft: "3px solid #ef4444",
+      borderLeft: "2px solid #EF4444",
+      padding: "6px 10px",
+    },
+    ".cm-diagnostic-warning": {
+      borderLeft: "2px solid #F59E0B",
       padding: "6px 10px",
     },
   },
@@ -337,6 +389,7 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
       extensions: [
         lineNumbers(),
         lintGutter(),
+        errorLinesField,
         highlightActiveLineGutter(),
         highlightActiveLine(),
         drawSelection(),
@@ -407,7 +460,12 @@ export function RiksuEditor({ value, diagnostics, jumpTarget, onChange, onCursor
       return;
     }
     const cmDiags = toCmDiagnostics(view.state, diagnostics);
-    view.dispatch(setDiagnostics(view.state, cmDiags));
+    const errorLines = diagnostics
+      .filter((d) => d.severity !== "warning")
+      .map((d) => Math.floor(Number.isFinite(d.line) ? d.line : 0));
+    view.dispatch(setDiagnostics(view.state, cmDiags), {
+      effects: setErrorLinesEffect.of(errorLines),
+    });
   }, [diagnostics]);
 
   // Jump to diagnostic line when user clicks a card's line pill

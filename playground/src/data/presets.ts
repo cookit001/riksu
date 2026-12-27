@@ -218,6 +218,43 @@ agent PayAgent(model: "fast") {
 
 export const EXTRA_PRESETS: ExtraPreset[] = [
   {
+    id: "undeclared-tool",
+    label: "L1 · E101 — Undeclared tool call",
+    lawBadge: "Law 1 · E101",
+    defaultTab: "diagnostics",
+    code: `tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+    @write fn issue_credit(id: string, amount: int) -> bool
+}
+
+agent BillingReader(model: "fast") {
+    uses [stripe.get_invoice]
+    budget max_cost: 0.05, max_steps: 4
+
+    fn check(id: string) -> bool {
+        let _inv = stripe.get_invoice(id)
+        return stripe.issue_credit(id, 100)
+    }
+}`,
+  },
+  {
+    id: "missing-budget",
+    label: "L2 · E201 — Missing agent budget",
+    lawBadge: "Law 2 · E201",
+    defaultTab: "diagnostics",
+    code: `tool stripe from mcp("https://mcp.stripe.com") {
+    @read fn get_invoice(id: string) -> Invoice
+}
+
+agent UnboundedAgent(model: "fast") {
+    uses [stripe.get_invoice]
+
+    fn check(id: string) -> Invoice {
+        return stripe.get_invoice(id)
+    }
+}`,
+  },
+  {
     id: "support-agent",
     label: "Valid: Support Agent",
     lawBadge: "All 5 Laws",

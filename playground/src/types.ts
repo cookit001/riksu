@@ -187,12 +187,14 @@ export type ToggleScenarioId =
 
 export type PresetId =
   | ToggleScenarioId
+  | "undeclared-tool"
+  | "missing-budget"
   | "support-agent"
   | "cascade-agent"
   | "gate-bypass"
   | "secret-leak";
 
-export type OutputTab = "diagnostics" | "typescript" | "manifest" | "lockfile";
+export type OutputTab = "diagnostics" | "typescript" | "manifest";
 
 export type TierId = 1 | 2 | 3 | 4;
 
