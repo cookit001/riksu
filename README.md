@@ -157,6 +157,7 @@ import { providers } from "riksu/runtime";
 
 - [`docs/SPEC.md`](docs/SPEC.md) - Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
 - [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.2` hardening status, and security roadmap.
+- [`ROADMAP.md`](ROADMAP.md) - Unified `v0.2.3` → `v1.0.0` foundation roadmap and doc-lockstep release gate.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) - Engineering governance rules and verification workflow.
 - [`SECURITY.md`](SECURITY.md) - Private vulnerability reporting policy.
 

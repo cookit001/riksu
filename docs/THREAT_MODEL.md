@@ -1,6 +1,6 @@
 # Riksu Security Threat Model & Hardening Blueprint (`docs/THREAT_MODEL.md`)
 
-This document is the authoritative security reference for **Riksu** (`docs/SPEC.md` defines the language specification and `CONTRIBUTING.md` defines engineering governance). It catalogs offensive attack vectors against autonomous AI agents across 5 architectural layers, tracks implemented vs. planned mitigations, maps threats to automated verification suites, and provides actionable hardening roadmaps from **v0.2.0 through v1.0**.
+This document is the authoritative security reference for **Riksu** (`docs/SPEC.md` defines the language specification, `ROADMAP.md` tracks the unified `v0.2.3`–`v1.0.0` foundation roadmap, and `CONTRIBUTING.md` defines engineering governance). It catalogs offensive attack vectors against autonomous AI agents across 5 architectural layers, tracks implemented vs. planned mitigations, maps threats to automated verification suites, and provides actionable hardening roadmaps from **v0.2.0 through v1.0**.
 
 ---
 
@@ -101,6 +101,7 @@ This document is the authoritative security reference for **Riksu** (`docs/SPEC.
 | **Side-Channel Secret Leaks** | `Secret<T>` leaks into `console.log`, `JSON.stringify`, `util.inspect`, `require_human`, or `.rktrace` files. | WeakMap-backed `SecretBox` with `toString()`, `toJSON()`, and `nodejs.util.inspect.custom` returning `"[REDACTED]"`; deep redaction in `TraceRecorder`, `runtime.log`, and `approvals`; compile-time Law 5 (`E501`–`E504`) incl. transitive schemas & `require_human`; `$env:` scrubbing for `--mcp-header`. | **Implemented (`v0.1.1`, hardened `v0.1.5`)** (WeakMap `SecretBox`, Wave 1 transitive schema & `require_human` blocking, Wave 2 deep `runtime.log` redaction, Wave 3 `--mcp-header` `$env:` scrubbing) |
 | **Prototype Pollution** | Malicious JSON `{"__proto__": {"approved": true}}` from an LLM or MCP server poisons JS objects. | Use `Object.create(null)` / `Map` / `Set` for internal registries, route all JSON parsing through depth-capped (`128`) `safeJsonParse` stripping `__proto__`/`constructor`/`prototype`, and emit Zod `.strict()` on generated schemas and tool-param objects. | **Implemented (`v0.2.0` Wave 4B)** |
 | **Async Budget Race Condition (TOCTOU)** | Concurrent `Promise.all` calls check `BudgetGuard` simultaneously before either deducts cost. | Pessimistic budget locking: reserve estimated cost *before* `fetch` (`reserveStep`), reconcile actual cost on completion (`commit`/`release`), and reject `NaN`/`Infinity`/negative amounts. | **Implemented (`v0.1.5`)** (pessimistic `BudgetGuard.reserveStep` + `commit`/`release` + Wave 2 `NaN`/negative guards) |
+| **Multi-Worker / Distributed Budget Race** | Multiple Kubernetes pods or serverless workers maintain independent in-memory `BudgetGuard` instances, multiplying effective `max_cost` / `max_steps` ceilings across replicas. | Current scope boundary is single-process event-loop concurrency. Evolve the `v0.2.3` Rust sidecar into a shared multi-worker proxy (`riksu proxy`) backed by atomic Redis / PostgreSQL / SQLite-WAL state so fleets enforce one global ceiling. | **Planned (`v0.2.9`)** |
 | **Webhook Replay & Forgery** | Attacker captures a valid HMAC-signed approval response and replays it later. | Bind HMAC-SHA256 signatures to a single-use `checkpointId` + timestamp (reject `> 300s` old or `> 60s` future skew, raw-digest `timingSafeEqual`, atomic `ReplayStore.consume`), reject empty secrets and multi-value headers, protect security headers, enforce non-loopback HTTPS, and block redirects. | **Implemented (`v0.2.0` Wave 4B)** (`approvals.webhook()` + inbound `verifyWebhookApproval()` + bounded `InMemoryReplayStore`) |
 | **Host Process / `fetch` Monkey-Patching** | A compromised npm package in the user's app overwrites `globalThis.fetch` or reads `process.env`. | Move real API keys out of Node RAM entirely into the separate Rust secret-injecting proxy (`riksu vault`). | Planned (`v0.2.3`) |
 | **Type Erasure at Host Boundary** | Host TS casts raw user input `as any` to skip `markUntrusted()`. | Opaque `WeakMap`-backed `UntrustedBox` with module-private `Symbol("riksu.untrusted")`, throwing `UNTRUSTED_DATA_COERCION_ERROR` on coercion, line-1 `param = markUntrusted(param);` emission, `untrustedField(...)`, and fail-closed `McpClient.call()` (`UNTRUSTED_ARG_IN_PRIVILEGED_SINK` whenever `tier !== "read"`). | **Implemented (`v0.2.0` Wave 4B)** |
@@ -110,6 +111,7 @@ This document is the authoritative security reference for **Riksu** (`docs/SPEC.
 | Attack Technique | How an Attacker Breaks Riksu | Hardening Mitigation | Status / Target |
 | :--- | :--- | :--- | :--- |
 | **Attestation Signature Downgrade / Timing Attacks** | Attacker strips `"signed": true` from `.attest.json`, swaps `payloadSha256`, or probes HMAC byte-by-byte. | Canonical JSON hashing (`payloadSha256`), constant-time HMAC-SHA256 verification (`riksu verify`), fail-closed rejection when `--signing-key` is supplied for an unsigned attestation (`E008`), and rejecting `--signing-key` without `--attest`. | **Implemented (`v0.1.3`, hardened `v0.1.5`)** (canonical `payloadSha256`, constant-time HMAC-SHA256, fail-closed unsigned rejection with `--signing-key`, Wave 1 rejects `--signing-key` without `--attest`) |
+| **Shared HMAC Secret Exposure in Audit/CI** | Symmetric HMAC-SHA256 gives verifiers the same key material used to sign `.attest.json` and `.rktrace`, allowing compromised CI/audit readers to forge signatures. | Introduce Ed25519 detached signatures separating signing authority from verification, plus `riksu bundle`, `riksu diff`, and a drop-in `riksu_wasm.wasm` browser verifier. | **Planned (`v0.2.6`)** |
 | **Echoed Secret Leak in `.rktrace`** | External API echoes a token/PII in its response body, which `TraceRecorder` writes to disk. | Defense-in-depth `GENERIC_SECRET_PATTERNS` (backing Law 5's compile-time `Secret<T>` containment) scrub linear-time, prefix-anchored tokens (Google AI Studio `AQ.` + `AIza` + `ya29.`, OpenAI scoped vs legacy alphanumeric, Anthropic, OpenRouter, Groq, Hugging Face, Perplexity, xAI, Replicate, Fireworks AI, ElevenLabs, AWS, Supabase, DigitalOcean, Databricks, Doppler, Grafana, OpenShift `sha256~`, Cloudflare, Stripe/Paystack, Square, Shopify, GitHub/GitLab, npm/PyPI/crates.io, Slack, SendGrid, Resend, Twilio, Linear, Notion, Postman, Telegram, PEM private keys, `Bearer `, JWT, plus registered secret values) across all trace fields and error messages before writing. | **Implemented (`v0.2.0` Wave 4B, tightened delta)** |
 | **Poisoned `.rktrace` Replay** | Attacker modifies a `.rktrace` file to inject fake cached responses during debugging. | Per-event SHA-256 hash chain (`prevHash`, `eventSha256`), top-level `integritySha256` (binding `integrityKeyId` when present), and optional HMAC-SHA256 (`--signing-key <ENV_VAR>` on `riksu run --record` and `riksu replay`), verified with exact Rust <-> TS parity and failing closed (`E007` / `TRACE_INTEGRITY_ERROR`). | **Implemented (`v0.2.0` Wave 4B)** |
 | **Refusal Auditability** | When a runtime security block halts execution early, unlogged or unsigned refusals leave operators unable to prove what was blocked or detect post-incident tampering. | `.rktrace` records top-level `outcome: "refused"` and secret-scrubbed (`scrubSecretsDeep`), hash-chained/HMAC-signed `refusal` events flushed on fail-closed runtime blocks (verified with Rust <-> TS `E007` parity). OS boundary: ungraceful `SIGKILL` or power-loss crashes occurring before disk flush cannot be signed. | **Implemented (`v0.2.1`)** |
@@ -175,16 +177,40 @@ Instead of loading real API keys into Node.js (`process.env`), the Rust binary a
 
 ### `v0.2.3` - Process-Isolated Secret Proxy (`riksu vault`)
 - Provide encrypted local credential storage (`riksu vault set <NAME> --allow-host <HOST>`, `riksu vault list`) so raw API keys never enter Node.js process memory. Until `riksu vault` lands, raw API keys remain in Node.js process memory.
-- Spawn a local `127.0.0.1` Rust sidecar proxy during `riksu run` that issues ephemeral, single-run session handles (`rk_sess_...`) zeroed on exit, enforces strict host pinning (returning HTTP `403` on unauthorized hosts), and requires HTTPS for non-loopback provider endpoints.
+- Spawn a local `127.0.0.1` Rust sidecar proxy during `riksu run` that issues ephemeral, single-run session handles (`rk_sess_...`) zeroed on exit, enforces strict host pinning (returning HTTP `403` on unauthorized hosts), and requires HTTPS for non-loopback provider endpoints. *(Closes Layer 2 Provider Endpoint Spoofing & Layer 4 Host Process / `fetch` Monkey-Patching.)*
 
-### `v0.3.0` - Containment, Deception & Outbound Isolation
-- Introduce the `@honeypot` decoy tool risk tier and `QuarantineGuard` circuit breaker (halting outbound LLM/MCP calls, clearing active session handles, locking the agent into `QUARANTINED` state, and emitting a read-only SHA-256-signed forensic `.rktrace`).
+### `v0.2.4` - CI/CD PR Gate & Framework Onboarding (`riksu-security-gate` + SARIF)
+- Ship the official `riksu-security-gate` GitHub Action running `riksu check`, `.attest.json` verification, and `riksu verify --require-policy-pin` on every PR.
+- Add `--format sarif` for GitHub Code Scanning covering `E101`–`E504`, `E007`, and `E014`.
+- Add `riksu init --ts` backend presets (`--template express`, `nextjs`, `fastify`). *(Closes human PR review blindspots.)*
+
+### `v0.2.5` - Framework Adapters & Brownfield Adoption (`riksu init --adopt`)
+- Ship thin, zero-bloat adapters for LangGraph, Vercel AI SDK, OpenAI Agents SDK, and CrewAI—all lowering to canonical LF `.rk` and compiling through the Rust binary.
+- Add `riksu init --adopt` to scan existing repos and generate starter fail-closed policies. *(Closes shadow tools & integration drift across framework swaps.)*
+
+### `v0.2.6` - Asymmetric Audit Authority & Browser Verification
+- Add Ed25519 detached signatures for `.attest.json` and `.rktrace` (separating signing from verification).
+- Add `riksu bundle` (single signed offline audit archive of `.rk` + `.attest.json` + `riksu.lock` + `.rktrace`), `riksu diff` (human-readable capability/budget delta between `.rk` commits), and a drop-in `riksu_wasm.wasm` browser verifier. *(Closes shared-secret compromise in audit/CI environments.)*
+
+### `v0.2.7` - Python Runtime Parity & Cross-Language Conformance Suite
+- Ship a thin Python runtime SDK sharing canonical `.rk`, `.attest.json`, `riksu.lock`, and `.rktrace` `sourceSha256` pinning.
+- Back Rust, TypeScript, and Python with one language-agnostic test-vector conformance suite. *(Closes the polyglot enforcement gap.)*
+
+### `v0.2.8` - Native Rust Hot-Path Runtime & Streaming `.rktrace`
+- Move hot-path secret scrubbing, canonical JSON hashing, and append-only streaming `.rktrace` writing into native Rust (N-API / sidecar) with backpressure and fail-closed disk-full handling. *(Closes JS event-loop DoS and high-event-count RSS growth.)*
+
+### `v0.2.9` - Distributed Multi-Worker Sidecar (`riksu proxy`)
+- Evolve `v0.2.3`'s Rust sidecar into a shared multi-worker proxy backed by atomic Redis / PostgreSQL / SQLite-WAL state so Kubernetes pods and serverless fleets enforce one hard global `max_cost` / `max_steps` ceiling. *(Graduates single-process event-loop concurrency out of Non-Goals into a verified distributed guarantee.)*
+
+### `v0.3.0` - Containment, Deception, SSRF Isolation & Frozen Spec `v1.0-rc`
+- Introduce the `@honeypot` canary tool risk tier and `QuarantineGuard` circuit breaker (hard-halting outbound LLM/MCP calls, zeroing session handles, locking the agent into `QUARANTINED` state, and emitting a signed forensic `.rktrace`).
 - Add an outbound SSRF IP/scheme guard blocking private, loopback, and link-local ranges (`127.0.0.0/8`, `10.0.0.0/8`, `169.254.169.254`, `::1`) and `file://` schemes in `McpClient`, with explicit opt-in for local development.
 - Require OAuth 2.1 / bearer auth, strict `Origin` checks, and non-loopback HTTPS for MCP transports, alongside OS/container sandboxing for untrusted MCP servers.
 - Brand retrieved persistent memory and RAG context as `Untrusted<T>` by default.
+- Add a boot-time policy attestation gate, OpenTelemetry/SIEM exporters, and frozen `v1.0-rc` wire specs for `.rk`, `.attest.json`, `riksu.lock`, and `.rktrace`.
 
-### `v0.4.0` – `v1.0.0` - Continuous Fuzzing & Law 6 Multi-Agent Isolation
-- Add a `riksu fuzz <file.rk>` red-team harness exercising `Untrusted<T>` entry points in CI alongside `cargo-fuzz` targets for `compiler/src/lexer/` and `compiler/src/parser/`.
+### `v0.4.0` – `v1.0.0` - Continuous Fuzzing (`riksu fuzz`) & Law 6 Multi-Agent Isolation
+- Add a `riksu fuzz <file.rk>` red-team CI harness exercising `Untrusted<T>` entry points alongside `cargo-fuzz` targets for `compiler/src/lexer/` and `compiler/src/parser/`.
 - Implement Law 6 (Cross-Agent Capability Attenuation & Wire Taint Preservation), enforcing strict subset delegation of `uses [...]` capabilities and remaining `budget` while preserving `Untrusted<T>` taint across A2A boundaries.
 
 ---
