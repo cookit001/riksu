@@ -60,6 +60,7 @@ export class BudgetGuard {
   private usedSteps = 0;
   private reservedCost = 0;
   private reservedSteps = 0;
+  private epoch = 0;
   private history: BudgetUsageEntry[] = [];
 
   constructor(maxCost: number, maxSteps: number) {
@@ -107,6 +108,7 @@ export class BudgetGuard {
     this.check(est, 1);
     this.reservedSteps += 1;
     this.reservedCost = roundUsd(this.reservedCost + est);
+    const reservationEpoch = this.epoch;
 
     let settled = false;
     return {
@@ -116,9 +118,22 @@ export class BudgetGuard {
         if (settled) {
           return this.snapshot();
         }
+        if (reservationEpoch !== this.epoch) {
+          settled = true;
+          return this.snapshot();
+        }
+        const nextReservedCost = roundUsd(Math.max(0, this.reservedCost - est));
+        const projectedTotalCost = roundUsd(this.spentCost + nextReservedCost + actual);
+        const maxCostRounded = roundUsd(this.maxCost);
+        if (projectedTotalCost > maxCostRounded) {
+          settled = true;
+          this.reservedSteps = Math.max(0, this.reservedSteps - 1);
+          this.reservedCost = nextReservedCost;
+          throw new BudgetExceededError("cost", projectedTotalCost, this.maxCost);
+        }
         settled = true;
         this.reservedSteps = Math.max(0, this.reservedSteps - 1);
-        this.reservedCost = roundUsd(Math.max(0, this.reservedCost - est));
+        this.reservedCost = nextReservedCost;
         this.usedSteps += 1;
         this.spentCost = roundUsd(this.spentCost + actual);
         this.history.push({
@@ -127,9 +142,6 @@ export class BudgetGuard {
           label: finalLabel ?? label,
           timestamp: new Date().toISOString(),
         });
-        if (this.spentCost > roundUsd(this.maxCost)) {
-          throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
-        }
         return this.snapshot();
       },
       release: (actualCostUsd = 0, consumeStep = false, finalLabel?: string): BudgetSnapshot => {
@@ -137,9 +149,19 @@ export class BudgetGuard {
         if (settled) {
           return this.snapshot();
         }
+        if (reservationEpoch !== this.epoch) {
+          settled = true;
+          return this.snapshot();
+        }
+        const nextReservedCost = roundUsd(Math.max(0, this.reservedCost - est));
+        const projectedTotalCost = roundUsd(this.spentCost + nextReservedCost + actual);
+        const maxCostRounded = roundUsd(this.maxCost);
         settled = true;
         this.reservedSteps = Math.max(0, this.reservedSteps - 1);
-        this.reservedCost = roundUsd(Math.max(0, this.reservedCost - est));
+        this.reservedCost = nextReservedCost;
+        if (actual > 0 && projectedTotalCost > maxCostRounded) {
+          throw new BudgetExceededError("cost", projectedTotalCost, this.maxCost);
+        }
         if (consumeStep || actual > 0) {
           if (consumeStep) {
             this.usedSteps += 1;
@@ -151,9 +173,6 @@ export class BudgetGuard {
             label: finalLabel ?? `${label}:failed`,
             timestamp: new Date().toISOString(),
           });
-          if (this.spentCost > roundUsd(this.maxCost)) {
-            throw new BudgetExceededError("cost", this.spentCost, this.maxCost);
-          }
         }
         return this.snapshot();
       },
@@ -227,6 +246,7 @@ export class BudgetGuard {
     this.usedSteps = 0;
     this.reservedCost = 0;
     this.reservedSteps = 0;
+    this.epoch += 1;
     this.history = [];
   }
 

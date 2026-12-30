@@ -15,6 +15,7 @@ import {
   isSecret,
   isUntrustedBox,
   safeJsonParse,
+  safeJsonParseStrict,
   scrubSecretStrings,
   type Untrusted,
 } from "./security.js";
@@ -729,8 +730,9 @@ function webhookApproval(url: string, options: WebhookApprovalOptions = {}): App
 }
 
 export interface ReplayStore {
-  has(checkpointId: string): boolean | Promise<boolean>;
+  has?(checkpointId: string): boolean | Promise<boolean>;
   consume(checkpointId: string, ttlSeconds: number): boolean | Promise<boolean>;
+  insertIfAbsent?(checkpointId: string, ttlSeconds: number): boolean | Promise<boolean>;
 }
 
 export interface InMemoryReplayStoreOptions {
@@ -774,7 +776,17 @@ export class InMemoryReplayStore implements ReplayStore {
     return expiresAt !== undefined && expiresAt > nowMs;
   }
 
-  consume(checkpointId: string, ttlSeconds: number): boolean {
+  /**
+   * Atomically inserts `checkpointId` if absent (or expired) with the given TTL in seconds.
+   * Returns `true` if inserted, or `false` if an unexpired entry already exists.
+   */
+  insertIfAbsent(checkpointId: string, ttlSeconds: number): boolean {
+    if (typeof ttlSeconds !== "number" || !Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+      throw new RiksuError(
+        "WEBHOOK_CONFIG_INVALID",
+        `ttlSeconds must be a finite positive number, got ${String(ttlSeconds)}`,
+      );
+    }
     const nowMs = this.now();
     this.pruneExpired(nowMs);
     const existing = this.entries.get(checkpointId);
@@ -792,6 +804,10 @@ export class InMemoryReplayStore implements ReplayStore {
     return true;
   }
 
+  consume(checkpointId: string, ttlSeconds: number): boolean {
+    return this.insertIfAbsent(checkpointId, ttlSeconds);
+  }
+
   get size(): number {
     this.pruneExpired(this.now());
     return this.entries.size;
@@ -799,6 +815,7 @@ export class InMemoryReplayStore implements ReplayStore {
 }
 
 const DEFAULT_WEBHOOK_REPLAY_STORE = new InMemoryReplayStore();
+const IN_FLIGHT_REPLAY_CLAIMS = new WeakMap<ReplayStore, Set<string>>();
 const WEBHOOK_SIGNATURE_RE = /^sha256=([0-9a-fA-F]{64})$/;
 const WEBHOOK_TIMESTAMP_RE = /^\d+$/;
 
@@ -859,9 +876,10 @@ function getSingleWebhookHeader(
  *   2. Validates `x-riksu-timestamp` (strict single header) within `[now - 300s, now + 60s]`.
  *   3. Verifies `x-riksu-signature` (`sha256=<64-hex>`) over `${timestamp}.${rawBody}`
  *      using constant-time `crypto.timingSafeEqual` on raw 32-byte digests.
- *   4. Parses `rawBody` with `safeJsonParse` (depth-capped + prototype-pollution safe).
+ *   4. Parses `rawBody` with `safeJsonParseStrict` (depth-capped + duplicate/prototype-key safe).
  *   5. Validates `checkpointId` (`1..256` chars, `[a-zA-Z0-9_-]+`).
- *   6. Atomically consumes `checkpointId` via a single `replayStore.consume(...)` call
+ *   6. Atomically claims `checkpointId` in-process and inserts it via `insertIfAbsent` / `consume`
+ *      with TTL equal to the signature validity window plus allowed clock skew (and 1s floor margin),
  *      AFTER signature verification so unauthenticated callers cannot fill the store.
  */
 export async function verifyWebhookApproval(
@@ -889,7 +907,11 @@ export async function verifyWebhookApproval(
       "maxAgeSeconds and maxFutureSkewSeconds must be finite non-negative numbers",
     );
   }
-  const nowSec = Math.floor((options.nowMs ?? Date.now()) / 1000);
+  const nowMs = options.nowMs ?? Date.now();
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    throw new RiksuError("WEBHOOK_CONFIG_INVALID", "nowMs must be a finite number");
+  }
+  const nowSec = Math.floor(nowMs / 1000);
 
   const rawTimestamp = getSingleWebhookHeader(options.headers, "x-riksu-timestamp");
   if (typeof rawTimestamp !== "string" || !WEBHOOK_TIMESTAMP_RE.test(rawTimestamp.trim())) {
@@ -947,7 +969,7 @@ export async function verifyWebhookApproval(
 
   let parsed: unknown;
   try {
-    parsed = safeJsonParse(rawBodyStr);
+    parsed = safeJsonParseStrict(rawBodyStr);
   } catch (err) {
     if (err instanceof RiksuError) {
       throw err;
@@ -976,10 +998,29 @@ export async function verifyWebhookApproval(
   validateCheckpointId(checkpointId);
 
   const replayStore = options.replayStore ?? DEFAULT_WEBHOOK_REPLAY_STORE;
-  // Add 2s margin to eliminate sub-second floor/ms mismatch for future-skewed timestamps.
-  const ttlSeconds = Math.max(1, timestamp + maxAgeSeconds + 2 - nowSec);
-  const consumed = await replayStore.consume(checkpointId, ttlSeconds);
-  if (!consumed) {
+  // TTL covers the full HMAC signature validity window plus allowed clock skew (+1s floor margin).
+  const ttlSeconds = Math.max(1, Math.ceil(maxAgeSeconds + maxFutureSkewSeconds) + 1);
+  let inFlight = IN_FLIGHT_REPLAY_CLAIMS.get(replayStore);
+  if (!inFlight) {
+    inFlight = new Set<string>();
+    IN_FLIGHT_REPLAY_CLAIMS.set(replayStore, inFlight);
+  }
+  if (inFlight.has(checkpointId)) {
+    throw new RiksuError(
+      "WEBHOOK_REPLAY_DETECTED",
+      `Webhook checkpointId "${checkpointId}" has already been consumed`,
+    );
+  }
+  inFlight.add(checkpointId);
+  let consumed: boolean;
+  try {
+    consumed = replayStore.insertIfAbsent
+      ? await replayStore.insertIfAbsent(checkpointId, ttlSeconds)
+      : await replayStore.consume(checkpointId, ttlSeconds);
+  } finally {
+    inFlight.delete(checkpointId);
+  }
+  if (consumed !== true) {
     throw new RiksuError(
       "WEBHOOK_REPLAY_DETECTED",
       `Webhook checkpointId "${checkpointId}" has already been consumed`,

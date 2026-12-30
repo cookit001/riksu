@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { BudgetGuard, BudgetReservation } from "./budget.js";
+import type { BudgetGuard, BudgetReservation, BudgetSnapshot } from "./budget.js";
 import { BudgetExceededError, RiksuError, SchemaValidationError } from "./errors.js";
 import type {
   CascadeCapableProvider,
@@ -154,7 +154,10 @@ export class CascadeLlmProvider implements CascadeCapableProvider {
           escalatedFrom: [...escalatedFrom],
         };
       } catch (err) {
-        if (err instanceof BudgetExceededError) {
+        if (
+          err instanceof BudgetExceededError ||
+          (err instanceof RiksuError && err.code === "INVALID_BUDGET_USAGE")
+        ) {
           reservation?.release(0, false);
           throw err;
         }
@@ -247,10 +250,16 @@ export class CascadeLlmProvider implements CascadeCapableProvider {
           break; // Escalate immediately on transport/HTTP failure without retrying same tier
         }
 
-        const snapshot = reservation?.commit(
-          response.costUsd,
-          options.label ?? `cascade:${tierSpec.tier}:${tierSpec.model}`,
-        );
+        let snapshot: BudgetSnapshot | undefined;
+        try {
+          snapshot = reservation?.commit(
+            response.costUsd,
+            options.label ?? `cascade:${tierSpec.tier}:${tierSpec.model}`,
+          );
+        } catch (err) {
+          reservation?.release(0, false);
+          throw err;
+        }
         lastRawOutput = response.content;
 
         const validation = validateJsonAgainstSchema(response.content, options.schema);

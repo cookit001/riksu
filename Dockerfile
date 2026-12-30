@@ -2,6 +2,7 @@ FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY compiler ./compiler
+COPY tools/riksu-stress ./tools/riksu-stress
 RUN cargo build --release --locked --bin riksu
 
 FROM node:22-bookworm-slim AS node-builder

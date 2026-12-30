@@ -21,3 +21,7 @@ packages/riksu/README.md
 packages/npm-platforms/*/LICENSE*
 packages/npm-platforms/*/NOTICE
 playground/wasm/target
+tools/demo-video
+tools/live-proof-video
+benchmarks
+tmp-live-proof

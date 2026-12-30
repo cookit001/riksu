@@ -171,7 +171,12 @@ export async function promptWithSchema<T>(options: PromptExecutionOptions<T>): P
       throw err;
     }
 
-    reservation?.commit(response.costUsd, options.label ?? `prompt:attempt_${attempt}`);
+    try {
+      reservation?.commit(response.costUsd, options.label ?? `prompt:attempt_${attempt}`);
+    } catch (err) {
+      reservation?.release(0, false);
+      throw err;
+    }
     lastRawOutput = response.content;
 
     const validation = validateJsonAgainstSchema(response.content, options.schema);
