@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "compiler/**"
+      - "crates/riksu-compiler/**"
       - "playground/**"
       - "scripts/build-wasm.mjs"
       - ".github/workflows/pages.yml"

@@ -1,0 +1,26 @@
+[package]
+name = "riksu"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Statically-checked, security-first compiler, encrypted vault, local enforcement gate, and CLI for autonomous AI agents"
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ai", "agents", "compiler", "security", "mcp"]
+categories = ["compilers", "command-line-utilities", "development-tools"]
+
+[lib]
+name = "riksu"
+path = "src/lib.rs"
+
+[[bin]]
+name = "riksu"
+path = "src/main.rs"
+
+[dependencies]
+riksu-compiler = { version = "0.2.3", path = "../riksu-compiler" }
+riksu-vault = { version = "0.2.3", path = "../riksu-vault" }
+riksu-gate = { version = "0.2.3", path = "../riksu-gate" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+zeroize = "1.8"

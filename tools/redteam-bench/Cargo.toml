@@ -1,0 +1,15 @@
+[package]
+name = "riksu-redteam-bench"
+version = "0.2.3"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "riksu-redteam-bench"
+path = "src/main.rs"
+
+[dependencies]
+riksu-gate = { path = "../../crates/riksu-gate" }
+tokio = { version = "1", features = ["rt", "io-util", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

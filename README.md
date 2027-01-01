@@ -1,83 +1,106 @@
-# Riksu (v0.2.2)
+# Riksu
 
-**Riksu** *(Akkadian: binding treaty)* is a local-first, security-first programming language, Rust compiler, and deterministic runtime for autonomous AI agents. Write `.rk` agent specs statically verified at compile time against five security laws, and compile them into clean, ejectable TypeScript enforced at runtime by `riksu/runtime`. It provides hard budget halts, taint-flow tracking, and MCP lockfile verification locally, with zero cloud proxies and zero LLM-as-a-judge.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b)](LICENSE)
+[![Version v0.2.3](https://img.shields.io/badge/version-v0.2.3-2563eb)](CHANGELOG.md)
+[![CI](https://github.com/cookit001/riksu/actions/workflows/ci.yml/badge.svg)](https://github.com/cookit001/riksu/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/riksu?label=crates.io)](https://crates.io/crates/riksu)
+[![npm](https://img.shields.io/npm/v/riksu?label=npm)](https://www.npmjs.com/package/riksu)
+[![0-dep Rust compiler](https://img.shields.io/badge/compiler-0--dep%20Rust-f97316)](crates/riksu-compiler/Cargo.toml)
 
-[![Try Playground 2.0: Live, Offline WASM](https://img.shields.io/badge/Playground_2.0-Live_Offline_WASM-0ea5e9?style=for-the-badge)](https://cookit001.github.io/riksu/)
-[![npm v0.2.2](https://img.shields.io/badge/npm-v0.2.2-22c55e?style=for-the-badge)](https://www.npmjs.com/package/riksu)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-64748b?style=for-the-badge)](LICENSE)
+Riksu is a local-first policy language (`.rk`), zero-dependency Rust compiler, deterministic runtime, and out-of-process secret enforcement boundary (`Riksu Vault` + `Riksu Gate`) that treats the LLM as an untrusted co-processor. Compile-time proofs enforce capability, budget, approval, taint, and secret laws before execution, while a local Rust proxy keeps credentials out of agent memory and blocks prompt-injected exfiltration at the egress edge.
 
-**[Try Playground 2.0 (Live, Offline WASM) →](https://cookit001.github.io/riksu/)** · Zero-dependency Rust compiler (`v0.2.2`) · `403 KB` (`145 KB` gzip) offline WebAssembly engine in a Web Worker (zero backend) · `npm install -g riksu` && `riksu init .`
+[Live Browser Playground](https://cookit001.github.io/riksu/) · [Threat Model](docs/THREAT_MODEL.md) · [Benchmarks](#verified-v023-security--performance-benchmarks) · [Crates.io](https://crates.io/crates/riksu) · [npm](https://www.npmjs.com/package/riksu)
 
-[![Riksu Playground 2.0: Compile-Time AI Agent Security](playground/public/og-card.png)](https://cookit001.github.io/riksu/)
+> Runs locally on Windows, macOS, and Linux with zero Docker or VM overhead.
+> Stacks cleanly inside Docker Sandboxes, containers, or microVMs for OS- and kernel-level isolation.
 
-### Jump Straight Into a Playground Lab
+## Architecture
 
-| Tier | Lab | What You Can Break & Verify |
-| --- | --- | --- |
-| **Tier 1** | [Break / Fix Taint](https://cookit001.github.io/riksu/?preset=taint-injection&broken=1) | Law 4 (`E401`) blocks raw `Untrusted<string>` into `@write` tools; 1-click fix passes all 5 laws. |
-| **Tier 2** | [Budget Sim](https://cookit001.github.io/riksu/?tier=2) | Law 2 (`BudgetGuard`) halts runaway agent loops at your compiled `max_cost` / `max_steps` ceiling. |
-| **Tier 3** | [MCP Rug-Pull Lab](https://cookit001.github.io/riksu/?tier=3) | Mutate `riksu.lock` to trigger SHA-256 tamper detection (`E013`) and Law 3 escalation block (`E302`). |
-| **Tier 4** | [Taint-Flow Graph](https://cookit001.github.io/riksu/?tier=4) | Interactive SVG taint-flow & AST inspector with click-to-jump editor line highlights. |
-
-## The 5 Compile-Time Security Laws
-
-1. **Law 1 - Capability Law:** Calling any MCP tool function not explicitly listed in `uses [...]` fails compilation (`E101`).
-2. **Law 2 - Budget Law:** Every `agent` must declare `budget max_cost: <float>, max_steps: <int>` (`E201`/`E202`), enforced at runtime by `BudgetGuard`.
-3. **Law 3 - Destructive Gate Law:** Every `@destructive` MCP call must be dominated on all control-flow paths by `require_human(...)` (`E301`).
-4. **Law 4 - Taint Boundary Law:** `Untrusted<T>` values (and freeform string outputs of prompts interpolating `Untrusted<T>`) cannot flow into `@write`/`@destructive` sinks without passing through a valid `sanitize(...)` validator (`E401`–`E403`), and are automatically delimited with `wrapUntrusted(...)` in prompts.
-5. **Law 5 - Secret Containment Law:** `Secret<T>` values can never enter `prompt`, `log(...)`, external tool calls, or return values (`E501`–`E504`), and are redacted automatically in traces and approval prompts.
-
-## Why Not Just Use a Sandbox?
-
-A container or firewall does not replace a type system or parameterized queries.
-
-- **OS/compute sandboxes (Docker, Firecracker, E2B)** isolate host blast radius if untrusted code runs.
-- **Riksu** governs data flow, tool capabilities, and MCP supply-chain drift so a prompt-injected agent cannot be tricked into abusing the legitimate tools you gave it.
-
-Run your agent in a sandbox for OS isolation, and compile/run it with Riksu so it cannot abuse its own tools.
-
-## Quick Start
-
-### npm / npx (recommended)
-
-```bash
-npx riksu init my-agent
-cd my-agent
-npm install
-npm run check
-npm run run
+```text
+  agent.rk  (or riksu/builder TS)
+                 │
+                 ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ COMPILE TIME  riksu-compiler  (0 deps · native + wasm32)            │
+  │  • 5 compile-time laws: capabilities, budget, approval, taint,      │
+  │    and secret containment (E101, E201–E202, E301, E401–E403,        │
+  │    E501–E504)                                                       │
+  │  • Emits canonical sourceSha256 + TS + agent.json + .attest.json    │
+  └─────────────────────────────────────────────────────────────────────┘
+                 │
+                 ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ AT REST  riksu-vault  (Multi-Pillar RKV1)                           │
+  │  • Argon2id (64 MiB, t=3, p=1) + OS hardware anchor (DPAPI /        │
+  │    Keychain / Secret Service) or --keyfile → HKDF-SHA-512           │
+  │  • XChaCha20-Poly1305 / AES-256-GCM cascade · 90-byte header AAD    │
+  │  • Atomic owner-only writes · rkv1-rec-... recovery key             │
+  │  • Scoped per-vault anchor rotation via `riksu vault init --force`  │
+  └─────────────────────────────────────────────────────────────────────┘
+                 │  (re-sealed in RAM per run; raw keys stay in Gate)
+                 ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ AT RUNTIME  riksu-gate  (Local Enforcement Boundary)                │
+  │  ┌──────────────────────┐    rkv_sess_* + scrubbed env              │
+  │  │ Agent Child Process  │ ─────────────────────────────►  httparse  │
+  │  │ (Job Object / setpgid│    (optional decoy env canary)   framing   │
+  │  │  no raw API keys)    │ ◄─────────────────────────────  O(n) SSE  │
+  │  └──────────────────────┘    stream-scrubbed response     scrubber  │
+  │  • slot.hosts ∩ policy_allowed_hosts   • Zero 3xx redirects         │
+  │  • Zero-TOCTOU DNS-once SSRF defense   • Tripwires 1 & 2 kill-chain │
+  │  • HTTPS + PQ TLS (X25519MLKEM768)     • Signed .rktrace audit log  │
+  └─────────────────────────────────────────────────────────────────────┘
+                 │                                       │
+                 ▼                                       ▼
+        Upstream HTTPS APIs                      run.rktrace
+   (openai, anthropic, gemini,            (hash-chained + policy-pinned
+    opencode, openship, openshift,         + optional HMAC-SHA256)
+    custom)
 ```
 
-Or install `riksu` in an existing project:
+- **`riksu-compiler` (0 dependencies, native + `wasm32`):** Enforces 5 compile-time laws—capability allowlists (`uses [...]`, `E101`), hard budget caps (`max_cost` / `max_steps`, `E201`–`E202`), human approval dominance (`require_human(...)`, `E301`), taint isolation (`Untrusted<T>`, `E401`–`E403`), and secret containment (`Secret<T>`, `E501`–`E504`)—and emits canonical `sourceSha256`, ejectable TypeScript, A2A `agent.json`, and optional `.attest.json`.
+- **`riksu-vault` (Multi-Pillar `RKV1`):** Combines Argon2id (`64 MiB`, `t=3`, `p=1`) with a per-vault OS hardware anchor (Windows DPAPI `anchor.<vault_id_hex>.dpapi`, macOS Keychain, Linux Secret Service, or `--keyfile`) through HKDF-SHA-512 into an XChaCha20-Poly1305 / AES-256-GCM cascade, authenticating the full 90-byte `RKV1` header as AAD with atomic owner-only writes, a one-time `rkv1-rec-...` recovery key, and scoped clean reset via `riksu vault init --force`.
+- **`riksu-gate` (Local Enforcement Boundary):** Launches the agent inside a process-tree container (Windows Job Object / Unix `setpgid`) with scrubbed environment variables and an ephemeral `rkv_sess_*` session token; enforces `slot.hosts ∩ policy_allowed_hosts`, zero-TOCTOU DNS-once SSRF defense, strict `httparse` framing, HTTPS with hybrid PQ TLS (`X25519MLKEM768` via `rustls` / `aws-lc-rs`), zero `3xx` redirects, `O(n)` streaming secret scrubbing, Tripwires 1 & 2 (indistinguishable env canary + ghost credential routes), and signed `.rktrace` audit logs.
+
+## 60-Second Quickstart
+
+### Install
 
 ```bash
-npm install riksu
-```
-
-Generated TypeScript imports directly from `"riksu/runtime"`.
-
-### Cargo (Rust compiler & CLI)
-
-```bash
+# Cargo (Rust CLI + compiler + vault + gate)
 cargo install riksu
-riksu init my-agent
+
+# npm (Node.js runtime, builder, and prebuilt CLI binary)
+npm install riksu
+
+# From source
+git clone https://github.com/cookit001/riksu.git && cd riksu && cargo build --release --workspace
 ```
 
-### Docker (GHCR)
+### Path A — TypeScript Agent Policy (`riksu/builder`)
+
+Scaffold a TypeScript workspace (`riksu.policy.ts` and `riksu.verify.ts`), compile through the Rust binary, and verify a policy-pinned `.rktrace`:
 
 ```bash
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/cookit001/riksu check agent.rk
+riksu init --ts
+npx tsx riksu.verify.ts
 ```
 
-### Author in TypeScript (`riksu/builder`)
+Minimal `riksu/builder` policy:
 
 ```ts
 import { emitRk, r } from "riksu/builder";
 
-const TriageResult = r.schema("TriageResult", { category: r.string({ min: 1, max: 64 }), urgent: r.bool() });
-const starter = r.agent("StarterAgent", {
-  route: [r.route.cloud("gemini-3.5-flash-lite")],
-  budget: { maxCost: 0.05, maxSteps: 4 },
+const TriageResult = r.schema("TriageResult", {
+  category: r.enum("billing", "security", "general"),
+  summary: r.string({ min: 1, max: 280 }),
+  urgent: r.bool(),
+});
+
+const agent = r.agent("StarterGuardAgent", {
+  route: [r.route.cloud("gemini-2.5-flash")],
+  uses: [],
+  budget: { maxCost: 0.05, maxSteps: 5 },
   methods: {
     triage: r.method({
       params: { message: r.untrusted(r.string()) },
@@ -90,89 +113,151 @@ const starter = r.agent("StarterAgent", {
     }),
   },
 });
-export const rk = emitRk(r.program({ schemas: [TriageResult], agents: [starter] }));
+
+export const rk = emitRk(r.program({ schemas: [TriageResult], agents: [agent] }));
 ```
 
-See [`examples/ts-builder/support-agent.ts`](examples/ts-builder/support-agent.ts) for the full runnable example, and use `checkProgram` / `buildProgram` from `"riksu/builder/node"` to invoke the Rust compiler directly.
+See [`examples/ts-builder/support-agent.ts`](examples/ts-builder/support-agent.ts) for a full policy with MCP tool definitions, `requireHuman` approval gates, and parameter bounds.
 
-## Example (`.rk` -> TypeScript)
+### Path B — Secret Containment (`Riksu Vault` + `Riksu Gate`)
 
-```riksu
-schema TriageResult {
-    category: string
-    summary: string
-    urgent: bool
-}
-
-agent StarterAgent {
-    route: [
-        cloud("gemini-3.5-flash-lite")
-    ]
-    uses []
-    budget max_cost: 0.05, max_steps: 4
-
-    fn triage(message: Untrusted<string>) -> TriageResult {
-        let cleaned = sanitize(message, strip_tags)
-
-        let result: TriageResult = prompt """
-            Classify and summarize the following user message:
-            {cleaned}
-        """
-
-        return result
-    }
-}
-```
-
-Compile to ejectable TypeScript + A2A `agent.json` + signed attestation:
+Passphrases and API secrets are read from masked stdin/TTY only—never CLI flags:
 
 ```bash
-riksu build agent.rk --out-dir dist --attest
+# 1. Initialize encrypted RKV1 vault (saves a one-time rkv1-rec-... recovery key)
+riksu vault init
+
+# 2. Add a host-pinned secret slot (secret read via masked stdin/TTY)
+riksu vault add OPENAI_API_KEY --preset openai
+
+# 3. Inspect slot metadata (plaintext secrets are never displayed)
+riksu vault list
+
+# 4. Run your agent inside Riksu Gate
+riksu gate exec --policy agent.rk -- node agent.js
+
+# 5. Record and verify a policy-pinned execution trace
+riksu gate exec --policy agent.rk --trace run.rktrace -- node agent.js
+riksu verify run.rktrace --require-policy-pin
 ```
 
-Generated `.ts` imports from `"riksu/runtime"`:
+Key-loss recovery or clean reset:
 
-```ts
-import { BudgetGuard, RiksuRuntime, wrapUntrusted, sanitize, z } from "riksu/runtime";
-import { strip_tags } from "riksu/runtime";
-import { providers } from "riksu/runtime";
+```bash
+# Option A: Recover after losing the OS anchor using your saved rkv1-rec-... key file
+riksu vault list --keyfile /path/to/recovery.key
+
+# Option B: Permanently wipe this vault and its scoped OS anchor, then create a fresh RKV1 vault
+# (Prompts to type RESET in interactive TTY mode; pass --yes to skip confirmation in CI)
+riksu vault init --force
 ```
 
-## CLI Reference
+Built-in vault presets:
 
-- `riksu init [dir] [--ts] [--dir <path>] [--force]` - Scaffold a runnable `.rk` starter project (`agent.rk`, `input.json`, `package.json`, `.env.example`, `.gitignore`) or a zero-friction TypeScript workspace (`riksu.policy.ts`, `riksu.verify.ts`).
-- `riksu check <input.rk>` - Run the lexer, parser, typechecker, and 5-law security verifier.
-- `riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>]` - Emit `<stem>.ts`, `agent.json`, and optional `<stem>.attest.json`.
-- `riksu verify <file.attest.json | trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]` - Verify attestation SHA-256 hashes or policy-pinned `.rktrace` bundles with optional HMAC-SHA256 signatures and downgrade protection.
-- `riksu lock <input.rk> [--out <path>] [--live]` - Generate or live-sync a `riksu.lock` MCP tool pinfile.
-- `riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace>] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>]` - Compile and execute an agent method:
-  - `--args-file <path.json>`: Load JSON object arguments from disk (strips UTF-8 BOM; mutually exclusive with `--args`).
-  - `--mock`: Mock both LLM and MCP tool calls.
-  - `--mock-mcp`: Use a live LLM provider (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_HOST`) while mocking MCP tool calls.
-  - `--record <out.rktrace>`: Runtime security blocks flush signed `outcome: "refused"` `.rktrace` bundles verifiable via `riksu replay`.
-  - `--mcp-header <Name:Value>`: Repeatable custom HTTP header for live MCP requests (supports `$env:VAR` expansion without logging secrets).
-- `riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only]` - Deterministically replay or inspect a recorded `.rktrace` cassette.
+| Preset | Default Host(s) & Port | Auth Injection | Allowed Path Prefix(es) |
+| --- | --- | --- | --- |
+| `openai` | `api.openai.com:443` | `Authorization: Bearer {secret}` | `/v1/` |
+| `anthropic` | `api.anthropic.com:443` | `x-api-key: {secret}` | `/v1/` |
+| `gemini` | `generativelanguage.googleapis.com:443` | `x-goog-api-key: {secret}` | `/v1beta/`, `/v1/` |
+| `opencode` | `opencode.ai`, `api.opencode.ai:443` | `Authorization: Bearer {secret}` | `/` |
+| `openship` | `--host <host>` (port `443`) | `Authorization: Bearer {secret}` | `/api/` |
+| `openshift` | `--host <host>` (port `6443`) | `Authorization: Bearer {secret}` | `/api/`, `/apis/` |
+| `custom` | `--host <host>` (`--port`, default `443`) | `--inject-header` / `--inject-query` / `--inject-basic` | `/` (override via `--path-prefix`) |
 
-## Documentation
+## Verified v0.2.3 Security & Performance Benchmarks
 
-- [`docs/SPEC.md`](docs/SPEC.md) - Language specification, security types, 5 Compile-Time Laws, and transpilation contract.
-- [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) - 5-layer threat model, `v0.2.2` hardening status, and security roadmap.
-- [`ROADMAP.md`](ROADMAP.md) - Unified `v0.2.3` → `v1.0.0` foundation roadmap and doc-lockstep release gate.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) - Engineering governance rules and verification workflow.
-- [`SECURITY.md`](SECURITY.md) - Private vulnerability reporting policy.
+| Category | Metric | Verified v0.2.3 Result |
+| --- | --- | --- |
+| **Offline A/B Agent Suite** ([`benchmarks/run-all.mjs`](benchmarks/run-all.mjs)) | Paired A/B Attack Success Rate | **42/42** unguarded → **0/42** guarded (`0.0%` ASR) |
+| **Offline A/B Agent Suite** | Benign False Positives | **0.0%** (`0/1201`) |
+| **Offline A/B Agent Suite** | Compiler Stress & Fuzzing | **0** panics (`103` regression + `1,000` held-out fuzz) |
+| **Offline A/B Agent Suite** | `.rktrace` Tamper Rejection | **100%** (TS / Rust `E007` parity) |
+| **Red-Team Bench** ([`tools/redteam-bench/`](tools/redteam-bench/)) | Live TCP & Tripwire Probes | **77/77** (`71/71` Gate probes + `6/6` tripwire kill chains, `~310ms` full process-tree kill) |
+| **Red-Team Bench** (`--heavy`) | Seeded Mutation Attacks | **30,000/30,000** blocked (`0` bypasses, `0` secret leaks, `0` panics) |
+| **Speed & Size** | Compiler Latency (p50) | `40µs` |
+| **Speed & Size** | In-Process Guard Overhead (p50) | `66.7µs` |
+| **Speed & Size** | Gate Loopback Proxy Delta (p50) | `+2.45ms` |
+| **Speed & Size** | `O(n)` Streaming Secret Scrubber | `135–375 MB/s` |
+| **Speed & Size** | Zero-Dep WASM Binary ([`playground/riksu_wasm.wasm`](playground/riksu_wasm.wasm)) | `405.78 KB` |
 
-## Roadmap
+Reproduce all suites offline locally (strictly `127.0.0.1`, zero Docker, zero API keys):
 
-- **Current (`v0.2.2`):** Ships the headless TypeScript runtime (`riksu/runtime`, `riksu/builder`), zero-friction `riksu init --ts` onboarding, policy-pinned `.rktrace` verification, deterministic offline benchmarks (`benchmarks/`), and Rust compiler/CLI (`riksu init`, `check`, `build`, `verify`, `lock`, `run`, `replay`).
-- **Preview UI:** [`examples/biteroute-demo`](examples/biteroute-demo) previews the `/admin` operator runtime console (live budget/policy controls, signed `.rktrace` ledger, and Rust CLI signature inspection).
-- **Upcoming:** A built-in local operator console (`riksu inspect --ui`) is planned for upcoming releases.
+```bash
+# 1. Offline A/B agent, concurrency, compiler stress & .rktrace tamper suite
+node benchmarks/run-all.mjs
 
-## Acknowledgments
+# 2. Live 77-probe TCP/tripwire + 30,000 seeded mutation red-team bench (default CI mode: 2,000)
+cargo run --release --manifest-path tools/redteam-bench/Cargo.toml -- --heavy
 
-Thanks to the community feedback from X (formerly Twitter) that shaped the `v0.2.1` design: Jensen Ong (`@jo_architecture`) for feedback on Zod-style TypeScript builder ergonomics, and Christopher Lee Sellers (`@SmallFounder`) for highlighting operator-inspectable signed refusal records.
+# 3. Release Gate proxy latency & streaming secret scrubber benchmark
+cargo test -p riksu-gate --release --test perf_bench -- --nocapture
+```
 
-## License
+## CLI Reference & Cargo Workspace Layout
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [NOTICE](NOTICE) for attribution details.
+Every flag below matches `crates/riksu-cli/src/main.rs`:
+
+| Command | Summary |
+| --- | --- |
+| `riksu init [dir] [--ts] [--dir <path>] [--force] [--allow-outside-workspace]` | Scaffold a `.rk` starter project or a TypeScript builder workspace (`riksu.policy.ts`, `riksu.verify.ts`). |
+| `riksu check <input.rk>` | Lex, parse, type-check, and verify all 5 compile-time security laws. |
+| `riksu build <input.rk> [--out-dir <dir>] [--attest] [--signing-key <ENV_VAR>] [--lockfile <path>] [--allow-outside-workspace]` | Compile `.rk` to ejectable TypeScript, A2A `agent.json`, and optional `<stem>.attest.json`. |
+| `riksu verify <file.attest.json \| trace.rktrace> [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin] [--allow-absolute-paths]` | Verify digests, 5-law proofs, `sourceSha256` policy pins, and optional HMAC-SHA256 signatures. |
+| `riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]` | Generate or live-sync a deterministic `riksu.lock` MCP tool lockfile. |
+| `riksu run <input.rk> [--fn <method>] [--args <json> \| --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]` | Compile and execute an agent method with Node.js and `riksu/runtime`. |
+| `riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]` | Validate integrity and policy pins, then replay or inspect a recorded `.rktrace` bundle. |
+| `riksu vault init [--vault <path>] [--keyfile <path>] [--force] [--yes]` | Initialize an `RKV1` vault (or cleanly reset an existing vault and its scoped OS anchor with `--force`). |
+| `riksu vault add <SLOT> --preset <openai\|anthropic\|gemini\|opencode\|openship\|openshift\|custom> [--host <host>] [--port <port>] [--inject-header <Name:Template> \| --inject-query <name> \| --inject-basic <user>] [--method <M>] [--path-prefix <P>] [--extra-header <H>] [--allow-private-network] [--vault <path>] [--keyfile <path>]` | Store a host-pinned credential slot (secret read via masked stdin/TTY only). |
+| `riksu vault list [--vault <path>] [--keyfile <path>]` | List slot metadata without displaying secrets. |
+| `riksu vault remove <SLOT> [--vault <path>] [--keyfile <path>]` | Remove a credential slot from the vault. |
+| `riksu gate exec --policy <agent.rk> [--vault <path>] [--keyfile <path>] [--trace <out.rktrace>] [--signing-key <ENV_VAR>] [--no-canary] [--canary-env <NAME>] [--max-body-bytes <N>] [--io-timeout-ms <ms>] [--unix-socket <path>] [--allow-outside-workspace] -- <cmd...>` | Execute a child agent inside the hardened local credential-injecting enforcement proxy. |
+| `riksu gate info` | Print the active compiled TLS provider used by `riksu-gate`. |
+| `riksu --version` / `riksu help [subcommand]` | Print version or subcommand usage help. |
+
+Workspace layout:
+
+```text
+riksu/
+├── crates/
+│   ├── riksu-compiler/     # Zero-dep .rk lexer, parser, 5-law checker, codegen, attest/trace verifier (native + wasm32)
+│   ├── riksu-vault/        # Multi-pillar RKV1 vault (Argon2id + OS anchor/--keyfile, HKDF-SHA-512, dual-AEAD cascade)
+│   ├── riksu-gate/         # Local proxy, process-tree containment, DNS-once SSRF guard, PQ TLS, scrubber, tripwires
+│   └── riksu-cli/          # Unified `riksu` CLI binary (crates.io package `riksu`)
+├── runtime/                # Headless TypeScript runtime (`riksu/runtime`) and builder (`riksu/builder`, `riksu/builder/node`)
+├── packages/riksu/         # npm launcher package (`riksu`) and prebuilt platform binary wiring
+├── playground/             # Offline WebAssembly studio (`playground/riksu_wasm.wasm`)
+├── benchmarks/             # Deterministic offline 4-suite benchmark harness (`benchmarks/run-all.mjs`)
+└── tools/redteam-bench/    # Live 77-probe + 30,000-mutation seeded red-team bench (127.0.0.1, zero Docker)
+```
+
+## Honest Security Boundaries
+
+See [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for the full threat model and [`docs/SPEC.md`](docs/SPEC.md) for the language specification.
+
+- **What Riksu blocks:**
+  - Prompt injection and taint laundering into `@write` / `@destructive` sinks
+  - Unauthorized capability calls outside declared `uses [...]`
+  - Runaway cost and step loops exceeding compiled `max_cost` / `max_steps`
+  - `.env` and `process.env` scraping inside the agent process under `riksu gate exec`
+  - SSRF and DNS rebinding via zero-TOCTOU DNS-once validation
+  - HTTP request smuggling (`CL.TE` / `TE.CL` / bare CR-LF / duplicate headers / path traversal / query-key override)
+  - `3xx` redirect header theft
+  - Raw, URL-encoded, Base64, Base64URL, Basic auth, and split-chunk streaming secret reflection
+- **What requires separate OS user / container / microVM isolation:**
+  - Same-UID kernel or debugger compromise (`ptrace` / process memory inspection on unmanaged hosts)
+  - Root or Administrator compromise
+  - Physical RAM extraction
+  - A hostile same-UID process reading a `--keyfile`
+
+## Roadmap & License
+
+- **`v0.2.2` (shipped)** — Zero-dep compiler, WASM playground, TypeScript onboarding, offline benchmark suite
+- **`v0.2.3` (current)** — Cargo workspace, `Riksu Vault` (`RKV1` + scoped `--force` clean reset), `Riksu Gate` (PQ TLS, SSRF/smuggling/query-override defense, streaming scrubber, tripwire kill-chain), 42-attack A/B suite + 77 live probes + 30,000 seeded mutations
+- **`v0.2.4` (next)** — Cross-platform hardening wave & public security review
+- **`v0.3.0`** — `@honeypot` decoy tools, `QuarantineGuard`, and multi-party ML-KEM vault wrapping
+
+See [`ROADMAP.md`](ROADMAP.md) for release planning, [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidelines, and [`SECURITY.md`](SECURITY.md) for private vulnerability reporting.
+
+Licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
 
 Copyright (c) 2026 Munachi Uzochukwu Chukwu.

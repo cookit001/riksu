@@ -22,3 +22,7 @@ tools/live-proof-video/
 *.wav
 traces/
 traces_backup_*/
+.riksu/
+*.enc
+anchor.*.dpapi
+redteam-report*.json

@@ -22,6 +22,9 @@ use riksu::replay::{parse_and_validate_trace_with_options, TraceVerifyOptions};
 use riksu::sha256::constant_time_eq_bytes;
 use riksu::{check_source, compile_source_checked, lock_source};
 
+mod gate_cmd;
+mod vault_cmd;
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const FORBIDDEN_MCP_HEADERS: &[&str] = &[
     "host",
@@ -81,6 +84,8 @@ fn print_usage() {
     eprintln!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
     eprintln!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
     eprintln!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]");
+    eprintln!("  riksu vault <init|add|list|remove> ...");
+    eprintln!("  riksu gate <exec|info> ...");
     eprintln!("  riksu --version");
     eprintln!("  riksu help [subcommand]");
 }
@@ -95,6 +100,8 @@ fn print_top_level_help() {
     println!("  riksu lock <input.rk> [--out <path>] [--live] [--strict-new-servers] [--allow-outside-workspace]");
     println!("  riksu run <input.rk> [--fn <method>] [--args <json> | --args-file <path.json>] [--lock <riksu.lock>] [--record <out.rktrace> [--signing-key <ENV_VAR>]] [--mock] [--mock-mcp] [--mcp-header <Name:Value>] [--agent <ClassName>] [--allow-outside-workspace]");
     println!("  riksu replay <trace.rktrace> [--from-step <N>] [--dry-run] [--inspect-only] [--signing-key <ENV_VAR>] [--expected-source-sha256 <hex>] [--attest <file.attest.json>] [--require-policy-pin]");
+    println!("  riksu vault <init|add|list|remove> ...");
+    println!("  riksu gate <exec|info> ...");
     println!("  riksu --version");
     println!("  riksu help [subcommand]");
 }
@@ -192,6 +199,21 @@ fn subcommand_help(subcmd: &str) -> Option<&'static str> {
             "  --attest <file.attest.json>        Verify trace sourceSha256 against a verified attestation bundle\n",
             "  --require-policy-pin               Reject legacy unpinned `.rktrace` files omitting `sourceSha256`\n",
             "  -h, --help                         Print help information\n",
+        )),
+        "vault" => Some(concat!(
+            "Usage:\n",
+            "  riksu vault init [--vault <path>] [--keyfile <path>] [--force] [--yes]\n",
+            "  riksu vault add <SLOT> --preset <openai|anthropic|gemini|opencode|openship|openshift|custom> [--host <host>] [--port <port>] [--inject-header <Name:Template> | --inject-query <name> | --inject-basic <user>] [--method <M>] [--path-prefix <P>] [--extra-header <H>] [--allow-private-network] [--vault <path>] [--keyfile <path>]\n",
+            "  riksu vault list [--vault <path>] [--keyfile <path>]\n",
+            "  riksu vault remove <SLOT> [--vault <path>] [--keyfile <path>]\n",
+            "\n",
+            "Security:\n",
+            "  Passphrases and API secrets are read from masked stdin/TTY only (never CLI flags).\n",
+        )),
+        "gate" => Some(concat!(
+            "Usage:\n",
+            "  riksu gate exec --policy <agent.rk> [--vault <path>] [--keyfile <path>] [--trace <out.rktrace>] [--signing-key <ENV_VAR>] [--no-canary] [--canary-env <NAME>] [--max-body-bytes <N>] [--io-timeout-ms <ms>] [--unix-socket <path>] [--allow-outside-workspace] -- <cmd...>\n",
+            "  riksu gate info\n",
         )),
         _ => None,
     }
@@ -2762,6 +2784,14 @@ fn run() -> Result<(), i32> {
                     Ok(())
                 }
             }
+        }
+        "vault" => {
+            let code = vault_cmd::cmd_vault(&args[2..]);
+            if code == 0 { Ok(()) } else { Err(code) }
+        }
+        "gate" => {
+            let code = gate_cmd::cmd_gate(&args[2..]);
+            if code == 0 { Ok(()) } else { Err(code) }
         }
         "-h" | "--help" => {
             print_top_level_help();

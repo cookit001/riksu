@@ -1,8 +1,8 @@
 [package]
 name = "riksu-stress"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 publish = false
 
 [dependencies]
-riksu = { path = "../../compiler" }
+riksu = { package = "riksu-compiler", path = "../../crates/riksu-compiler" }

@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   rust:
-    name: Rust Compiler, Tests & WASM
-    runs-on: ubuntu-latest
+    name: Rust Compiler, Vault, Gate & Red-Team (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -22,23 +26,53 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Check all Rust targets
-        run: cargo check --all-targets
+      - name: Install cmake (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake
 
-      - name: Run Rust test suite
-        run: cargo test
+      - name: Ensure cmake (macOS)
+        if: runner.os == 'macOS'
+        run: which cmake || brew install cmake
 
-      - name: Verify crates.io package manifest and tarball build
+      - name: Check all Rust workspace targets
+        run: cargo check --workspace --all-targets
+
+      - name: Run Rust workspace test suite
+        run: cargo test --workspace
+
+      - name: Run Gate performance micro-benchmark (release)
+        run: cargo test -p riksu-gate --release --test perf_bench -- --nocapture
+
+      - name: Build release riksu CLI binary
+        run: cargo build --release --bin riksu
+
+      - name: Run zero-Docker red-team suite (127.0.0.1)
+        run: cargo run --release --manifest-path tools/redteam-bench/Cargo.toml
+
+      - name: Verify crates.io package manifests and tarballs
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
         run: |
           set -euo pipefail
-          cargo package --manifest-path compiler/Cargo.toml --allow-dirty
-          LIST=$(cargo package --manifest-path compiler/Cargo.toml --allow-dirty --list)
-          echo "$LIST"
-          for f in LICENSE NOTICE README.md; do
-            echo "$LIST" | grep -qx "$f" || { echo "ERROR: missing $f in crate package"; exit 1; }
+          for manifest in \
+            crates/riksu-compiler/Cargo.toml \
+            crates/riksu-vault/Cargo.toml \
+            crates/riksu-gate/Cargo.toml \
+            crates/riksu-cli/Cargo.toml; do
+            echo "=== Package list: $manifest ==="
+            LIST=$(cargo package --manifest-path "$manifest" --allow-dirty --list)
+            echo "$LIST"
+            for f in LICENSE NOTICE README.md; do
+              echo "$LIST" | grep -qx "$f" || { echo "ERROR: missing $f in $manifest"; exit 1; }
+            done
           done
+          cargo package --manifest-path crates/riksu-compiler/Cargo.toml --allow-dirty
+          cargo package --manifest-path crates/riksu-vault/Cargo.toml --allow-dirty
 
       - name: Verify WASM build
+        if: matrix.os == 'ubuntu-latest'
         run: cargo build --manifest-path playground/wasm/Cargo.toml --target wasm32-unknown-unknown --release
 
   runtime:
@@ -56,6 +90,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: runtime/package-lock.json
+
+      - name: Install cmake (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake
 
       - name: Build Rust riksu CLI binary
         run: cargo build --bin riksu
