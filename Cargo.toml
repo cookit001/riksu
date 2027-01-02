@@ -1,4 +1,23 @@
 [workspace]
-members = ["compiler", "tools/riksu-stress"]
-default-members = ["compiler"]
+members = [
+    "crates/riksu-compiler",
+    "crates/riksu-vault",
+    "crates/riksu-gate",
+    "crates/riksu-cli",
+    "tools/riksu-stress",
+    "tools/redteam-bench",
+]
+default-members = [
+    "crates/riksu-compiler",
+    "crates/riksu-vault",
+    "crates/riksu-gate",
+    "crates/riksu-cli",
+]
 resolver = "2"
+
+[workspace.package]
+version = "0.2.3"
+edition = "2021"
+authors = ["Munachi Uzochukwu Chukwu"]
+license = "Apache-2.0"
+repository = "https://github.com/cookit001/riksu"

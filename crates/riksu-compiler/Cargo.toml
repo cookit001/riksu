@@ -1,0 +1,17 @@
+[package]
+name = "riksu-compiler"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Zero-dependency statically-checked compiler for autonomous AI agents (native + wasm32)"
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ai", "agents", "compiler", "security", "mcp"]
+categories = ["compilers", "development-tools"]
+
+[lib]
+name = "riksu_compiler"
+path = "src/lib.rs"
+
+[dependencies]

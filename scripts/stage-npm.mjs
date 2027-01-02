@@ -93,18 +93,40 @@ function parseArgs(argv) {
 
 const { binDir, requireBins } = parseArgs(process.argv.slice(2));
 
-const compilerCargoPath = path.join(repoRoot, "compiler", "Cargo.toml");
+const cliCargoPath = path.join(repoRoot, "crates", "riksu-cli", "Cargo.toml");
+const compilerCargoPath = path.join(repoRoot, "crates", "riksu-compiler", "Cargo.toml");
+const vaultCargoPath = path.join(repoRoot, "crates", "riksu-vault", "Cargo.toml");
+const gateCargoPath = path.join(repoRoot, "crates", "riksu-gate", "Cargo.toml");
 const wasmCargoPath = path.join(repoRoot, "playground", "wasm", "Cargo.toml");
-const version = readCargoVersion(compilerCargoPath);
-const wasmVersion = readCargoVersion(wasmCargoPath);
-
-if (wasmVersion !== version) {
-  throw new Error(
-    `Version mismatch: compiler/Cargo.toml=${version}, playground/wasm/Cargo.toml=${wasmVersion}`,
-  );
+const rootCargoPath = path.join(repoRoot, "Cargo.toml");
+const workspaceVersionMatch = readFileSync(rootCargoPath, "utf8").match(
+  /\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m,
+);
+const readMemberVersion = (p) => {
+  const raw = readFileSync(p, "utf8");
+  const pkgSection = raw.match(/\[package\]([\s\S]*?)(?:\n\[|$)/);
+  const body = pkgSection ? pkgSection[1] : raw;
+  if (/^\s*version\.workspace\s*=\s*true/m.test(body) && workspaceVersionMatch) {
+    return workspaceVersionMatch[1];
+  }
+  return readCargoVersion(p);
+};
+const version = readMemberVersion(cliCargoPath);
+for (const [label, p] of [
+  ["crates/riksu-compiler/Cargo.toml", compilerCargoPath],
+  ["crates/riksu-vault/Cargo.toml", vaultCargoPath],
+  ["crates/riksu-gate/Cargo.toml", gateCargoPath],
+  ["playground/wasm/Cargo.toml", wasmCargoPath],
+]) {
+  const memberVersion = readMemberVersion(p);
+  if (memberVersion !== version) {
+    throw new Error(
+      `Version mismatch: crates/riksu-cli/Cargo.toml=${version}, ${label}=${memberVersion}`,
+    );
+  }
 }
 
-// 1. Sync versions from compiler/Cargo.toml
+// 1. Sync versions from workspace crates
 updateJsonFile(path.join(repoRoot, "runtime", "package.json"), (pkg) => {
   pkg.version = version;
 });

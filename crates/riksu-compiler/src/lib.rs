@@ -91,3 +91,86 @@ pub fn inspect_taint_graph_source(file: &str, source: &str) -> checker::TaintIns
     };
     checker::inspect_taint_graph(file, program)
 }
+
+/// Extracts the canonical lowercase pinned hostnames allowed by a compiled `.rk` policy.
+/// Strictly zero-dependency and panic-free.
+/// Rejects URLs with userinfo (`@`), non-http(s) schemes, control/whitespace bytes, or empty hosts.
+pub fn extract_policy_allowed_hosts(checked: &CheckedProgram) -> std::collections::BTreeSet<String> {
+    let mut hosts = std::collections::BTreeSet::new();
+    if !checked.proofs.is_empty() {
+        for proof in &checked.proofs {
+            for cap in &proof.law1_capabilities {
+                if let Some(host) = extract_strict_url_host(&cap.mcp_url) {
+                    hosts.insert(host);
+                }
+            }
+        }
+    } else {
+        for tool in checked.tools.values() {
+            if let Some(host) = extract_strict_url_host(&tool.decl.mcp_url) {
+                hosts.insert(host);
+            }
+        }
+    }
+    hosts
+}
+
+fn extract_strict_url_host(raw_url: &str) -> Option<String> {
+    let s = raw_url.trim();
+    if s.is_empty() || s.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+        return None;
+    }
+    let lower_prefix_ok = s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://")
+        || s.len() >= 7 && s[..7].eq_ignore_ascii_case("http://");
+    if !lower_prefix_ok {
+        return None;
+    }
+    let after_scheme = if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
+        &s[8..]
+    } else {
+        &s[7..]
+    };
+    let authority_end = after_scheme
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return None;
+    }
+    let host_raw = if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        let after = &rest[close + 1..];
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.') {
+            return None;
+        }
+        inner.to_ascii_lowercase()
+    } else {
+        let (h, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(p) = port_opt {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        let h_trimmed = h.trim_end_matches('.');
+        if h_trimmed.is_empty()
+            || !h_trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        h_trimmed.to_ascii_lowercase()
+    };
+    Some(host_raw)
+}
+

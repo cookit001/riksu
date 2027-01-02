@@ -168,7 +168,7 @@ async function main() {
   const cpus = os.cpus();
   const unsignedReceipt = {
     schema_version: 1,
-    riksu_version: "0.2.2",
+    riksu_version: "0.2.3",
     compiler_binary_version: cmdOutput(riksuBin, ["--version"]),
     git_commit: cmdOutput("git", ["rev-parse", "--short", "HEAD"]),
     seed: String(seed),
