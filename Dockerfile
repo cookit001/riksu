@@ -6,7 +6,7 @@ COPY crates ./crates
 COPY tools/riksu-stress ./tools/riksu-stress
 RUN cargo build --release --locked --bin riksu
 
-FROM node:22-bookworm-slim AS node-builder
+FROM node:26-bookworm-slim AS node-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/riksu-compiler/Cargo.toml ./crates/riksu-compiler/Cargo.toml
@@ -23,7 +23,7 @@ RUN cd runtime && npm ci && npm run build
 RUN node scripts/stage-npm.mjs
 RUN cd packages/riksu && npm install --omit=dev --omit=optional --ignore-scripts
 
-FROM node:22-bookworm-slim AS runtime
+FROM node:26-bookworm-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/cookit001/riksu"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
